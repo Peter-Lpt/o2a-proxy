@@ -5,7 +5,6 @@ export { fmtCost, fmtNum, fmtPct };
 
 export const api = {
   resolveRoot: () => invoke<string>("resolve_root"),
-  resolvePython: () => invoke<string>("resolve_python"),
   getConfig: () => invoke<any>("read_config"),
   saveConfig: (cfg: any) => invoke<void>("save_config", { cfg }),
   getStatus: () => invoke<any>("get_status"),

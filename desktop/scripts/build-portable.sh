@@ -44,7 +44,7 @@ o2a-proxy 绿色版（免安装）
 
 环境要求
   - Windows 10/11（自带 WebView2 运行时，无需安装；代理引擎为内置 Rust 二进制，无需 Python）
-    · 引擎二进制 o2a-engine.exe 缺失时，桌面端回退系统 Python 3.9+（需 proxy.py + o2a/）
+    · 引擎二进制 o2a-engine.exe 缺失时，桌面端启动服务将报错（需确保打包时包含引擎）
 
 首次使用
   - 无需 config.json：双击运行后在「配置」页添加服务/账号，保存时自动生成配置。

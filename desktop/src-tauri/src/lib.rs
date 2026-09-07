@@ -28,8 +28,7 @@ mod ffi {
 
 pub struct AppState {
     pub root: PathBuf,
-    pub python: String,
-    /// 引擎二进制路径（o2a-engine）。None = 未找到二进制，回退 python+proxy_async.py（过渡期）
+    /// 引擎二进制路径（o2a-engine）。None = 未找到二进制（start_service 将报错）
     pub engine_binary: Option<PathBuf>,
     pub default_stats_dir: PathBuf,
     /// UI 保存的配置文件位置覆盖（settings.json，位于系统用户配置目录，win/mac 各自的标准位置）
@@ -44,14 +43,12 @@ pub struct AppState {
     pub shared_float: Mutex<String>,
 }
 
-/// 引擎根目录标记：o2a-engine 二进制（Rust 引擎/打包版）或 config.json（开发态）或
-/// proxy.py（过渡期兼容：外部 python 引擎仍可探测启动）。
+/// 引擎根目录标记：o2a-engine 二进制（Rust 引擎/打包版）或 config.json（开发态）。
 fn is_engine_root(dir: &Path) -> bool {
     engine_binary_name()
         .map(|name| dir.join(&name).is_file())
         .unwrap_or(false)
         || dir.join("config.json").is_file()
-        || dir.join("proxy.py").is_file()
 }
 
 /// 引擎二进制文件名（平台差异）。
@@ -64,7 +61,7 @@ fn engine_binary_name() -> Option<String> {
 }
 
 /// 引擎二进制定位：O2A_ENGINE env（显式文件）> root 下 o2a-engine(.exe) >
-/// 桌面端可执行文件同目录。找不到返回 None（回退 python 引擎）。
+/// 桌面端可执行文件同目录。找不到返回 None（start_service 将报错）。
 fn resolve_engine_binary(root: &Path) -> Option<PathBuf> {
     if let Ok(p) = std::env::var("O2A_ENGINE") {
         let p = PathBuf::from(p);
@@ -81,8 +78,8 @@ fn resolve_engine_binary(root: &Path) -> Option<PathBuf> {
 }
 
 /// 定位引擎根目录（含引擎入口的目录）。优先级：
-/// 1. O2A_ROOT 环境变量（显式指定，含 proxy.py 才用）
-/// 2. 开发模式：从 cwd 向上最多 6 层找含 proxy.py 的目录
+/// 1. O2A_ROOT 环境变量（显式指定，含引擎标记才用）
+/// 2. 开发模式：从 cwd 向上最多 6 层找含 config.json 的目录
 /// 3. 打包资源目录（绿色版内嵌引擎）——仅当 cwd 向上找不到时兜底，
 ///    避免 dev 模式下 resource_dir（target/debug）混入引擎文件时被误判为打包版
 fn find_root(app: &tauri::App) -> PathBuf {
@@ -106,34 +103,6 @@ fn find_root(app: &tauri::App) -> PathBuf {
         }
     }
     std::env::current_dir().unwrap_or_default()
-}
-
-fn find_python() -> String {
-    if let Ok(p) = std::env::var("O2A_PYTHON") {
-        if Path::new(&p).exists() {
-            return p;
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let shims = Path::new(&home).join(".pyenv").join("shims").join("python3");
-        if shims.exists() {
-            return shims.to_string_lossy().to_string();
-        }
-    }
-    for c in [
-        "/opt/homebrew/bin/python3",
-        "/usr/local/bin/python3",
-        "/usr/bin/python3",
-    ] {
-        if Path::new(c).exists() {
-            return c.to_string();
-        }
-    }
-    if cfg!(windows) {
-        "python".to_string()
-    } else {
-        "python3".to_string()
-    }
 }
 
 /// 把可能是目录的路径归一化为具体文件：已存在目录或以分隔符结尾 → 目录下 filename；否则当作文件。
@@ -180,7 +149,7 @@ fn saved_config_override(settings_file: &Path) -> Option<PathBuf> {
 }
 
 /// config.json 位置优先级：O2A_CONFIG 环境变量 > UI 保存的设置 > 默认项目根
-/// （proxy.py 所在目录，Windows/macOS 一致）。
+/// （引擎根目录，Windows/macOS 一致）。
 fn config_path(state: &AppState) -> PathBuf {
     if let Some(p) = env_resolved_path_opt("O2A_CONFIG", "config.json") {
         return p;
@@ -201,7 +170,7 @@ fn config_path(state: &AppState) -> PathBuf {
 }
 
 /// auth.json 位置：优先 O2A_AUTH 环境变量；未指定时跟随 config.json 所在目录，
-/// 保证整套配置一起迁移（与 proxy.py 的解析逻辑一致）。
+/// 保证整套配置一起迁移。
 fn auth_path(state: &AppState) -> PathBuf {
     if let Some(p) = env_resolved_path_opt("O2A_AUTH", "auth.json") {
         return p;
@@ -430,11 +399,6 @@ fn position_panel(app: &tauri::AppHandle, win: &tauri::WebviewWindow) -> Result<
 #[tauri::command]
 fn resolve_root(state: State<'_, AppState>) -> String {
     state.root.to_string_lossy().to_string()
-}
-
-#[tauri::command]
-fn resolve_python(state: State<'_, AppState>) -> String {
-    state.python.clone()
 }
 
 #[tauri::command]
@@ -840,7 +804,6 @@ fn get_status_impl(state: &AppState) -> Result<serde_json::Value, String> {
     }
     Ok(serde_json::json!({
         "root": state.root.to_string_lossy().to_string(),
-        "python": state.python,
         "statsDir": stats_dir(state).to_string_lossy().to_string(),
         "services": out,
     }))
@@ -1607,7 +1570,6 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             resolve_root,
-            resolve_python,
             read_config,
             save_config,
             get_status,
@@ -1655,14 +1617,10 @@ pub fn run() {
                 .filter(|d| is_engine_root(d));
             let persistent_config =
                 std::env::var_os("O2A_ROOT").is_none() && resource_root.as_ref() == Some(&root);
-            // 引擎二进制定位；缺失时回退 python+proxy_async.py（过渡期，外部 python 引擎仍可用）
+            // 引擎二进制定位；缺失时 start_service 将报错（不再回退 python 引擎）
             let engine_binary = resolve_engine_binary(&root);
-            if engine_binary.is_none() {
-                eprintln!("[引擎] 未找到 o2a-engine 二进制（O2A_ENGINE / 项目根 / 程序同目录），回退 python 引擎");
-            }
             let state = AppState {
                 root: root.clone(),
-                python: find_python(),
                 engine_binary,
                 // 默认统计目录：应用（项目根）下的相对目录（data/cache_stats）
                 default_stats_dir: root.join("data").join("cache_stats"),
