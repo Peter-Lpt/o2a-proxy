@@ -197,6 +197,9 @@ pub struct Service {
     pub model_policy: ModelPolicy,
     /// auto 服务每次请求识别后的模式覆盖（对齐 `_mode_override` / `with_mode`）
     pub mode_override: Option<DispatchMode>,
+    /// 引擎每请求计算的运行时归因头（当前：opencode.ai 会话归因 x-opencode-session）。
+    /// 配置加载恒为空；仅存在于 handle_proxy 每请求克隆出的 Service 副本上。
+    pub extra_upstream_headers: Vec<(String, String)>,
 }
 
 impl Service {

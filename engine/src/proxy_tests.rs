@@ -124,6 +124,7 @@ fn claude_service(id: &str, openai_url: String) -> o2a_config::Service {
         models_map: ModelsMap::default(),
         model_policy: ModelPolicy::Clamp,
         mode_override: None,
+        extra_upstream_headers: Vec::new(),
     }
 }
 

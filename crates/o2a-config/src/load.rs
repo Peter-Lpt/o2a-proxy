@@ -658,6 +658,7 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
                 account,
                 client,
                 mode_override: None,
+                extra_upstream_headers: Vec::new(),
             });
         }
     }
@@ -711,6 +712,7 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
                 models_map: ModelsMap::default(),
                 model_policy: ModelPolicy::Clamp,
                 mode_override: None,
+                extra_upstream_headers: Vec::new(),
             });
         }
     }

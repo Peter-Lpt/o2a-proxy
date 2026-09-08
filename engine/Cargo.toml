@@ -24,6 +24,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
+sha2 = "0.10"
 tokio-stream = "0.1"
 chrono = { workspace = true }
 

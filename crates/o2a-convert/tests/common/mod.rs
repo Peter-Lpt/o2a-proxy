@@ -38,5 +38,6 @@ pub fn make_service(url: &str, model: &str, mode: ThinkingMode) -> Service {
         models_map: Default::default(),
         model_policy: Default::default(),
         mode_override: None,
+        extra_upstream_headers: Vec::new(),
     }
 }

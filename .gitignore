@@ -45,8 +45,9 @@ WORKFLOWS.md
 # Rust build artifacts
 /target
 
-# 引擎二进制（构建产物；桌面端 dev 模式从项目根解析）
+# 引擎二进制（构建产物；桌面端 dev 模式从项目根解析；含 Windows exe 与热替换备份）
 /o2a-engine
+/o2a-engine.exe
 
 # 实现文档（本地保留，不入库）
 /docs

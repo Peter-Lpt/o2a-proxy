@@ -5,6 +5,25 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **opencode.ai 会话归因（`x-opencode-session`）**：上游为 opencode.ai（zen / zen/go）的服务
+  现在会为每个请求注入会话归因头，注入链（首个命中即止，`engine/src/proxy.rs`
+  `opencode_session_headers`）：① 客户端自带 `x-opencode-session` 原样透传（连同
+  `x-opencode-client`，如 pi 以 opencode provider 配置时发自己的 uuidv7 会话 id）→
+  ② 亲和类头 `x-session-affinity`/`X-Session-Id`/`session_id` 转换（opencode CLI 指向
+  自定义 provider 的默认行为）→ ③ 请求体会话字段：Anthropic `metadata.user_id`
+  （Claude Code JSON 串内取 `session_id`）/ OpenAI `prompt_cache_key`（Codex）/ `user` →
+  ④ 内容指纹 `o2a-<service-id>-<sha256(model+system+首轮user)前16hex>`（客户端零配合时
+  按对话打散：同会话逐轮恒定、不同会话隔离）→ ⑤ 兜底 `o2a-<service-id>`。语义依据为
+  opencode 网关开源实现（sst/opencode `packages/console/app/src/routes/zen/util/handler.ts`）：
+  `stickyId = x-opencode-session ?? workspaceID ?? ip`，按 `modelId/stickyId` 把会话钉到固定
+  上游账号（prompt cache 亲和），未命中按 stickyId 末 4 字符散列选取；不带头时同账号
+  全部匿名流量共享一个桶。归因头经 `Service::extra_upstream_headers`（运行时字段，配置
+  恒为空）随每请求克隆流向 `upstream_headers`（claude/codex 全分支）与
+  `upstream_direct_headers`（direct 透传），非 opencode 账号零注入。`engine/src/tests.rs`
+  `oc_session` 矩阵 9 项契约测试。
+
 ### 变更
 
 - **上游自动重试（可配置）**：新增独立重试模块 `crates/o2a-retry/src/retry.rs`（指数退避+抖动、`Retry-After`

@@ -17,12 +17,12 @@ use o2a_config::Service;
 use o2a_convert::convert_usage;
 
 use crate::handlers::error_response;
+use crate::proxy::{build_target, merge_request_attribution, stats_meta};
 use crate::sse_pump::{next_chunk, raw_line, send_stream_error, sse_response, split_line};
-use crate::proxy::{build_target, stats_meta};
 use crate::state::{classify, ServiceState};
 
 /// 上游请求头（对齐 `upstream_direct_headers`）：
-/// Bearer + x-api-key + anthropic-version + 转发客户端 anthropic-beta。
+/// Bearer + x-api-key + anthropic-version + 转发客户端 anthropic-beta + 归因头。
 pub fn upstream_direct_headers(svc: &Service, client: Option<&axum::http::HeaderMap>) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -42,6 +42,9 @@ pub fn upstream_direct_headers(svc: &Service, client: Option<&axum::http::Header
             headers.insert(header::HeaderName::from_static("anthropic-beta"), beta.clone());
         }
     }
+    // opencode.ai 会话归因等每请求头（handle_proxy 已在原始 payload 上派生；
+    // 非 opencode 账号为空，等价原行为）
+    merge_request_attribution(&mut headers, svc);
     headers
 }
 

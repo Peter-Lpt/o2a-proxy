@@ -93,6 +93,194 @@ pub fn display_model(service: &Service, model: &str) -> String {
 // 上游请求构造（对齐 build_target / upstream_headers / upstream_kwargs）
 // ---------------------------------------------------------------------------
 
+// —— opencode.ai 会话归因（x-opencode-session 注入链）——
+//
+// 背景：pi / opencode 等原生客户端对 opencode 网关会自带 `x-opencode-session`
+// （值=客户端自己的会话 id）；经 o2a 转发时若丢弃该头，全部客户端会被网关
+// 归为同一"匿名"流量。注入链（首个命中即止）：
+//
+// ① 客户端已带 `x-opencode-session` → 原样透传（连同 `x-opencode-client`）
+// ② 亲和类头 `x-session-affinity` / `X-Session-Id` / `session_id`
+//    （opencode CLI 指向自定义 provider 时的行为）→ 转为 x-opencode-session
+// ③ 请求体会话字段：`metadata.user_id`（Claude Code：JSON 串内取 session_id）
+//    → `prompt_cache_key`（Codex / 亲和客户端）→ `user`（OpenAI 形态）
+// ④ 内容指纹（sha256(model+system+首轮)）：客户端零配合下按会话打散
+//    （zen 网关用它做 sticky provider 亲和，服务级共享 id 会退化，见服务端源码注）
+// ⑤ 全落空 → 稳定的服务级兜底 `o2a-<service-id>`
+//
+// ②③ 的派生值经 `clean_session_value` 消毒（可打印 ASCII、截断 128）。
+// 仅对 opencode.ai 账号生效（判定见 `is_opencode_account`）。
+
+/// URL host 提取（无依赖极简实现：剥离 scheme / userinfo / port）。
+pub fn url_host(u: &str) -> Option<&str> {
+    let after = u.split_once("://").map(|(_, r)| r).unwrap_or(u);
+    let authority = after.split('/').next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("").split(':').next().unwrap_or("");
+    (!host.is_empty()).then_some(host)
+}
+
+/// 账号上游端点主机是否 opencode.ai（含子域，如 api.opencode.ai）。
+pub fn is_opencode_account(svc: &Service) -> bool {
+    [
+        svc.account.openai_url.as_str(),
+        svc.account.anthropic_url.as_str(),
+    ]
+    .into_iter()
+    .filter_map(url_host)
+    .any(|h| {
+        let h = h.to_ascii_lowercase();
+        h == "opencode.ai" || h.ends_with(".opencode.ai")
+    })
+}
+
+/// 会话归因值消毒：仅保留可打印 ASCII、截断 128；消毒后为空 → None。
+fn clean_session_value(v: &str) -> Option<String> {
+    let t: String = v
+        .chars()
+        .filter(|c| c.is_ascii_graphic())
+        .take(128)
+        .collect();
+    (!t.is_empty()).then_some(t)
+}
+
+/// 计算本请求的 opencode.ai 会话归因头（返回 (名, 值) 对；非 opencode 账号为空）。
+/// 优先级链与理由见模块级文档。`client` 为客户端请求头，`payload` 为
+/// 模型策略改写前的原始请求体（claude 形态含 metadata.user_id，codex 形态含
+/// prompt_cache_key / user）。
+pub(crate) fn opencode_session_headers(
+    svc: &Service,
+    client: &HeaderMap,
+    payload: &Value,
+) -> Vec<(String, String)> {
+    if !is_opencode_account(svc) {
+        return Vec::new();
+    }
+    // ① 原生头透传：值来自合法 HTTP 头，原样保留（不消毒、不改写）
+    if let Some(v) = client
+        .get("x-opencode-session")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+    {
+        let mut out = vec![("x-opencode-session".to_string(), v.to_string())];
+        if let Some(c) = client
+            .get("x-opencode-client")
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.trim().is_empty())
+        {
+            out.push(("x-opencode-client".to_string(), c.to_string()));
+        }
+        return out;
+    }
+    // ② 亲和类头（opencode CLI 对非 opencode provider 发 x-session-affinity/X-Session-Id）
+    for name in ["x-session-affinity", "x-session-id", "session_id"] {
+        if let Some(v) = client
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(clean_session_value)
+        {
+            return vec![("x-opencode-session".to_string(), v)];
+        }
+    }
+    // ③-1 Anthropic 形态 metadata.user_id：Claude Code 实为 JSON 串
+    //（实测格式 {device_id, account_uuid, session_id, ...}），优先取内层 session_id；
+    // 非 JSON 形态整串作会话值
+    if let Some(uid) = payload.pointer("/metadata/user_id").and_then(Value::as_str) {
+        let extracted = serde_json::from_str::<Value>(uid)
+            .ok()
+            .and_then(|v| {
+                v.get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| uid.to_string());
+        if let Some(v) = clean_session_value(&extracted) {
+            return vec![("x-opencode-session".to_string(), v)];
+        }
+    }
+    // ③-2 OpenAI 形态：prompt_cache_key（Codex 等）→ user
+    for key in ["prompt_cache_key", "user"] {
+        if let Some(v) = payload
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(clean_session_value)
+        {
+            return vec![("x-opencode-session".to_string(), v)];
+        }
+    }
+    // ④ 内容指纹：无任何会话字段时，从"模型 + system/instructions + 首个 user 轮"
+    // 派生稳定指纹。同一会话逐轮重放前缀 → 恒定命中同一指纹；不同会话相互隔离。
+    // 语义依据（sst/opencode packages/console/app/src/routes/zen/util/handler.ts）：
+    //   stickyId = x-opencode-session ?? workspaceID ?? ip → (model/stickyId) → 上游账号
+    //   持久映射（sticky provider 亲和，命中不了时按 hash(stickyId) 散到池子）。
+    //   服务级共享一个 id 会退化成"全服务钉死一个上游账号"，指纹按会话打散。
+    if let Some(fp) = conversation_fingerprint(payload) {
+        let stable = if svc.id.is_empty() { &svc.name } else { &svc.id };
+        return vec![("x-opencode-session".to_string(), format!("o2a-{stable}-{fp}"))];
+    }
+    // ⑤ 最后兜底：服务级稳定 id（连对话内容都没有的极端请求）
+    let stable = if svc.id.is_empty() { &svc.name } else { &svc.id };
+    vec![("x-opencode-session".to_string(), format!("o2a-{stable}"))]
+}
+
+/// ④ 的会话指纹：sha256(model ‖ system/instructions ‖ 首个 user 轮)，取前 8 字节 hex。
+/// 三种请求形态统一：Anthropic（system + messages）/ OpenAI Chat（messages）/
+/// Responses（instructions + input）。无 user 轮可取 → None。
+fn conversation_fingerprint(payload: &Value) -> Option<String> {
+    use sha2::{Digest, Sha256};
+
+    // 首个 user 轮（messages 形态取第一条 role=user；input 数组同理；input 字符串整取）
+    let first_user = payload
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|msgs| {
+            msgs.iter()
+                .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        })
+        .or_else(|| {
+            payload
+                .get("input")
+                .and_then(Value::as_array)
+                .and_then(|items| {
+                    items.iter().find(|m| {
+                        m.get("role").and_then(Value::as_str) == Some("user")
+                            || m.get("type").and_then(Value::as_str) == Some("input_text")
+                    })
+                })
+        })
+        .or_else(|| payload.get("input").filter(|v| v.is_string()))?;
+
+    let mut h = Sha256::new();
+    if let Some(m) = payload.get("model").and_then(Value::as_str) {
+        h.update(m.as_bytes());
+    }
+    h.update([0u8; 1]);
+    for key in ["system", "instructions"] {
+        if let Some(v) = payload.get(key) {
+            h.update(serde_json::to_string(v).unwrap_or_default().as_bytes());
+        }
+        h.update([0u8; 1]);
+    }
+    h.update(serde_json::to_string(first_user).unwrap_or_default().as_bytes());
+    let digest = h.finalize();
+    let fp: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    (!fp.is_empty()).then_some(fp)
+}
+
+/// 拼接引擎每请求的归因头（`Service::extra_upstream_headers`）。
+/// 非法头名/头值静默丢弃。
+pub(crate) fn merge_request_attribution(headers: &mut HeaderMap, svc: &Service) {
+    for (k, v) in &svc.extra_upstream_headers {
+        let mut name = k.as_bytes().to_vec();
+        name.make_ascii_lowercase();
+        if let (Ok(kn), Ok(vv)) = (
+            header::HeaderName::from_bytes(&name),
+            HeaderValue::from_str(v),
+        ) {
+            headers.insert(kn, vv);
+        }
+    }
+}
+
 /// 拼接上游地址与客户端查询参数（如 ?beta=true）。
 pub fn build_target(service: &Service, query: Option<&str>) -> String {
     let target = service.target_url().to_string();
@@ -105,7 +293,7 @@ pub fn build_target(service: &Service, query: Option<&str>) -> String {
     }
 }
 
-/// 上游 JSON 请求头（对齐 `upstream_headers`：Content-Type + Bearer）。
+/// 上游 JSON 请求头（对齐 `upstream_headers`：Content-Type + Bearer + 归因头）。
 pub fn upstream_headers(service: &Service) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -115,6 +303,8 @@ pub fn upstream_headers(service: &Service) -> HeaderMap {
     if let Ok(v) = HeaderValue::from_str(&format!("Bearer {}", service.api_key())) {
         headers.insert(header::AUTHORIZATION, v);
     }
+    // opencode.ai 会话归因等每请求头（非 opencode 账号为空，等价原行为）
+    merge_request_attribution(&mut headers, service);
     headers
 }
 
@@ -262,11 +452,18 @@ pub async fn handle_proxy(st: Arc<ServiceState>, req: Request) -> Response {
         }
     };
     // auto 服务：本请求用模式确定的拷贝（Python `service.with_mode(mode)`，不回写共享态）
-    let svc = if locked.client == o2a_config::ClientKind::Auto && locked.api.is_none() {
+    let mut svc = if locked.client == o2a_config::ClientKind::Auto && locked.api.is_none() {
         locked.with_mode(mode)
     } else {
         locked
     };
+
+    // opencode.ai 会话归因头（每请求计算一次，随 svc 副本流到各模式的 upstream_headers；
+    // 注入链与理由见 opencode_session_headers）。必须在模型策略改写前基于原始 payload 派生。
+    svc.extra_upstream_headers = opencode_session_headers(&svc, &client_headers, &payload);
+    if let Some((name, value)) = svc.extra_upstream_headers.first() {
+        tracing::debug!("[oc-session] {name}={value}");
+    }
 
     // 模型白名单 / 别名映射（所有分派模式统一施加）
     let mut payload = payload;

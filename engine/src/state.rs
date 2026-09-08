@@ -441,6 +441,7 @@ mod tests {
             models_map: ModelsMap::default(),
             model_policy: ModelPolicy::Clamp,
             mode_override: None,
+            extra_upstream_headers: Vec::new(),
         }
     }
 

@@ -91,6 +91,7 @@ fn base_service(id: &str, name: &str, model: &str) -> o2a_config::Service {
         models_map: ModelsMap::default(),
         model_policy: ModelPolicy::Clamp,
         mode_override: None,
+        extra_upstream_headers: Vec::new(),
     }
 }
 
@@ -388,5 +389,212 @@ fn parse_args_parent() {
     assert_eq!(parent_of(&["--parent"]), None);
     for bad in ["1", "0", "-1", "abc", ""] {
         assert_eq!(parent_of(&["--parent", bad]), None, "{bad} 应视为无效");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// opencode.ai 会话归因（x-opencode-session 注入链①~④）
+// ---------------------------------------------------------------------------
+
+mod oc_session {
+    use super::*;
+    use crate::proxy::{
+        is_opencode_account, merge_request_attribution, opencode_session_headers, url_host,
+    };
+    use axum::http::{HeaderMap, HeaderName, HeaderValue};
+    use serde_json::json;
+
+
+    #[test]
+    fn host_detection() {
+        assert_eq!(url_host("https://opencode.ai/zen/go/v1"), Some("opencode.ai"));
+        assert_eq!(url_host("https://api.opencode.ai/v1"), Some("api.opencode.ai"));
+        assert_eq!(url_host("http://127.0.0.1:11011"), Some("127.0.0.1"));
+        assert_eq!(url_host("https://x@Host.example.com:443/a"), Some("Host.example.com"));
+        assert_eq!(url_host(""), None);
+
+        let mut svc = base_service("s", "n", "m");
+        svc.account.openai_url = "https://opencode.ai/zen/go/v1".into();
+        assert!(is_opencode_account(&svc));
+        svc.account.openai_url = "https://opencode.ai.evil.com/v1".into();
+        assert!(!is_opencode_account(&svc), "后缀伪装域名不得命中");
+        svc.account.openai_url = "https://dashscope.aliyuncs.com/compatible-mode/v1".into();
+        assert!(!is_opencode_account(&svc));
+    }
+
+    #[test]
+    fn chain1_passthrough_native_session_with_client() {
+        let mut svc = base_service("s", "n", "m");
+        svc.account.openai_url = "https://opencode.ai/zen/go/v1".into();
+        let mut client = HeaderMap::new();
+        client.insert("x-opencode-session", HeaderValue::from_static("01a08168-ceb4-7090-a974"));
+        client.insert("x-opencode-client", HeaderValue::from_static("pi"));
+        assert_eq!(
+            opencode_session_headers(&svc, &client, &json!({})),
+            vec![
+                ("x-opencode-session".to_string(), "01a08168-ceb4-7090-a974".to_string()),
+                ("x-opencode-client".to_string(), "pi".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn chain2_affinity_headers_map_to_session() {
+        let mut svc = base_service("s", "n", "m");
+        svc.account.openai_url = "https://opencode.ai/zen/v1".into();
+        for name in ["x-session-affinity", "x-session-id", "session_id"] {
+            let mut client = HeaderMap::new();
+            client.insert(name, HeaderValue::from_static("ses_123"));
+            let out = opencode_session_headers(&svc, &client, &json!({}));
+            assert_eq!(
+                out,
+                vec![("x-opencode-session".to_string(), "ses_123".to_string())],
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn chain3_body_sources() {
+        let mut svc = base_service("s", "n", "m");
+        svc.account.openai_url = "https://opencode.ai/zen/go/v1".into();
+        let none = HeaderMap::new();
+
+        // Claude Code：metadata.user_id 为 JSON 串，取内层 session_id
+        let payload = json!({
+            "metadata": { "user_id": "{\"device_id\":\"d1\",\"account_uuid\":\"\",\"session_id\":\"8f21ae5f-1\"}" }
+        });
+        assert_eq!(
+            opencode_session_headers(&svc, &none, &payload),
+            vec![("x-opencode-session".to_string(), "8f21ae5f-1".to_string())]
+        );
+        // metadata.user_id 非 JSON：整串作值
+        let payload = json!({ "metadata": { "user_id": "plain-user-42" } });
+        assert_eq!(
+            opencode_session_headers(&svc, &none, &payload),
+            vec![("x-opencode-session".to_string(), "plain-user-42".to_string())]
+        );
+        // OpenAI 形态：prompt_cache_key 优先于 user
+        let payload = json!({ "prompt_cache_key": "01J-conv", "user": "u-9" });
+        assert_eq!(
+            opencode_session_headers(&svc, &none, &payload),
+            vec![("x-opencode-session".to_string(), "01J-conv".to_string())]
+        );
+        let payload = json!({ "user": "u-9" });
+        assert_eq!(
+            opencode_session_headers(&svc, &none, &payload),
+            vec![("x-opencode-session".to_string(), "u-9".to_string())]
+        );
+        // 消毒：非 ASCII 消毒后为空则跳过（无对话内容 → 落入⑤兜底）
+        let payload = json!({ "user": "\u{7528}\u{6237}" });
+        assert_eq!(
+            opencode_session_headers(&svc, &none, &payload),
+            vec![("x-opencode-session".to_string(), "o2a-s".to_string())]
+        );
+    }
+
+    #[test]
+    fn chain4_service_level_fallback() {
+        let mut svc = base_service("svc-89408dd8", "oc-go", "m");
+        svc.account.openai_url = "https://opencode.ai/zen/go/v1".into();
+        assert_eq!(
+            opencode_session_headers(&svc, &HeaderMap::new(), &json!({})),
+            vec![("x-opencode-session".to_string(), "o2a-svc-89408dd8".to_string())]
+        );
+        // id 缺失回退 name（旧配置迁移形态）
+        svc.id = String::new();
+        assert_eq!(
+            opencode_session_headers(&svc, &HeaderMap::new(), &json!({})),
+            vec![("x-opencode-session".to_string(), "o2a-oc-go".to_string())]
+        );
+    }
+
+    #[test]
+    fn non_opencode_account_gets_nothing() {
+        let svc = base_service("s", "n", "m"); // example.com 端点
+        let mut client = HeaderMap::new();
+        client.insert("x-opencode-session", HeaderValue::from_static("abc"));
+        assert!(opencode_session_headers(&svc, &client, &json!({"user": "u"})).is_empty());
+    }
+
+    #[test]
+    fn builders_merge_attribution() {
+        let mut svc = base_service("svc-x", "n", "m");
+        svc.account.openai_url = "https://opencode.ai/zen/go/v1".into();
+        svc.extra_upstream_headers = vec![
+            ("x-opencode-session".into(), "abc".into()),
+            ("X-Opencode-Client".into(), "pi".into()),
+        ];
+        for headers in [
+            crate::proxy::upstream_headers(&svc),
+            crate::direct::upstream_direct_headers(&svc, None),
+        ] {
+            assert_eq!(headers["x-opencode-session"], "abc");
+            assert_eq!(
+                headers.get(HeaderName::from_static("x-opencode-client")).unwrap(),
+                &HeaderValue::from_static("pi"),
+                "大写键名应归一化为小写头名"
+            );
+        }
+        // 空白名单账号：builder 行为与原一致（无额外头）
+        let plain = base_service("s", "n", "m");
+        let h = crate::proxy::upstream_headers(&plain);
+        assert!(h.get("x-opencode-session").is_none());
+    }
+
+    #[test]
+    fn chain4_fingerprint_per_conversation() {
+        let mut svc = base_service("svc-89408dd8", "n", "m");
+        svc.account.openai_url = "https://opencode.ai/zen/go/v1".into();
+        let none = HeaderMap::new();
+
+        // 同一对话多轮：模型+system+首轮 user 恒定 → 指纹恒定（后续轮只增尾部消息）
+        let turn1 = json!({
+            "model": "deepseek-v4-flash",
+            "system": "be nice",
+            "messages": [{"role": "user", "content": "first question"}],
+        });
+        let mut turn2 = turn1.clone();
+        turn2["messages"] = json!([
+            {"role": "user", "content": "first question"},
+            {"role": "assistant", "content": "answer"},
+            {"role": "user", "content": "follow up"},
+        ]);
+        let f1 = opencode_session_headers(&svc, &none, &turn1)[0].1.clone();
+        let f2 = opencode_session_headers(&svc, &none, &turn2)[0].1.clone();
+        assert_eq!(f1, f2, "同会话多轮指纹必须恒定");
+        assert!(f1.starts_with("o2a-svc-89408dd8-"), "{f1}");
+        assert_eq!(f1.len(), "o2a-svc-89408dd8-".len() + 16, "尾 16 hex（末 4 字符参与服务端 hash 散列）");
+
+        // 不同会话（首轮 user 不同）→ 不同指纹
+        let other = json!({
+            "model": "deepseek-v4-flash",
+            "system": "be nice",
+            "messages": [{"role": "user", "content": "a totally different conversation"}],
+        });
+        assert_ne!(f1, opencode_session_headers(&svc, &none, &other)[0].1);
+
+        // Responses 形态（instructions + input）同样出指纹
+        let resp = json!({
+            "model": "omen-alpha",
+            "instructions": "sys",
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "hello"}]}],
+        });
+        assert!(opencode_session_headers(&svc, &none, &resp)[0].1.starts_with("o2a-svc-89408dd8-"));
+    }
+
+    #[test]
+    fn merge_skips_invalid_values() {
+        let mut headers = HeaderMap::new();
+        let mut svc = base_service("s", "n", "m");
+        svc.extra_upstream_headers = vec![
+            ("bad name".into(), "x".into()),   // 非法头名（含空格）→ 丢弃
+            ("x-ctrl".into(), "a\u{7}b".into()), // 控制字符 → HeaderValue 拒绝 → 丢弃
+            ("x-ok".into(), "v1".into()),
+        ];
+        merge_request_attribution(&mut headers, &svc);
+        assert!(headers.get("bad name").is_none());
+        assert!(headers.get("x-ctrl").is_none());
+        assert_eq!(headers["x-ok"], "v1");
     }
 }
