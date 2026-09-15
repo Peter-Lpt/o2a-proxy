@@ -30,23 +30,26 @@
           <div class="model-hint">关闭 = 保持透传（下游 CLI 自带退避）。开启后按上游限流判据退避重放，计费/资源类错误不重试。缺省值：5 次 / 1s 起 / 30s 封顶。</div>
         </div>
         <div class="card form-card">
-          <div class="fc-h">配置文件位置 <span class="fc-sub">config.json / auth.json 的读写位置</span></div>
-          <label>路径
+          <div class="fc-h">统一位置 <span class="fc-sub">配置 / 密钥 / 定价 / 套餐 / 统计 / 日志的共同目录</span></div>
+          <label>位置目录
             <div class="field-row">
-              <input v-model="cfgLocInput" type="text" spellcheck="false" placeholder="绝对路径或目录（目录时取目录下 config.json）" />
-              <button type="button" class="btn btn-sm" @click="browseConfigFile">浏览文件</button>
-              <button type="button" class="btn btn-sm" @click="browseConfigDir">浏览目录</button>
+              <input v-model="cfgLocInput" type="text" spellcheck="false"
+                     placeholder="目录绝对路径（也可填 config.json 文件路径）" :disabled="cfgLoc?.envLocked" />
+              <button type="button" class="btn btn-sm" @click="browseConfigDir" :disabled="cfgLoc?.envLocked">浏览目录</button>
+              <button type="button" class="btn btn-sm" @click="browseConfigFile" :disabled="cfgLoc?.envLocked">选 config.json</button>
             </div>
           </label>
           <div class="model-hint">
-            当前生效：<code class="loc-path">{{ cfgLoc?.config || "…" }}</code>
-            <span class="src-tag" :class="cfgLoc?.source">{{ srcLabel }}</span>
+            来源：<span class="src-tag" :class="cfgLoc?.source">{{ srcLabel }}</span>
           </div>
           <div class="form-actions" style="margin-top:8px">
-            <button type="button" class="btn btn-sm btn-primary" @click="applyLocation">应用位置</button>
+            <button type="button" class="btn btn-sm btn-primary" @click="applyLocation" :disabled="cfgLoc?.envLocked">应用位置</button>
             <button type="button" class="btn btn-sm" @click="resetLocation">恢复默认</button>
           </div>
-          <p class="hint">切换位置会立即加载该位置的配置进行编辑；运行中的服务需重启后按新位置读取。auth.json 默认跟随 config.json 所在目录，可用环境变量 O2A_AUTH 单独指定。</p>
+          <p class="hint">六类文件（配置 / 密钥 / 定价 / 套餐 / 统计 / 日志）都读写此目录；切换后配置立即重新加载，运行中的服务需重启后按新位置读写，旧位置的文件不会自动迁移。统计目录若在配置里单独写了 <code>cache_stats_dir</code>，以它为准。
+            <template v-if="cfgLoc?.envLocked">当前由环境变量 <code>O2A_ROOT</code> 整体覆盖，本卡片不可编辑。</template>
+            <template v-else-if="cfgLoc?.envOverrides?.length">以下单项被环境变量覆盖：<code>{{ cfgLoc.envOverrides.join(" / ") }}</code>。</template>
+          </p>
         </div>
         <div class="card form-card">
           <div class="fc-h">概览</div>
@@ -190,18 +193,21 @@ const emit = defineEmits<{
   (e: "reload"): void;
 }>();
 
-// ---------- 配置文件位置（仅本页 UI 状态） ----------
+// ---------- 统一位置（仅本页 UI 状态） ----------
 const cfgLoc = ref<any>(null);
 const cfgLocInput = ref("");
 const srcLabel = computed(() => {
   const s = cfgLoc.value?.source;
-  return s === "env" ? "环境变量 O2A_CONFIG" : s === "settings" ? "UI 设置" : "默认位置";
+  if (s === "env") return "环境变量（优先级最高）";
+  if (s === "settings") return "UI 设置";
+  if (s === "green") return "绿色版默认目录";
+  return "默认位置（引擎根 / 项目根）";
 });
 
 onMounted(async () => {
   try {
     cfgLoc.value = await api.getConfigLocation();
-    cfgLocInput.value = cfgLoc.value?.config || "";
+    cfgLocInput.value = cfgLoc.value?.base || cfgLoc.value?.config || "";
   } catch (e) {
     cfgLoc.value = null;
   }
@@ -209,7 +215,7 @@ onMounted(async () => {
 
 async function browseConfigFile() {
   const sel = await openDialog({
-    title: "选择 config.json",
+    title: "选择 config.json（以其所在目录为统一位置）",
     multiple: false,
     directory: false,
     filters: [{ name: "JSON 配置", extensions: ["json"] }],
@@ -219,7 +225,7 @@ async function browseConfigFile() {
 
 async function browseConfigDir() {
   const sel = await openDialog({
-    title: "选择配置目录（存放 config.json 与 auth.json）",
+    title: "选择统一位置目录（存放配置 / 定价 / 统计 / 日志）",
     multiple: false,
     directory: true,
   });
@@ -230,13 +236,13 @@ async function applyLocation() {
   const p = cfgLocInput.value.trim();
   if (!p) return;
   cfgLoc.value = await api.setConfigLocation(p);
-  cfgLocInput.value = cfgLoc.value?.config || p;
+  cfgLocInput.value = cfgLoc.value?.base || cfgLoc.value?.config || p;
   emit("reload");
 }
 
 async function resetLocation() {
   cfgLoc.value = await api.setConfigLocation("");
-  cfgLocInput.value = cfgLoc.value?.config || "";
+  cfgLocInput.value = cfgLoc.value?.base || cfgLoc.value?.config || "";
   emit("reload");
 }
 

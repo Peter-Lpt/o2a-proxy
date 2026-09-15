@@ -111,35 +111,43 @@ export ANTHROPIC_AUTH_TOKEN=your-auth-token
 
 ## 配置说明
 
-### 配置文件位置（默认与可指定）
+### 统一位置（配置 / 密钥 / 定价 / 套餐 / 统计 / 日志）
 
-**默认位置**：`config.json` 与 `auth.json` 均读取**项目根目录**（即与 `proxy.py` 同目录，Windows/macOS 完全一致，不区分平台）。桌面客户端同样以该目录为准（通过 `O2A_ROOT` 环境变量或自动向上查找含 `proxy.py` 的目录定位项目根）。
+**默认位置**：六类文件都从**同一个目录**（统一位置）派生，Windows/macOS 一致。开发态 = 项目根；
+打包版双击启动 = 系统用户配置目录（Windows `%APPDATA%\com.o2aproxy.desktop\`，macOS `~/Library/Application Support/com.o2aproxy.desktop/`），避免写进 `.app` 包内。
 
-**指定其他位置**（多环境 / 绿色部署 / 不想把配置放进代码目录时），支持环境变量与命令行参数，优先级：命令行参数 = 环境变量 > 默认项目根：
+| 文件 | 位置 |
+|---|---|
+| `config.json` | `<统一位置>/config.json` |
+| `auth.json` | 跟随 `config.json` 同目录 |
+| `pricing.json` / `plans.json` | `<统一位置>/pricing.json`、`<统一位置>/plans.json` |
+| `cache_stats/` | `<统一位置>/data/cache_stats`（配置里写了 `cache_stats_dir` 则以它为准：绝对路径直接用，相对路径基于统一位置） |
+| `logs/` | `<统一位置>/logs` |
+
+**在面板里设置**：「配置」页 →「统一位置」卡片，填一个目录（也可填 `config.json` 文件路径，取其所在目录）→「应用位置」。
+该设置写入系统用户配置目录的 `settings.json`（`root` 字段），**配置立即重新加载**；运行中的服务需重启后按新位置读写，
+旧位置的统计与日志文件**不会自动迁移**。卡片下方实时列出六类文件当前的实际生效路径。
+
+**环境变量**（优先级高于面板设置）：
 
 | 方式 | 说明 |
 |---|---|
-| `O2A_CONFIG` 环境变量 | 指定 `config.json` 路径；指向目录时取目录下 `config.json` |
-| `O2A_AUTH` 环境变量（可选） | 指定 `auth.json` 路径；**不设置时自动跟随 config.json 所在目录**，整套配置一起迁移 |
-| `o2a-engine --config <路径|目录> [--auth <路径|目录>]` | 命令行指定（写入等价环境变量） |
+| `O2A_ROOT` | **整体覆盖**统一位置（六类全部跟随）；设置后卡片不可编辑 |
+| `O2A_CONFIG` / `O2A_AUTH` | 只覆盖 config / auth（指向目录时取目录下同名文件；`O2A_AUTH` 未设时跟随 config 同目录） |
+| `O2A_PRICING` / `O2A_PLANS` | 只覆盖定价 / 套餐 |
+| `CACHE_STATS_DIR` | 只覆盖统计目录 |
+| `o2a-engine --config <路径|目录> [--auth <路径|目录>]` | 命令行指定（等价于写入 `O2A_CONFIG` / `O2A_AUTH`） |
 
-**桌面客户端**还可在「配置」页的「配置文件位置」卡片直接设置（路径输入 + 「浏览文件/浏览目录」系统原生选择器 + 应用位置 / 恢复默认）：
-该设置保存在系统用户配置目录（Windows `%APPDATA%\com.o2aproxy.desktop\settings.json`，macOS `~/Library/Application Support/com.o2aproxy.desktop/settings.json`），
-优先级低于环境变量；桌面端启动代理子进程时会把生效位置传给引擎，两端读写同一份配置。
-
-示例（把配置放到独立目录）：
+示例（把整套数据放到独立目录）：
 
 ```bash
-# 方式一：环境变量（引擎 / 桌面端通用）
-export O2A_CONFIG=/etc/o2a-proxy/config.json
-export O2A_AUTH=/etc/o2a-proxy/auth.json   # 可选，默认跟随 config 目录
-o2a-engine
-
-# 方式二：命令行参数
-o2a-engine --config /etc/o2a-proxy/config.json --auth /etc/o2a-proxy/auth.json
+# 桌面端 / 引擎通用：一处覆盖，六类文件全部落到 /etc/o2a-proxy
+export O2A_ROOT=/etc/o2a-proxy
+o2a-engine                      # 读 /etc/o2a-proxy/config.json
 ```
 
-> 桌面客户端读取自身进程环境的 `O2A_CONFIG`/`O2A_AUTH`，并在启动代理子进程时继承传递，两端读写同一份配置。
+> 桌面端启动代理子进程时会把生效位置（`O2A_CONFIG` / `O2A_AUTH` / `O2A_PRICING` / `O2A_PLANS` / `CACHE_STATS_DIR`）
+> 显式传给引擎，并把子进程 cwd 设为统一位置，保证两端读写完全一致。
 
 ```json
 {

@@ -27,14 +27,13 @@ mod ffi {
 }
 
 pub struct AppState {
+    /// 引擎根目录：定位 o2a-engine 二进制（启动时解析一次，不随 UI 设置变化）。
     pub root: PathBuf,
-    pub python: String,
-    /// 引擎二进制路径（o2a-engine）。None = 未找到二进制，回退 python+proxy_async.py（过渡期）
+    /// 引擎二进制路径（o2a-engine）。None = 未找到二进制（start_service 将报错）
     pub engine_binary: Option<PathBuf>,
-    pub default_stats_dir: PathBuf,
     /// UI 保存的配置文件位置覆盖（settings.json，位于系统用户配置目录，win/mac 各自的标准位置）
     pub settings_file: PathBuf,
-    /// 绿色版（root 来自打包资源目录）：配置文件默认落到持久用户目录，
+    /// 绿色版（root 来自打包资源目录）：未显式指定统一位置时，数据落到持久用户目录，
     /// 避免解压临时目录被清理导致配置丢失
     pub persistent_config: bool,
     /// 子进程管理表：Arc 包一层便于监视线程独立持有（不拖住整个 AppState 的借用生命周期）
@@ -44,14 +43,12 @@ pub struct AppState {
     pub shared_float: Mutex<String>,
 }
 
-/// 引擎根目录标记：o2a-engine 二进制（Rust 引擎/打包版）或 config.json（开发态）或
-/// proxy.py（过渡期兼容：外部 python 引擎仍可探测启动）。
+/// 引擎根目录标记：o2a-engine 二进制（Rust 引擎/打包版）或 config.json（开发态）。
 fn is_engine_root(dir: &Path) -> bool {
     engine_binary_name()
         .map(|name| dir.join(&name).is_file())
         .unwrap_or(false)
         || dir.join("config.json").is_file()
-        || dir.join("proxy.py").is_file()
 }
 
 /// 引擎二进制文件名（平台差异）。
@@ -64,8 +61,10 @@ fn engine_binary_name() -> Option<String> {
 }
 
 /// 引擎二进制定位：O2A_ENGINE env（显式文件）> root 下 o2a-engine(.exe) >
-/// 桌面端可执行文件同目录。找不到返回 None（回退 python 引擎）。
-fn resolve_engine_binary(root: &Path) -> Option<PathBuf> {
+/// 桌面端可执行文件同目录 > 打包资源目录（Contents/Resources）。
+/// 最后一项兜底：打包版若从项目根目录（cwd）启动，`find_root` 会按开发态
+/// 判定 root=项目根，此时引擎其实只存在于资源目录里。
+fn resolve_engine_binary(root: &Path, resource_dir: Option<&Path>) -> Option<PathBuf> {
     if let Ok(p) = std::env::var("O2A_ENGINE") {
         let p = PathBuf::from(p);
         if p.is_file() {
@@ -77,12 +76,15 @@ fn resolve_engine_binary(root: &Path) -> Option<PathBuf> {
     if let Some(exe_dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_path_buf())) {
         candidates.push(exe_dir.join(&name));
     }
+    if let Some(res) = resource_dir {
+        candidates.push(res.join(&name));
+    }
     candidates.into_iter().find(|c| c.is_file())
 }
 
 /// 定位引擎根目录（含引擎入口的目录）。优先级：
-/// 1. O2A_ROOT 环境变量（显式指定，含 proxy.py 才用）
-/// 2. 开发模式：从 cwd 向上最多 6 层找含 proxy.py 的目录
+/// 1. O2A_ROOT 环境变量（显式指定，含引擎标记才用）
+/// 2. 开发模式：从 cwd 向上最多 6 层找含 config.json 的目录
 /// 3. 打包资源目录（绿色版内嵌引擎）——仅当 cwd 向上找不到时兜底，
 ///    避免 dev 模式下 resource_dir（target/debug）混入引擎文件时被误判为打包版
 fn find_root(app: &tauri::App) -> PathBuf {
@@ -106,34 +108,6 @@ fn find_root(app: &tauri::App) -> PathBuf {
         }
     }
     std::env::current_dir().unwrap_or_default()
-}
-
-fn find_python() -> String {
-    if let Ok(p) = std::env::var("O2A_PYTHON") {
-        if Path::new(&p).exists() {
-            return p;
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let shims = Path::new(&home).join(".pyenv").join("shims").join("python3");
-        if shims.exists() {
-            return shims.to_string_lossy().to_string();
-        }
-    }
-    for c in [
-        "/opt/homebrew/bin/python3",
-        "/usr/local/bin/python3",
-        "/usr/bin/python3",
-    ] {
-        if Path::new(c).exists() {
-            return c.to_string();
-        }
-    }
-    if cfg!(windows) {
-        "python".to_string()
-    } else {
-        "python3".to_string()
-    }
 }
 
 /// 把可能是目录的路径归一化为具体文件：已存在目录或以分隔符结尾 → 目录下 filename；否则当作文件。
@@ -179,8 +153,50 @@ fn saved_config_override(settings_file: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(s))
 }
 
-/// config.json 位置优先级：O2A_CONFIG 环境变量 > UI 保存的设置 > 默认项目根
-/// （proxy.py 所在目录，Windows/macOS 一致）。
+/// UI 保存的「统一位置」（settings.json 的 "root" 字段，一个目录）。
+/// 该目录统一承载 config.json / auth.json / pricing.json / plans.json /
+/// cache_stats / logs，见 [`base_dir`]。
+fn saved_root_override(settings_file: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(settings_file).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let s = v.get("root")?.as_str()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(s);
+    if p.is_dir() {
+        Some(p)
+    } else {
+        // 目录被删除/改名后不再生效，避免所有路径指向不存在的位置
+        None
+    }
+}
+
+/// 统一位置（base dir）：config.json / auth.json / pricing.json / plans.json /
+/// cache_stats / logs 六类文件的共同基目录。优先级：
+/// 1. `O2A_ROOT` 环境变量（含引擎标记才认，与 [`find_root`] 同判据；启动脚本/命令行覆盖）
+/// 2. UI 保存的「统一位置」（settings.json 的 "root"）
+/// 3. 绿色版：持久用户目录（settings.json 同目录，避免写进 .app 包内）
+/// 4. 引擎根目录（[`AppState::root`]，开发态即项目根）
+fn base_dir(state: &AppState) -> PathBuf {
+    if let Ok(p) = std::env::var("O2A_ROOT") {
+        let p = PathBuf::from(p);
+        if is_engine_root(&p) {
+            return p;
+        }
+    }
+    if let Some(p) = saved_root_override(&state.settings_file) {
+        return p;
+    }
+    if state.persistent_config {
+        if let Some(d) = state.settings_file.parent() {
+            return d.to_path_buf();
+        }
+    }
+    state.root.clone()
+}
+
+/// config.json 位置优先级：O2A_CONFIG 环境变量 > 旧版「配置文件位置」设置 > 统一位置。
 fn config_path(state: &AppState) -> PathBuf {
     if let Some(p) = env_resolved_path_opt("O2A_CONFIG", "config.json") {
         return p;
@@ -188,20 +204,11 @@ fn config_path(state: &AppState) -> PathBuf {
     if let Some(p) = saved_config_override(&state.settings_file) {
         return to_file_if_dir(&p, "config.json");
     }
-    if state.persistent_config {
-        // 绿色版：配置文件放持久用户目录（与 settings.json 同目录），
-        // 避免资源解压临时目录被清理导致配置丢失
-        return state
-            .settings_file
-            .parent()
-            .map(|d| d.join("config.json"))
-            .unwrap_or_else(|| state.root.join("config.json"));
-    }
-    state.root.join("config.json")
+    base_dir(state).join("config.json")
 }
 
 /// auth.json 位置：优先 O2A_AUTH 环境变量；未指定时跟随 config.json 所在目录，
-/// 保证整套配置一起迁移（与 proxy.py 的解析逻辑一致）。
+/// 保证整套配置一起迁移。
 fn auth_path(state: &AppState) -> PathBuf {
     if let Some(p) = env_resolved_path_opt("O2A_AUTH", "auth.json") {
         return p;
@@ -209,7 +216,29 @@ fn auth_path(state: &AppState) -> PathBuf {
     config_path(state)
         .parent()
         .map(|d| d.join("auth.json"))
-        .unwrap_or_else(|| state.root.join("auth.json"))
+        .unwrap_or_else(|| base_dir(state).join("auth.json"))
+}
+
+/// pricing.json 位置：O2A_PRICING 环境变量 > 统一位置。
+fn pricing_path(state: &AppState) -> PathBuf {
+    env_resolved_path_opt("O2A_PRICING", "pricing.json")
+        .unwrap_or_else(|| base_dir(state).join("pricing.json"))
+}
+
+/// plans.json 位置：O2A_PLANS 环境变量 > 统一位置。
+fn plans_path(state: &AppState) -> PathBuf {
+    env_resolved_path_opt("O2A_PLANS", "plans.json")
+        .unwrap_or_else(|| base_dir(state).join("plans.json"))
+}
+
+/// 统计目录缺省值（配置里未写 cache_stats_dir 时）：统一位置下的 data/cache_stats。
+fn default_stats_dir(state: &AppState) -> PathBuf {
+    base_dir(state).join("data").join("cache_stats")
+}
+
+/// 代理日志目录：统一位置下的 logs/（不存在时按需创建，见 proxy::log_path）。
+fn logs_dir(state: &AppState) -> PathBuf {
+    base_dir(state).join("logs")
 }
 
 fn read_auth(state: &AppState) -> serde_json::Value {
@@ -243,7 +272,7 @@ fn auth_key_for(auth: &serde_json::Value, id: &str, name: &str) -> Option<String
     None
 }
 
-/// 统计目录解析：配置里显式指定（相对路径基于项目根）则用之，否则用系统用户数据目录。
+/// 统计目录解析：配置里显式指定（相对路径基于统一位置）则用之，否则用缺省目录。
 fn stats_dir(state: &AppState) -> PathBuf {
     match read_config_value(state)
         .ok()
@@ -254,10 +283,10 @@ fn stats_dir(state: &AppState) -> PathBuf {
             if p.is_absolute() {
                 p
             } else {
-                state.root.join(p)
+                base_dir(state).join(p)
             }
         }
-        _ => state.default_stats_dir.clone(),
+        _ => default_stats_dir(state),
     }
 }
 
@@ -430,11 +459,6 @@ fn position_panel(app: &tauri::AppHandle, win: &tauri::WebviewWindow) -> Result<
 #[tauri::command]
 fn resolve_root(state: State<'_, AppState>) -> String {
     state.root.to_string_lossy().to_string()
-}
-
-#[tauri::command]
-fn resolve_python(state: State<'_, AppState>) -> String {
-    state.python.clone()
 }
 
 #[tauri::command]
@@ -840,7 +864,6 @@ fn get_status_impl(state: &AppState) -> Result<serde_json::Value, String> {
     }
     Ok(serde_json::json!({
         "root": state.root.to_string_lossy().to_string(),
-        "python": state.python,
         "statsDir": stats_dir(state).to_string_lossy().to_string(),
         "services": out,
     }))
@@ -1303,27 +1326,52 @@ fn emit_panel_visible(app: &tauri::AppHandle, visible: bool) {
 /// 查询当前生效的配置文件位置（用于 UI 展示与编辑）。
 #[tauri::command]
 fn get_config_location(state: State<'_, AppState>) -> serde_json::Value {
-    let env_set = std::env::var_os("O2A_CONFIG")
+    location_info(&state)
+}
+
+/// 当前生效位置信息：统一位置 + 六类文件的实际路径 + 来源。
+/// `source`：env（O2A_ROOT/O2A_CONFIG 等环境变量）> settings（UI 保存的统一位置）
+/// > green（绿色版持久目录）> default（引擎根/项目根）。
+fn location_info(state: &AppState) -> serde_json::Value {
+    let saved_root = saved_root_override(&state.settings_file);
+    let legacy_config = saved_config_override(&state.settings_file);
+    // O2A_ROOT 是整体覆盖（统一位置本身），此时 UI 设置完全无效 → 锁定卡片
+    let env_locked = std::env::var_os("O2A_ROOT")
         .map(|v| !v.is_empty())
         .unwrap_or(false);
-    let saved = saved_config_override(&state.settings_file);
-    let source = if env_set {
+    // 其余环境变量只覆盖单项（config / auth / 定价 / 套餐 / 统计），提示但不锁定
+    let env_overrides: Vec<&str> = ["O2A_CONFIG", "O2A_AUTH", "O2A_PRICING", "O2A_PLANS", "CACHE_STATS_DIR"]
+        .into_iter()
+        .filter(|k| std::env::var_os(k).map(|v| !v.is_empty()).unwrap_or(false))
+        .collect();
+    let source = if env_locked {
         "env"
-    } else if saved.is_some() {
+    } else if saved_root.is_some() || legacy_config.is_some() {
         "settings"
+    } else if state.persistent_config {
+        "green"
     } else {
         "default"
     };
+    let base = base_dir(state);
     serde_json::json!({
-        "config": config_path(&state),
-        "auth": auth_path(&state),
+        "base": base,
+        "config": config_path(state),
+        "auth": auth_path(state),
+        "pricing": pricing_path(state),
+        "plans": plans_path(state),
+        "stats": stats_dir(state),
+        "logs": logs_dir(state),
         "source": source,
-        "saved": saved,
+        "envLocked": env_locked,
+        "envOverrides": env_overrides,
+        "saved": saved_root.or(legacy_config),
         "settings_file": state.settings_file,
     })
 }
 
-/// UI 保存配置文件位置覆盖；path 为空串 = 恢复默认。
+/// UI 保存统一位置；path 为空串 = 恢复默认。
+/// path 可以是目录（推荐），也可以是 config.json 文件路径 —— 后者取所在目录作为统一位置。
 /// 返回保存后生效的位置信息（同 get_config_location）。
 #[tauri::command]
 fn set_config_location(state: State<'_, AppState>, path: String) -> Result<serde_json::Value, String> {
@@ -1336,29 +1384,44 @@ fn set_config_location(state: State<'_, AppState>, path: String) -> Result<serde
         .unwrap_or_else(|| serde_json::json!({}));
 
     if raw.is_empty() {
-        // 恢复默认：移除 override，重新走环境变量 / 项目根
+        // 恢复默认：移除 override，重新走环境变量 / 引擎根
         if let Some(obj) = v.as_object_mut() {
+            obj.remove("root");
             obj.remove("config");
         }
     } else {
         let loc = PathBuf::from(&raw);
-        let resolved = to_file_if_dir(&loc, "config.json");
-        // 父目录必须存在（配置文件本身可不存在，首次创建场景）；目录已存在亦可
-        if let Some(parent) = resolved.parent() {
-            let parent = parent.to_path_buf();
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                return Err(format!("目录不存在: {}", parent.display()));
+        // 目录 → 目录本身；文件（如 .../config.json）→ 所在目录
+        let base = if loc.is_dir() {
+            loc.clone()
+        } else {
+            loc.parent().map(|p| p.to_path_buf()).unwrap_or_default()
+        };
+        if base.as_os_str().is_empty() || !base.is_dir() {
+            return Err(format!("目录不存在: {}", base.display()));
+        }
+        if !base.join("config.json").exists() {
+            // 允许首次创建，仅提示（位置仍生效）
+            // 目录写权限不可用时后续保存配置会报错，这里能提前发现
+            let probe = base.join(".o2a-write-test");
+            match std::fs::write(&probe, b"") {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&probe);
+                }
+                Err(e) => return Err(format!("目录不可写: {} ({e})", base.display())),
             }
         }
         if let Some(obj) = v.as_object_mut() {
+            // 统一位置：同时清掉旧版「config 文件位置」覆盖，避免它抢优先级
+            obj.remove("config");
             obj.insert(
-                "config".into(),
-                serde_json::Value::String(loc.to_string_lossy().to_string()),
+                "root".into(),
+                serde_json::Value::String(base.to_string_lossy().to_string()),
             );
             obj.insert(
                 "_readme".into(),
                 serde_json::Value::String(
-                    "由 o2a-proxy 桌面端写入：覆盖默认配置文件位置（config.json / auth.json 跟随）".into(),
+                    "由 o2a-proxy 桌面端写入：统一位置目录（config.json / auth.json / pricing.json / plans.json / cache_stats / logs 均在此目录下；环境变量 O2A_ROOT 等优先级更高）".into(),
                 ),
             );
         }
@@ -1370,7 +1433,7 @@ fn set_config_location(state: State<'_, AppState>, path: String) -> Result<serde
     std::fs::write(&state.settings_file, serde_json::to_string_pretty(&v).unwrap_or_default())
         .map_err(|e| e.to_string())?;
 
-    Ok(get_config_location(state))
+    Ok(location_info(&state))
 }
 
 /// 通知前端悬浮窗可见性（按窗口 label）：隐藏时暂停轮询。
@@ -1607,7 +1670,6 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             resolve_root,
-            resolve_python,
             read_config,
             save_config,
             get_status,
@@ -1648,24 +1710,17 @@ pub fn run() {
 
             let root = find_root(app);
             // 绿色版判定：root 来自打包资源目录（非 O2A_ROOT、非开发目录）
-            let resource_root = app
-                .path()
-                .resource_dir()
-                .ok()
+            let resource_dir = app.path().resource_dir().ok();
+            let resource_root = resource_dir
+                .clone()
                 .filter(|d| is_engine_root(d));
             let persistent_config =
                 std::env::var_os("O2A_ROOT").is_none() && resource_root.as_ref() == Some(&root);
-            // 引擎二进制定位；缺失时回退 python+proxy_async.py（过渡期，外部 python 引擎仍可用）
-            let engine_binary = resolve_engine_binary(&root);
-            if engine_binary.is_none() {
-                eprintln!("[引擎] 未找到 o2a-engine 二进制（O2A_ENGINE / 项目根 / 程序同目录），回退 python 引擎");
-            }
+            // 引擎二进制定位；缺失时 start_service 将报错（不再回退 python 引擎）
+            let engine_binary = resolve_engine_binary(&root, resource_dir.as_deref());
             let state = AppState {
                 root: root.clone(),
-                python: find_python(),
                 engine_binary,
-                // 默认统计目录：应用（项目根）下的相对目录（data/cache_stats）
-                default_stats_dir: root.join("data").join("cache_stats"),
                 settings_file: settings_path(app),
                 persistent_config,
                 children: Arc::new(Mutex::new(HashMap::new())),

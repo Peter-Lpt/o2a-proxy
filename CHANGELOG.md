@@ -26,6 +26,17 @@
 
 ### 变更
 
+- **桌面端「统一位置」设置（配置/密钥/定价/套餐/统计/日志一处设定）**：原先面板只能改 `config.json`/`auth.json`
+  的位置，`pricing.json`/`plans.json`/`cache_stats`/`logs` 仍各自绑定「引擎根目录」（其中日志目录根本没有任何
+  设置项）。现引入统一位置 `base_dir`，六类文件全部由它派生：`<base>/config.json`、`<base>/auth.json`、
+  `<base>/pricing.json`、`<base>/plans.json`、`<base>/data/cache_stats`、`<base>/logs`。面板「配置」页的
+  「配置文件位置」卡片升级为「统一位置」，填目录（或 `config.json` 文件路径 → 取所在目录）即六类同时切换，
+  卡片实时列出六类实际生效路径与来源标签（环境变量 / UI 设置 / 绿色版默认 / 默认位置）。优先级：
+  `O2A_ROOT`（整体覆盖，设置后卡片置灰）> UI 设置（`settings.json` 的 `root` 字段）> 绿色版持久目录 > 引擎根；
+  单项环境变量 `O2A_CONFIG`/`O2A_AUTH`/`O2A_PRICING`/`O2A_PLANS`/`CACHE_STATS_DIR` 仍可覆盖对应项并在卡片上提示。
+  运行时切换后配置立即重载，运行中的服务需重启才按新位置读写；旧位置的日志/统计文件不做迁移。桌面端 spawn
+  引擎时以统一位置为 cwd，并把定价/套餐/统计路径显式传给引擎，两端解析基准一致。旧的 `config` 字段设置继续兼容。
+
 - **上游自动重试（可配置）**：新增独立重试模块 `crates/o2a-retry/src/retry.rs`（指数退避+抖动、`Retry-After`
   优先、厂商无关判定框架）+ `crates/o2a-retry/src/qianwen.rs`（千问平台 429 判据表：`Throttling.RateQuota`/
   `AllocationQuota`/`BurstRate`/`Concurrency` 等自愈型限流值得重试，`CommodityNotPurchased`/
@@ -41,6 +52,10 @@
 - **桌面端**：优先 spawn `o2a-engine` 二进制（`O2A_ENGINE` > 项目根 > 贴身目录 > `target/release/`），不再依赖系统 Python；找不到二进制时保留旧 Python 引擎回退（过渡期）
 
 ### 修复
+
+- **打包版引擎定位兜底资源目录**：`resolve_engine_binary` 新增资源目录（macOS `Contents/Resources`）候选。
+  此前打包版若以项目根为 cwd 启动，`find_root` 会按开发态判定引擎根 = 项目根，而项目根并无 `o2a-engine`
+  （引擎只在资源目录里），导致「未找到 o2a-engine 引擎二进制」，且 autostart 路径静默失败、日志文件为空。
 
 - **桌面端退出后代理端口残留**：引擎 watchdog 原先在启动瞬间快照 `getppid()`，若桌面端在引擎
   初始化期间就退出，快照会记成 1（被 launchd 收养的孤儿），之后 `getppid()` 恒等于 1，
