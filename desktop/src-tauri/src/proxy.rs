@@ -131,8 +131,8 @@ fn log_path(state: &AppState, name: &str) -> PathBuf {
         .chars()
         .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .collect();
-    // 日志统一收拢到项目根 logs/（目录不存在时自动创建）
-    let dir = state.root.join("logs");
+    // 日志统一收拢到统一位置下的 logs/（目录不存在时自动创建）
+    let dir = crate::logs_dir(state);
     let _ = std::fs::create_dir_all(&dir);
     dir.join(format!("proxy_{}.log", safe))
 }
@@ -239,16 +239,18 @@ pub fn start_service(state: &AppState, name: &str) -> Result<(), String> {
     // 引擎初始化耗时可能超过桌面端退出窗口，若引擎自己快照 getppid()，
     // 父进程已死时快照到 1（孤儿）永不退出；传 PID 则无此竞态。
     cmd.arg("--parent").arg(std::process::id().to_string());
-    // 定价文件：root 下存在时显式传入（引擎默认解析为 env > config 同目录 > cwd）
-    let pricing = state.root.join("pricing.json");
-    let plans = state.root.join("plans.json");
+    // 定价文件：统一位置下存在时显式传入（引擎默认解析为 env > config 同目录 > cwd）
+    let pricing = crate::pricing_path(state);
+    let plans = crate::plans_path(state);
     if pricing.is_file() {
         cmd.env("O2A_PRICING", &pricing);
     }
     if plans.is_file() {
         cmd.env("O2A_PLANS", &plans);
     }
-    cmd.current_dir(&state.root)
+    // cwd 设为统一位置：引擎对相对路径（cache_stats_dir / 本地 token 文件）的
+    // 解析基准与桌面端一致
+    cmd.current_dir(crate::base_dir(state))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // Windows 下禁用子进程控制台窗口（CREATE_NO_WINDOW）：
@@ -259,7 +261,7 @@ pub fn start_service(state: &AppState, name: &str) -> Result<(), String> {
         cmd.creation_flags(0x08000000);
     }
     if !has_stats_dir {
-        cmd.env("CACHE_STATS_DIR", &state.default_stats_dir);
+        cmd.env("CACHE_STATS_DIR", crate::default_stats_dir(state));
     }
     // 配置位置显式传给子进程（--config/--auth 与 env 双保险，与旧逻辑一致）
     cmd.env("O2A_CONFIG", &config_path);
@@ -525,8 +527,8 @@ mod tests {
 
     #[test]
     fn settings_override_resolves_config_and_auth() {
-        // 环境变量优先级高于设置：测试环境若设置了 O2A_CONFIG 则跳过（不保证设置生效）
-        if std::env::var_os("O2A_CONFIG").is_some() {
+        // 环境变量优先级高于设置：测试环境若设置了 O2A_CONFIG / O2A_ROOT 则跳过（不保证设置生效）
+        if std::env::var_os("O2A_CONFIG").is_some() || std::env::var_os("O2A_ROOT").is_some() {
             return;
         }
         let root = std::env::temp_dir().join(format!("o2a_settings_test_{}", std::process::id()));
@@ -536,7 +538,6 @@ mod tests {
         let state = AppState {
             root: root.clone(),
             engine_binary: None,
-            default_stats_dir: root.join("data").join("cache_stats"),
             settings_file: settings.clone(),
             persistent_config: false,
             children: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -582,6 +583,73 @@ mod tests {
     }
 
     #[test]
+    fn unified_location_derives_all_paths() {
+        // 环境变量优先级更高：设置了位置类环境变量则跳过（不保证 UI 设置生效）
+        if [
+            "O2A_ROOT",
+            "O2A_CONFIG",
+            "O2A_AUTH",
+            "O2A_PRICING",
+            "O2A_PLANS",
+            "CACHE_STATS_DIR",
+        ]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some())
+        {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("o2a_unified_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let settings = root.join("settings.json");
+        let state = AppState {
+            root: root.clone(),
+            engine_binary: None,
+            settings_file: settings.clone(),
+            persistent_config: false,
+            children: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            shared_float: Mutex::new(String::new()),
+        };
+
+        // 1) 未设置统一位置：六类路径全部落在引擎根
+        assert_eq!(crate::base_dir(&state), root);
+        assert_eq!(crate::config_path(&state), root.join("config.json"));
+        assert_eq!(crate::auth_path(&state), root.join("auth.json"));
+        assert_eq!(crate::pricing_path(&state), root.join("pricing.json"));
+        assert_eq!(crate::plans_path(&state), root.join("plans.json"));
+        assert_eq!(crate::logs_dir(&state), root.join("logs"));
+        assert_eq!(
+            crate::default_stats_dir(&state),
+            root.join("data").join("cache_stats")
+        );
+
+        // 2) 设置统一位置（目录）：六类路径全部跟随，一处设置即全部统一
+        let base = root.join("shared-data");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(
+            &settings,
+            serde_json::to_string(&serde_json::json!({"root": base})).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(crate::base_dir(&state), base);
+        assert_eq!(crate::config_path(&state), base.join("config.json"));
+        assert_eq!(crate::auth_path(&state), base.join("auth.json"));
+        assert_eq!(crate::pricing_path(&state), base.join("pricing.json"));
+        assert_eq!(crate::plans_path(&state), base.join("plans.json"));
+        assert_eq!(crate::logs_dir(&state), base.join("logs"));
+        assert_eq!(
+            crate::stats_dir(&state),
+            base.join("data").join("cache_stats")
+        );
+
+        // 3) 统一位置目录失效（被删除）后不再生效，回落引擎根
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!(crate::base_dir(&state), root);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn start_service_failure_notified_via_event() {
         // start_service 即返回成功；启动失败由监视线程推 proxy-start-failed 事件。
         // 引擎二进制 + 缺 API Key 配置：select_services 过滤后无可用服务 → 启动即退出
@@ -609,7 +677,6 @@ mod tests {
         let state = AppState {
             root: root.clone(),
             engine_binary: Some(root.join("o2a-engine")),
-            default_stats_dir: root.join("data").join("cache_stats"),
             settings_file: root.join("settings.json"),
             persistent_config: false,
             children: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -661,7 +728,6 @@ mod tests {
         let state = AppState {
             root: root.clone(),
             engine_binary: Some(root.join("o2a-engine")),
-            default_stats_dir: root.join("data").join("cache_stats"),
             settings_file: root.join("settings.json"),
             persistent_config: false,
             children: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -735,7 +801,7 @@ mod tests {
         let state = AppState {
             root: root.clone(),
             engine_binary: None,
-            default_stats_dir: root.join("data").join("cache_stats"),
+            
             settings_file: root.join("settings.json"),
             persistent_config: false,
             children: Arc::new(Mutex::new(std::collections::HashMap::new())),
