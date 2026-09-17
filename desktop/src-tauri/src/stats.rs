@@ -1182,12 +1182,17 @@ pub fn get_daily(
         let recs = read_records(dir, &ds, &pricing, &aliases, &no_cost_services, Some(month_cum));
         let mut req = 0usize;
         let mut cost = 0.0f64;
+        // token 口径与顶部 KPI 一致：input + cache_read + output（不含 cache_write）
+        let mut tokens = 0i64;
         for r in recs.iter().filter(|r| matches_service(r, service, service_id, primary)) {
             req += 1;
             cost += r["cost"].as_f64().unwrap_or(0.0);
+            tokens += r["input_tokens"].as_i64().unwrap_or(0)
+                + r["cache_read_tokens"].as_i64().unwrap_or(0)
+                + r["output_tokens"].as_i64().unwrap_or(0);
         }
         // cost 四舍五入到 4 位小数，与其余统计口径一致
-        out.push(json!({"date": ds, "requests": req, "cost": (cost * 10000.0).round() / 10000.0}));
+        out.push(json!({"date": ds, "requests": req, "tokens": tokens, "cost": (cost * 10000.0).round() / 10000.0}));
     }
     let v = json!({"daily": out});
     DAILY_CACHE
@@ -1354,6 +1359,8 @@ mod tests {
         let arr = dl["daily"].as_array().unwrap();
         assert_eq!(arr.len(), 2);
         assert_eq!(arr[1]["requests"], 3);
+        // token 口径 = input + cache_read + output：每条 1000+400+200 = 1600，3 条共 4800
+        assert_eq!(arr[1]["tokens"], 4800);
 
         let live = get_live(&dir.join("cache_stats"), "svc1", "", "svc1").unwrap();
         assert_eq!(live["records"].as_array().unwrap().len(), 3);

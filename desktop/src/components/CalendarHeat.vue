@@ -5,7 +5,7 @@
       <span class="cal-title">{{ view.year }}年{{ view.month + 1 }}月</span>
       <button class="cal-nav" title="下一月" @click="shiftMonth(1)">▶</button>
       <div class="cal-dim" role="group" aria-label="热力维度">
-        <button class="cal-dim-btn" :class="{ active: dim === 'requests' }" @click="dim = 'requests'">请求</button>
+        <button class="cal-dim-btn" :class="{ active: dim === 'tokens' }" @click="dim = 'tokens'">Token</button>
         <button v-if="showCost" class="cal-dim-btn" :class="{ active: dim === 'cost' }" @click="dim = 'cost'">费用</button>
       </div>
       <span class="cal-legend"><i class="lg" style="opacity:0.15"></i><i class="lg" style="opacity:0.4"></i><i class="lg" style="opacity:0.65"></i><i class="lg" style="opacity:1"></i><span>少→多</span></span>
@@ -34,8 +34,10 @@
             ></button>
           </template>
         </div>
-        <span class="cal-hint">点两次同一天 = 单选该天</span>
       </div>
+      <!-- 右侧留白：父组件可通过 aside 插槽放模型占比图例（dim 随热力维度联动）
+           无插槽内容时不渲染任何节点，布局与原来一致 -->
+      <slot name="aside" :dim="dim" />
     </div>
   </div>
 </template>
@@ -43,6 +45,7 @@
 <script setup lang="ts">
 import { onMounted, ref, watch } from "vue";
 import { api } from "../api";
+import { fmtNum } from "../format";
 
 const props = defineProps<{ service: string; showCost?: boolean }>();
 const emit = defineEmits<{
@@ -53,15 +56,15 @@ const emit = defineEmits<{
 const BLUE = [79, 140, 255]; // --blue
 const DOWS = ["一", "二", "三", "四", "五", "六", "日"];
 
-const daily = ref<Record<string, { requests: number; cost: number }>>({});
+const daily = ref<Record<string, { requests: number; tokens: number; cost: number }>>({});
 const start = ref<string | null>(null); // 区间起点
 const end = ref<string | null>(null); // 区间终点
-const dim = ref<"requests" | "cost">("requests"); // 热力维度
-// 订阅制服务（无价格）时强制回到请求数维度
+const dim = ref<"tokens" | "cost">("tokens"); // 热力维度：消耗 token / 费用
+// 订阅制服务（无价格）时强制回到 token 维度
 watch(
   () => props.showCost,
   (v) => {
-    if (v === false) dim.value = "requests";
+    if (v === false) dim.value = "tokens";
   }
 );
 const view = ref<{ year: number; month: number }>({
@@ -72,6 +75,7 @@ const view = ref<{ year: number; month: number }>({
 interface Cell {
   date: string;
   requests: number;
+  tokens: number;
   cost: number;
   disabled: boolean;
   style: string;
@@ -97,7 +101,7 @@ function buildCells() {
   const total = Math.ceil((lead + daysInMonth) / 7) * 7;
   const today = startOfDay(new Date());
   const vals = Object.values(daily.value);
-  const maxReq = Math.max(1, ...vals.map((v) => v.requests));
+  const maxTok = Math.max(1, ...vals.map((v) => v.tokens));
   const maxCost = Math.max(1e-6, ...vals.map((v) => v.cost));
   const arr: (Cell | null)[] = [];
   for (let i = 0; i < total; i++) {
@@ -109,29 +113,31 @@ function buildCells() {
     const d = new Date(year, month, day);
     const date = toISO(d);
     const disabled = d.getTime() > today.getTime();
-    const info = daily.value[date] || { requests: 0, cost: 0 };
+    const info = daily.value[date] || { requests: 0, tokens: 0, cost: 0 };
     const reqTitle = info.requests > 0 ? ` · ${info.requests} 次` : " · 无请求";
+    const tokTitle = info.tokens > 0 ? ` · ${fmtNum(info.tokens)} tok` : "";
     const costTitle = props.showCost !== false && info.cost > 0 ? ` · ¥${info.cost.toFixed(4)}` : "";
     arr.push({
       date,
       requests: info.requests,
+      tokens: info.tokens,
       cost: info.cost,
       disabled,
-      style: disabled ? "" : heatStyle(info, maxReq, maxCost),
-      title: `${date}${reqTitle}${costTitle}`,
+      style: disabled ? "" : heatStyle(info, maxTok, maxCost),
+      title: `${date}${tokTitle}${reqTitle}${costTitle}`,
     });
   }
   cells.value = arr;
 }
 
-// 热力色：0 → 弱底；>0 按相对最大值分档深浅（请求数 / 费用两套归一化）
+// 热力色：0 → 弱底；>0 按相对最大值分档深浅（token / 费用两套归一化）
 function heatStyle(
-  info: { requests: number; cost: number },
-  maxReq: number,
+  info: { tokens: number; cost: number },
+  maxTok: number,
   maxCost: number
 ): string {
-  const v = dim.value === "cost" ? info.cost : info.requests;
-  const max = dim.value === "cost" ? maxCost : maxReq;
+  const v = dim.value === "cost" ? info.cost : info.tokens;
+  const max = dim.value === "cost" ? maxCost : maxTok;
   if (v <= 0) return `background: rgba(${BLUE[0]},${BLUE[1]},${BLUE[2]},0.07)`;
   const t = max > 0 ? v / max : 0;
   const a = 0.2 + t * 0.8;
@@ -191,15 +197,19 @@ function shiftMonth(delta: number) {
 }
 
 async function load() {
+  // 先把当月格子铺出来（无数据时为空态）：日历打开、翻月、切服务时
+  // 左侧不再空白，也不会残留上个月的格子，数据到了再上色。
+  buildCells();
   try {
     const { year, month } = view.value;
     const first = toISO(new Date(year, month, 1));
     const last = toISO(new Date(year, month + 1, 0));
     const d = await api.getDaily(props.service, first, last);
-    const map: Record<string, { requests: number; cost: number }> = {};
+    const map: Record<string, { requests: number; tokens: number; cost: number }> = {};
     (d?.daily || []).forEach((x: any) => {
       map[x.date] = {
         requests: Number(x.requests || 0),
+        tokens: Number(x.tokens || 0),
         cost: Number(x.cost || 0),
       };
     });
