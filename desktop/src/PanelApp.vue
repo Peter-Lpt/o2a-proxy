@@ -554,7 +554,7 @@ const runningList = computed(() =>
 );
 const onMeta = computed(() =>
   runningList.value.length
-    ? "运行中 · " + runningList.value.map((s: any) => "127.0.0.1:" + s.listen_address).join(" / ")
+    ? "运行中 · " + runningList.value.map((s: any) => s.listen_address).join(" / ")
     : "运行中"
 );
 const offMeta = computed(() => {

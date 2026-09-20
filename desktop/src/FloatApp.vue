@@ -1,12 +1,15 @@
 <template>
   <div class="float" :class="{ on: anyActive }" data-tauri-drag-region="deep">
     <div class="head">
-      <span class="hdot" :class="[headInner, { ring: headRing }]" :title="headDotTitle"></span>
+      <span class="hdot" :class="[dotFill, dotRing]" :title="headDotTitle"></span>
       <!-- 全平台统一：单悬浮窗，下拉在窗口内直接切换服务（保持打开） -->
       <div class="svc-sel" data-tauri-drag-region="false" title="切换服务（窗口内直接切换）">
         <SelectBox v-model="selValue" :options="floatOptions" size="sm" placeholder="全部" />
       </div>
-      <span class="sub">{{ statusText }}</span>
+      <div class="runbar" :title="barTitle">
+        <span v-for="c in barCells" :key="c.name" class="cell" :class="{ running: c.running, busy: c.busy, cur: c.current }"></span>
+        <span v-if="barMore" class="more">+{{ barMore }}</span>
+      </div>
       <button class="x" title="打开主面板" data-tauri-drag-region="false" @click="openPanel"><Icon name="panel" :size="12" /></button>
       <button class="x" title="关闭悬浮看板" data-tauri-drag-region="false" @click="closeFloat"><Icon name="x" :size="12" /></button>
     </div>
@@ -120,48 +123,67 @@ const floatOptions = computed(() => [
   })),
 ]);
 
-// 服务状态：灰=未运行，绿=运行空闲，busy(琥珀闪烁)=正在处理
-function svcState(s: any): "gray" | "green" | "busy" {
-  if (!s.running) return "gray";
-  return s.task?.active ? "busy" : "green";
+// 服务状态文案（运行条 tooltip 用）：灰=未启动，绿=已启动无请求，琥珀=有请求未结束
+function svcStateTxt(s: any): string {
+  if (!s.running) return "未启动";
+  return s.task?.active ? "有请求处理中" : "已启动";
 }
 
-// 全局：任一服务有任务在跑则闪烁
+// 全局：任一服务有请求未结束（驱动窗口边框与「全部」视图圆点）
 const anyActive = computed(() =>
   (status.value.services || []).some((s: any) => s.task?.active)
 );
 const anyRunning = computed(() => (status.value.services || []).some((s: any) => s.running));
 
-// 头部状态点：随当前视图变化。全部视图=全局聚合；单服务视图=该服务自身状态
-const headInner = computed<"gray" | "green" | "busy">(() => {
+// 圆点填充（当前视图，语义对齐 task.active=有请求未结束）：
+// 灰=未启动，绿=已启动无请求，琥珀=有请求未结束
+const dotFill = computed<"off" | "ready" | "busy">(() => {
   const svc = floatService.value;
-  const svcs = status.value.services || [];
-  if (svc) {
-    const s = svcs.find((x: any) => x.name === svc);
-    return s ? svcState(s) : "gray";
+  if (!svc) {
+    if (anyActive.value) return "busy";
+    return anyRunning.value ? "ready" : "off";
   }
-  if (anyActive.value) return "busy";
-  if (anyRunning.value) return "green";
-  return "gray";
+  const cur = (status.value.services || []).find((x: any) => x.name === svc);
+  if (!cur?.running) return "off";
+  return cur.task?.active ? "busy" : "ready";
 });
-// 外环（天蓝）：仅单服务视图，且存在其他 running 服务时给出提示
-const headRing = computed<boolean>(() => {
+// 圆点色环（仅单服务视图）：其他服务已启动=绿环，其中有请求未结束=琥珀环
+const dotRing = computed<"" | "run" | "busy">(() => {
   const svc = floatService.value;
-  if (!svc) return false;
-  return (status.value.services || []).some((x: any) => x.name !== svc && x.running);
+  if (!svc) return "";
+  const others = (status.value.services || []).filter((x: any) => x.name !== svc && x.running);
+  if (!others.length) return "";
+  return others.some((x: any) => x.task?.active) ? "busy" : "run";
 });
 const headDotTitle = computed(() => {
-  const svc = floatService.value;
-  const name =
-    (status.value.services || []).find((x: any) => x.name === svc)?.name || "全部";
-  const stateTxt =
-    headInner.value === "busy"
-      ? `${name}：正在处理`
-      : headInner.value === "green"
-        ? `${name}：运行中`
-        : `${name}：未运行`;
-  return headRing.value ? `${stateTxt}；其他服务有运行` : stateTxt;
+  const name = floatService.value || "全部";
+  const fillTxt =
+    dotFill.value === "busy" ? "有请求处理中" : dotFill.value === "ready" ? "已启动" : "未启动";
+  const ringTxt =
+    dotRing.value === "busy"
+      ? "；其他服务有请求处理中"
+      : dotRing.value === "run"
+        ? "；其他服务已启动"
+        : "";
+  return `${name}：${fillTxt}${ringTxt}`;
 });
+
+// 运行条：每格=一个服务（固定配置顺序，与下拉/面板标签一致），替代原端口文本
+const BAR_MAX = 8;
+const barCells = computed(() =>
+  (status.value.services || []).slice(0, BAR_MAX).map((s: any) => ({
+    name: s.name,
+    running: !!s.running,
+    busy: !!s.task?.active,
+    current: !!floatService.value && s.name === floatService.value,
+  }))
+);
+const barMore = computed(() => Math.max(0, (status.value.services || []).length - BAR_MAX));
+const barTitle = computed(() =>
+  (status.value.services || [])
+    .map((s: any) => `${s.name} :${s.port} · ${svcStateTxt(s)}`)
+    .join("\n")
+);
 const now1min = computed(() => {
   const cutoff = Date.now() - 300_000;
   return (records.value || []).filter((r: any) => {
@@ -169,17 +191,6 @@ const now1min = computed(() => {
     return !isNaN(ts) && ts >= cutoff;
   });
 });
-const runningMeta = computed(() => {
-  const list = (status.value.services || []).filter((s: any) => s.running);
-  return list.length ? list.map((s: any) => ":" + s.port).join(" ") : "运行中";
-});
-const statusText = computed(() =>
-  anyRunning.value
-    ? now1min.value.length
-      ? runningMeta.value
-      : "运行中 · 等待请求"
-    : "已停止"
-);
 
 const min1 = computed(() => {
   const list = now1min.value;
@@ -386,16 +397,18 @@ onUnmounted(() => {
 }
 .float.on { border-color: rgba(52, 211, 153, 0.4); }
 .head { display: flex; align-items: center; gap: 6px; padding: 8px 10px 4px; flex: none; }
-/* 头部状态点：内点=当前视图状态（灰停/绿闲/琥珀闪忙），
-   外环天蓝=单服务视图下其他服务有在跑 */
+/* 头部状态点：填充=当前视图请求状态（灰=未启动 / 绿=已启动无请求 / 琥珀=有请求未结束），
+   色环=单服务视图下其他服务的状态（绿=已启动 / 琥珀=有请求）；
+   环与填充之间留 1px 浮窗底色间隙，同色时也能看出是环 */
 .hdot {
   width: 9px; height: 9px; border-radius: 50%;
-  background: #3a4250; border: 1.5px solid transparent;
+  background: var(--dot-idle);
   flex: none;
 }
-.hdot.green { background: var(--green); }
-.hdot.busy { background: var(--amber); animation: blink 1.6s ease-in-out infinite; }
-.hdot.ring { border-color: var(--cyan); }
+.hdot.ready { background: var(--green); }
+.hdot.busy { background: var(--amber); }
+.hdot.ring-run { box-shadow: 0 0 0 1px var(--float-bg), 0 0 0 2.5px var(--green); }
+.hdot.ring-busy { box-shadow: 0 0 0 1px var(--float-bg), 0 0 0 2.5px var(--amber); }
 @keyframes blink { 50% { opacity: 0.3; } }
 /* 服务切换下拉：融入悬浮窗配色——按钮透明背景 + 浮窗同款边框（--glass-border），
    hover 轻亮；菜单用浮窗底色（--float-bg），避免与面板输入框风格割裂 */
@@ -415,7 +428,14 @@ onUnmounted(() => {
   background: var(--float-bg);
   border: 1px solid var(--glass-border);
 }
-.sub { color: var(--muted); font-size: 10.5px; margin-left: 2px; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* 运行条：每格=一个服务（固定配置顺序，与下拉/面板标签一致）；灰=未启动，
+   绿=已启动无请求，琥珀+呼吸=有请求未结束；当前服务在单服务视图下加高标记 */
+.runbar { display: flex; align-items: center; gap: 3px; flex: 1; min-width: 0; overflow: hidden; margin-left: 2px; }
+.cell { width: 8px; height: 4px; border-radius: 2px; background: var(--dot-idle); flex: none; }
+.cell.running { background: var(--green); }
+.cell.busy { background: var(--amber); animation: blink 1.2s ease-in-out infinite; }
+.cell.cur { height: 8px; }
+.more { font-size: 9.5px; color: var(--muted); flex: none; }
 .x {
   width: 18px; height: 18px; border: none; border-radius: 5px;
   background: transparent; color: var(--muted); cursor: pointer; font-size: 11px; line-height: 1;

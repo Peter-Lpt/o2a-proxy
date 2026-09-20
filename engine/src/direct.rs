@@ -17,7 +17,7 @@ use o2a_config::Service;
 use o2a_convert::convert_usage;
 
 use crate::handlers::error_response;
-use crate::proxy::{build_target, merge_request_attribution, stats_meta};
+use crate::proxy::{build_target_with_path, merge_request_attribution, stats_meta};
 use crate::sse_pump::{next_chunk, raw_line, send_stream_error, sse_response, split_line};
 use crate::state::{classify, ServiceState};
 
@@ -65,12 +65,13 @@ fn merge_usage(latest: &mut Value, u: &Value) {
 pub async fn direct_stream(
     st: Arc<ServiceState>,
     svc: &Service,
+    path: &str,
     body: Vec<u8>,
     query: Option<&str>,
     req_start: Instant,
     client_headers: &axum::http::HeaderMap,
 ) -> Response {
-    let target = build_target(svc, query);
+    let target = build_target_with_path(svc, path, query);
     tracing::info!("[FWD][direct] forwarding stream url={target} bytes={}", body.len());
 
     let up = st
@@ -255,12 +256,13 @@ pub async fn direct_stream(
 pub async fn direct_non_stream(
     st: Arc<ServiceState>,
     svc: &Service,
+    path: &str,
     body: Vec<u8>,
     query: Option<&str>,
     req_start: Instant,
     client_headers: &axum::http::HeaderMap,
 ) -> Response {
-    let target = build_target(svc, query);
+    let target = build_target_with_path(svc, path, query);
     tracing::info!(
         "[FWD][direct] forwarding(non-stream) url={target} bytes={} elapsed={:.3}s",
         body.len(),

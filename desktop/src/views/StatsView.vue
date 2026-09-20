@@ -140,7 +140,12 @@
             <button class="icon-btn" :class="{ spinning: statsLoading }" title="刷新" @click="loadStats()"><Icon name="refresh" :size="12" /></button>
           </div>
         </div>
-        <CalendarHeat v-if="calOpen" :service="statsService" :show-cost="showCost" @select="onCalSelect" @quick="onCalQuick" />
+        <CalendarHeat v-if="calOpen" :service="statsService" :show-cost="showCost" @select="onCalSelect" @quick="onCalQuick">
+          <!-- 右侧留白：模型消耗占比环形图（口径跟随日历「请求 / 费用」维度） -->
+          <template #aside="{ dim }">
+            <ModelShare :models="stats.byModel || []" :dim="dim" />
+          </template>
+        </CalendarHeat>
 
         <div v-if="statsError" class="stats-err"><Icon name="alert" :size="12" />{{ statsError }}</div>
 
@@ -249,6 +254,7 @@ import {
 import CalendarHeat from "../components/CalendarHeat.vue";
 import Icon from "../components/Icon.vue";
 import LineChart from "../components/LineChart.vue";
+import ModelShare from "../components/ModelShare.vue";
 import QuotaCard from "../components/QuotaCard.vue";
 import SelectBox from "../components/SelectBox.vue";
 import Spark from "../components/Spark.vue";
