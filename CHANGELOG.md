@@ -66,6 +66,9 @@
 
 ### 修复
 
+- **服务列表视图锁死无法收起**：`useListView` 原为 `listMode || 服务数 > 6`，服务多于 6 个时该式恒真，
+  点切换按钮只翻转 `listMode`、永远盖不过自动规则，列表一直展开关不上。现改为纯手动切换
+  （默认标签栏，偏好存 localStorage），自动展开规则删除；`Ctrl+K` 快速跳转仍会按需拉出列表。
 - **direct 透传丢弃同级端点路径后缀**：`anthropic_url` 写成完整端点（如 `http://h/v1/messages`）时，入站路径一律
   按该字面地址转发，同级端点 `/v1/messages/count_tokens` 因此被上游当成普通对话处理。现入站路径与基址路径同源时
   把剩余后缀拼回目标地址（`http://h/v1/messages/count_tokens`），不同源或基址带 query 时退回原行为，且只在

@@ -466,13 +466,12 @@ function removeById(id: string) {
   if (s) removeSvc(s);
 }
 
-// ----------  服务列表视图（>6 服务自动启用，或手动切换；拖动行 ⠿ 调整顺序） ----------
+// ----------  服务列表视图（手动切换，偏好持久化；拖动行 ⠿ 调整顺序） ----------
 const LIST_PREF_KEY = "o2a.panel.listView";
-const listMode = ref(localStorage.getItem(LIST_PREF_KEY) === "1");
-const useListView = computed(() => listMode.value || serviceList.value.length > 6);
+const useListView = ref(localStorage.getItem(LIST_PREF_KEY) === "1");
 function toggleListView() {
-  listMode.value = !listMode.value;
-  localStorage.setItem(LIST_PREF_KEY, listMode.value ? "1" : "0");
+  useListView.value = !useListView.value;
+  localStorage.setItem(LIST_PREF_KEY, useListView.value ? "1" : "0");
 }
 const listRows = computed<ServiceRow[]>(() =>
   (cfg.services || []).map((s: any) => {
@@ -1104,7 +1103,7 @@ const listViewRef = ref<InstanceType<typeof ServiceListView> | null>(null);
 function onGlobalKeydown(e: KeyboardEvent) {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
-    if (!listMode.value) toggleListView();
+    if (!useListView.value) toggleListView();
     nextTick(() => listViewRef.value?.focusList());
   } else if (e.key === "Escape") {
     if (confirmBox.value || toastAction.value) return; // 弹层优先自行处理
