@@ -13,6 +13,9 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 #[cfg(target_os = "windows")]
+mod win_tcp;
+
+#[cfg(target_os = "windows")]
 mod ffi {
     #[repr(C)]
     pub struct POINT {
@@ -387,7 +390,19 @@ fn open_path(p: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// 端口是否有进程在 listen。
+/// Windows 走系统监听表（见 `win_tcp`）：那里连未监听端口不返回 RST 而是丢弃 SYN，
+/// connect 探测要烧满超时（实测 200ms/端口；mac/Linux 立即 RST，~0.2ms）。
+/// 表查询不可用时回退 connect 探测（结论一致，只是慢）。
 pub(crate) fn port_open(host: &str, port: u16) -> bool {
+    #[cfg(target_os = "windows")]
+    if let Some(listening) = win_tcp::is_listening(host, port) {
+        return listening;
+    }
+    connect_probe(host, port)
+}
+
+fn connect_probe(host: &str, port: u16) -> bool {
     let addr = (host, port).to_socket_addrs().ok().and_then(|mut it| it.next());
     let Some(addr) = addr else {
         return false;
@@ -635,8 +650,13 @@ fn is_port_open(host: String, port: u16) -> bool {
     crate::port_open(&host, port)
 }
 
+/// 托盘菜单重建的签名（启用的服务 id + 名称 + 运行态）。
+/// 状态轮询每 3s 调一次 rebuild_tray_menu，签名未变即直接返回，避免持续的系统 shell 调用。
+static TRAY_SIG: Mutex<Option<String>> = Mutex::new(None);
+
 ///  托盘逐服务启停：按当前配置重建托盘菜单（含每服务 启动/停止 项）。
-/// 在 get_status 轮询与 save_config 后调用 —— 面板打开期间保持菜单与运行态同步。
+/// 由 get_status 轮询调用（唯一调用点）—— 面板打开期间保持菜单与运行态同步。
+
 fn rebuild_tray_menu(app: &tauri::AppHandle) -> tauri::Result<()> {
     use tauri::menu::{MenuItem, PredefinedMenuItem, Submenu};
     let state = app.state::<AppState>();
@@ -646,6 +666,33 @@ fn rebuild_tray_menu(app: &tauri::AppHandle) -> tauri::Result<()> {
         .and_then(|s| s.as_array())
         .cloned()
         .unwrap_or_default();
+    let sig = {
+        let mut children = state.children.lock().unwrap();
+        let mut parts: Vec<String> = Vec::new();
+        for s in &services {
+            if !s.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true) {
+                continue;
+            }
+            let sid = s.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if sid.is_empty() {
+                continue;
+            }
+            let name = s.get("comment").and_then(|v| v.as_str()).unwrap_or("");
+            let alive = children
+                .get_mut(sid)
+                .map(|c| c.try_wait().ok().flatten().is_none())
+                .unwrap_or(false);
+            parts.push(format!("{sid}\u{1}{name}\u{1}{alive}"));
+        }
+        parts.join("\u{2}")
+    };
+    {
+        let mut last = TRAY_SIG.lock().unwrap();
+        if last.as_deref() == Some(sig.as_str()) {
+            return Ok(());
+        }
+        *last = Some(sig);
+    }
     let panel_i = MenuItem::with_id(app, "panel", "打开面板", true, None::<&str>)?;
     let float_i = MenuItem::with_id(app, "float", "悬浮看板", true, None::<&str>)?;
     let start_all_i = MenuItem::with_id(app, "start_all", "启动全部代理", true, None::<&str>)?;
@@ -780,6 +827,21 @@ async fn get_status(app: tauri::AppHandle) -> Result<serde_json::Value, String> 
     Ok(out)
 }
 
+/// get_status 的单服务快照：配置字段 + 受管子进程存活态。
+/// 端口探测与 /status 请求都在锁外进行，故先把这些字段搬出来。
+struct StatusRow {
+    sid: String,
+    name: String,
+    enabled: bool,
+    port: u16,
+    host: String,
+    mode: String,
+    model: serde_json::Value,
+    context_1m: serde_json::Value,
+    token: String,
+    child_alive: bool,
+}
+
 fn get_status_impl(state: &AppState) -> Result<serde_json::Value, String> {
     let cfg = read_config_value(state)?;
     let top_token = cfg
@@ -788,79 +850,82 @@ fn get_status_impl(state: &AppState) -> Result<serde_json::Value, String> {
         .unwrap_or("")
         .to_string();
     let services = cfg.get("services").cloned().unwrap_or_else(|| serde_json::json!([]));
-    let mut children = state.children.lock().unwrap();
-    let mut out = Vec::new();
-    if let Some(arr) = services.as_array() {
-        for s in arr {
+    // 锁内只取快照、随即放锁：端口探测（Windows 监听表 ~1ms，回退 connect 最坏 200ms）
+    // 与 /status 请求（超时 800ms）都是阻塞 I/O，持锁探测会让启停/托盘排在锁后面。
+    let rows: Vec<StatusRow> = {
+        let mut children = state.children.lock().unwrap();
+        let mut rows = Vec::new();
+        for s in services.as_array().map(|a| a.as_slice()).unwrap_or_default() {
             let mode = s.get("mode").and_then(|m| m.as_str()).unwrap_or("claude");
             if mode != "claude" && mode != "codex" && mode != "direct" && mode != "auto" {
                 continue;
             }
-            let name = s
-                .get("comment")
-                .and_then(|c| c.as_str())
-                .unwrap_or("")
-                .to_string();
-            let sid = s
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let enabled = s.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
-            let port: u16 = s
-                .get("listen_address")
-                .and_then(|v| v.as_u64().map(|n| n as u16))
-                .or_else(|| {
-                    s.get("listen_address")
-                        .and_then(|v| v.as_str())
-                        .and_then(|x| x.parse().ok())
-                })
-                .unwrap_or(0);
-            let host = s
-                .get("listen_host")
-                .and_then(|v| v.as_str())
-                .unwrap_or("127.0.0.1")
-                .to_string();
+            let sid = s.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let name = s.get("comment").and_then(|c| c.as_str()).unwrap_or("").to_string();
             // 子进程表 key：桌面端以 id 启停（阶段1 id 化）；保留按 name 兼容查找一个版本周期
-            let child_key: Option<String> = if !sid.is_empty() && children.contains_key(&sid) {
-                Some(sid.clone())
+            let child_key: Option<&str> = if !sid.is_empty() && children.contains_key(&sid) {
+                Some(sid.as_str())
             } else if children.contains_key(&name) {
-                Some(name.clone())
+                Some(name.as_str())
             } else {
                 None
             };
             let child_alive = child_key
-                .and_then(|k| children.get_mut(&k))
+                .and_then(|k| children.get_mut(k))
                 .map(|c| c.try_wait().ok().flatten().is_none())
                 .unwrap_or(false);
-            let running = child_alive || (port > 0 && port_open(&host, port));
-            let mut svc = serde_json::json!({
-                "id": sid,
-                "name": name,
-                "running": running,
-                "enabled": enabled,
-                "port": port,
-                "host": host,
-                "mode": mode,
-                "model": s.get("model").cloned().unwrap_or(serde_json::Value::Null),
-                "context_1m": s.get("context_1m").cloned().unwrap_or(serde_json::Value::Bool(false)),
-            });
-            // 服务在跑时探 /status 拿实时任务状态（active/last_finish 等）
-            if running && port > 0 {
-                let mut token = s
-                    .get("auth_token")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if token.is_empty() {
-                    token = top_token.clone();
-                }
-                if let Some(task) = fetch_task_status(&host, port, &token) {
-                    svc["task"] = task;
-                }
+            let mut token = s.get("auth_token").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if token.is_empty() {
+                token = top_token.clone();
             }
-            out.push(svc);
+            rows.push(StatusRow {
+                sid,
+                name,
+                enabled: s.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
+                port: s
+                    .get("listen_address")
+                    .and_then(|v| v.as_u64().map(|n| n as u16))
+                    .or_else(|| {
+                        s.get("listen_address")
+                            .and_then(|v| v.as_str())
+                            .and_then(|x| x.parse().ok())
+                    })
+                    .unwrap_or(0),
+                host: s
+                    .get("listen_host")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("127.0.0.1")
+                    .to_string(),
+                mode: mode.to_string(),
+                model: s.get("model").cloned().unwrap_or(serde_json::Value::Null),
+                context_1m: s.get("context_1m").cloned().unwrap_or(serde_json::Value::Bool(false)),
+                token,
+                child_alive,
+            });
         }
+        rows
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let running = r.child_alive || (r.port > 0 && port_open(&r.host, r.port));
+        let mut svc = serde_json::json!({
+            "id": r.sid,
+            "name": r.name,
+            "running": running,
+            "enabled": r.enabled,
+            "port": r.port,
+            "host": r.host,
+            "mode": r.mode,
+            "model": r.model,
+            "context_1m": r.context_1m,
+        });
+        // 服务在跑时探 /status 拿实时任务状态（active/last_finish 等）
+        if running && r.port > 0 {
+            if let Some(task) = fetch_task_status(&r.host, r.port, &r.token) {
+                svc["task"] = task;
+            }
+        }
+        out.push(svc);
     }
     Ok(serde_json::json!({
         "root": state.root.to_string_lossy().to_string(),

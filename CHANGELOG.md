@@ -66,6 +66,18 @@
 
 ### 修复
 
+- **Windows 启停点击后长时间无反馈（1.3~2.3s，且面板发卡）**：Windows 上连未监听的回环端口不返回 RST
+  而是丢弃 SYN，`port_open` 的 connect 探测必须烧满 200ms 超时（实测 205ms/端口；macOS/Linux 立即 RST，
+  ~0.2ms）。`get_status` 串行探测 5 个未运行服务即 1.04s，且全程持有 `children` 互斥锁，启停/托盘都排在
+  锁后；托盘菜单还在每次轮询无条件重建。现改为三处：
+  ① Windows 走 `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_LISTENER)` 查系统监听表（实测 288µs/端口，
+  5 个端口 1.44ms vs 原 1025ms），不再受 accept 队列占满导致的「在跑却显示未跑」误判影响；查询失败或
+  host 非 IP 字面量时回退 connect 探测。新增 `desktop/src-tauri/src/win_tcp.rs`，结构体字段顺序照 SDK
+  `tcpmib.h`（v4 行 24 字节、v6 行 56 字节，remote 字段在 `dwOwningPid` 之前，漏写会步长错位）。
+  ② `get_status_impl` 锁内只取快照、随即放锁，端口探测与 `/status` 请求全部移到锁外。
+  ③ 托盘菜单按「服务 id + 名称 + 运行态」签名变化才重建（原先每 3s 无条件重建一次）。
+  结果：Windows 点击启停的反馈延迟 ~1.3~2.3s → ~5ms。
+
 - **服务列表视图锁死无法收起**：`useListView` 原为 `listMode || 服务数 > 6`，服务多于 6 个时该式恒真，
   点切换按钮只翻转 `listMode`、永远盖不过自动规则，列表一直展开关不上。现改为纯手动切换
   （默认标签栏，偏好存 localStorage），自动展开规则删除；`Ctrl+K` 快速跳转仍会按需拉出列表。
