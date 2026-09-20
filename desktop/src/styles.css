@@ -20,6 +20,8 @@
   --red: #f87171;
   --red-dim: rgba(248, 113, 113, 0.12);
   --cyan: #22d3ee;
+  /* 状态点/运行条「未启动」灰：对深色浮窗底对比 ≈3.3:1 */
+  --dot-idle: #5a6780;
   --radius: 12px;
   --font-ui: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
   --font-mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
@@ -70,6 +72,8 @@
   --red: #d64040;
   --red-dim: rgba(214, 64, 64, 0.1);
   --cyan: #0891b2;
+  /* 浅色主题浮窗底为白：对比 ≈3.4:1 */
+  --dot-idle: #7f8ba3;
   --hairline: rgba(15, 23, 42, 0.07);
   --scrollbar: rgba(15, 23, 42, 0.15);
   --glass-bg: rgba(255, 255, 255, 0.9);
@@ -159,7 +163,7 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 .orb {
   position: relative;
   width: 9px; height: 9px; border-radius: 50%; flex: none;
-  background: var(--muted-2);
+  background: var(--dot-idle);
 }
 .orb::after {
   content: ""; position: absolute; inset: -4px; border-radius: 50%;
@@ -175,7 +179,7 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   70% { transform: scale(1.6); opacity: 0; }
   100% { transform: scale(1.6); opacity: 0; }
 }
-.orb.stopped { background: var(--muted-2); }
+.orb.stopped { background: var(--dot-idle); }
 /* 忙碌态：任一服务有活跃任务时琥珀闪烁 */
 .orb.busy {
   background: var(--amber);
@@ -275,7 +279,7 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   border-color: rgba(79, 140, 255, 0.55);
   background: var(--blue-dim);
 }
-.svc-tab .dot { width: 6px; height: 6px; border-radius: 50%; background: #38445c; transition: all 0.2s; }
+.svc-tab .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--dot-idle); transition: all 0.2s; }
 .svc-tab .dot.on {
   background: var(--green);
   box-shadow: 0 0 6px var(--green);
@@ -283,7 +287,6 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 .svc-tab .dot.busy {
   background: var(--amber);
   box-shadow: 0 0 6px var(--amber);
-  animation: blink 1.4s ease-in-out infinite;
 }
 .svc-tab .power {
   font-size: 10px; opacity: 0.75;
@@ -322,8 +325,10 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   border: 1px solid rgba(52, 211, 153, 0.25);
   color: var(--green);
 }
-.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted-2); flex: none; }
-.dot.on { background: var(--green); box-shadow: 0 0 8px var(--green); animation: blink 1.6s ease-in-out infinite; }
+/* 状态点统一三态（与悬浮窗圆点一致）：灰=未启动，绿=已启动无请求，琥珀=有请求未结束 */
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--dot-idle); flex: none; }
+.dot.on { background: var(--green); box-shadow: 0 0 8px var(--green); }
+.dot.busy { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
 .dot.off { background: var(--amber); }
 @keyframes blink { 50% { opacity: 0.35; } }
 .on-tag {
