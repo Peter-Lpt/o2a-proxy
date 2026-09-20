@@ -95,7 +95,21 @@ pub fn display_model(service: &Service, model: &str) -> String {
 
 /// 拼接上游地址与客户端查询参数（如 ?beta=true）。
 pub fn build_target(service: &Service, query: Option<&str>) -> String {
-    let target = service.target_url().to_string();
+    append_query(service.target_url().to_string(), query)
+}
+
+/// direct 透传目标地址：入站路径相对 upstream 基址的后缀拼回地址上。
+///
+/// `anthropic_url` 通常写成完整端点（如 `http://h/v1/messages`），此前一律按字面
+/// 地址转发，导致同级端点 `/v1/messages/count_tokens` 被上游当成普通对话处理。
+/// 路径不同源（无法安全判定后缀）时退回 `build_target` 原行为。
+pub fn build_target_with_path(service: &Service, path: &str, query: Option<&str>) -> String {
+    let base = service.target_url();
+    let target = path_suffix_join(base, path).unwrap_or_else(|| base.to_string());
+    append_query(target, query)
+}
+
+fn append_query(target: String, query: Option<&str>) -> String {
     match query {
         Some(q) if !q.is_empty() => {
             let sep = if target.contains('?') { "&" } else { "?" };
@@ -103,6 +117,31 @@ pub fn build_target(service: &Service, query: Option<&str>) -> String {
         }
         _ => target,
     }
+}
+
+/// `path` 与 `base` 的路径部分同源时返回 `base + 剩余后缀`，否则 None。
+///
+/// 例：`http://h/v1/messages` + `/v1/messages/count_tokens` →
+/// `http://h/v1/messages/count_tokens`；`http://h/v1` + `/v1/messages` →
+/// `http://h/v1/messages`。
+pub fn path_suffix_join(base: &str, path: &str) -> Option<String> {
+    if base.contains('?') || path.is_empty() {
+        return None;
+    }
+    let scheme_end = base.find("://")? + 3;
+    let base_path = match base[scheme_end..].find('/') {
+        Some(i) => &base[scheme_end + i..],
+        None => "",
+    };
+    let suffix = path.strip_prefix(base_path)?;
+    if suffix.is_empty() {
+        return Some(base.to_string());
+    }
+    // 只在路径边界上拼接，避免 /v1/mess + ages 这类半截匹配
+    if !suffix.starts_with('/') && !base_path.ends_with('/') {
+        return None;
+    }
+    Some(format!("{base}{suffix}"))
 }
 
 /// 上游 JSON 请求头（对齐 `upstream_headers`：Content-Type + Bearer）。
@@ -388,9 +427,11 @@ pub async fn handle_proxy(st: Arc<ServiceState>, req: Request) -> Response {
                 body
             };
             if stream {
-                direct::direct_stream(st, &svc, body, query.as_deref(), req_start, &client_headers).await
+                direct::direct_stream(st, &svc, &path, body, query.as_deref(), req_start, &client_headers)
+                    .await
             } else {
-                direct::direct_non_stream(st, &svc, body, query.as_deref(), req_start, &client_headers).await
+                direct::direct_non_stream(st, &svc, &path, body, query.as_deref(), req_start, &client_headers)
+                    .await
             }
         }
         DispatchMode::Auto => {

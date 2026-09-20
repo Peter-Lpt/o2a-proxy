@@ -78,7 +78,8 @@ async fn spawn_mock(
             axum::routing::post(handler.clone()),
         )
         .route("/v1/responses", axum::routing::post(handler.clone()))
-        .route("/v1/messages", axum::routing::post(handler))
+        .route("/v1/messages", axum::routing::post(handler.clone()))
+        .route("/v1/messages/count_tokens", axum::routing::post(handler))
         .with_state(());
 
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -363,6 +364,70 @@ async fn codex_chat_passthrough_normalizes_developer_role() {
     assert_eq!(body["messages"][1]["role"], "user");
     // 整包透传：不补 max_tokens（对齐 Python：passthrough 不重建、不补字段）
     assert!(body.get("max_tokens").is_none());
+}
+
+#[tokio::test]
+async fn direct_preserves_path_suffix_for_count_tokens() {
+    let mock = spawn_mock(
+        200,
+        Vec::new(),
+        Some(br#"{"input_tokens":13}"#.to_vec()),
+        Duration::from_millis(1),
+    )
+    .await;
+    let sink = Arc::new(CapturingSink(Mutex::new(Vec::new())));
+    let svc = service(
+        "svc-dir-ct",
+        ClientKind::Anthropic,
+        Some(OpenaiApi::AnthropicMessages),
+        String::new(),
+        format!("{}/v1/messages", mock.addr),
+    );
+    let (port, _st) = spawn_service_with_sink(svc, sink).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/v1/messages/count_tokens"))
+        .json(&json!({"model": "claude-x", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(resp.text().await.unwrap(), r#"{"input_tokens":13}"#);
+    // 同级端点必须带着后缀打到上游，而不是被截成 /v1/messages
+    let captured = mock.captured.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].0, "/v1/messages/count_tokens");
+}
+
+// ---------------------------------------------------------------------------
+// direct 路径后缀拼接（纯函数契约）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn path_suffix_join_rules() {
+    use crate::proxy::path_suffix_join;
+    // 完整端点 + 同级后缀
+    assert_eq!(
+        path_suffix_join("http://h/v1/messages", "/v1/messages/count_tokens").as_deref(),
+        Some("http://h/v1/messages/count_tokens")
+    );
+    // 同路径 → 原样
+    assert_eq!(
+        path_suffix_join("http://h/v1/messages", "/v1/messages").as_deref(),
+        Some("http://h/v1/messages")
+    );
+    // 基址只到 /v1 也成立
+    assert_eq!(
+        path_suffix_join("http://h/v1", "/v1/messages").as_deref(),
+        Some("http://h/v1/messages")
+    );
+    // 半截匹配（/v1/mess + ages）拒绝
+    assert_eq!(path_suffix_join("http://h/v1/mess", "/v1/messages"), None);
+    // 不同源路径 → 不拼
+    assert_eq!(path_suffix_join("http://h/api/v1/messages", "/v1/messages"), None);
+    // 空路径 / 基址带 query → 不拼
+    assert_eq!(path_suffix_join("http://h/v1/messages", ""), None);
+    assert_eq!(path_suffix_join("http://h/v1/messages?a=1", "/v1/messages/x"), None);
 }
 
 // ---------------------------------------------------------------------------

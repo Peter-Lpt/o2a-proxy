@@ -47,6 +47,10 @@
 
 ### 修复
 
+- **direct 透传丢弃同级端点路径后缀**：`anthropic_url` 写成完整端点（如 `http://h/v1/messages`）时，入站路径一律
+  按该字面地址转发，同级端点 `/v1/messages/count_tokens` 因此被上游当成普通对话处理。现入站路径与基址路径同源时
+  把剩余后缀拼回目标地址（`http://h/v1/messages/count_tokens`），不同源或基址带 query 时退回原行为，且只在
+  路径边界拼接（`/v1/mess` + `ages` 这类半截匹配不拼）。
 - **打包版引擎定位兜底资源目录**：`resolve_engine_binary` 新增资源目录（macOS `Contents/Resources`）候选。
   此前打包版若以项目根为 cwd 启动，`find_root` 会按开发态判定引擎根 = 项目根，而项目根并无 `o2a-engine`
   （引擎只在资源目录里），导致「未找到 o2a-engine 引擎二进制」，且 autostart 路径静默失败、日志文件为空。
