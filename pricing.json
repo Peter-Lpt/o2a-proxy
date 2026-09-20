@@ -353,6 +353,56 @@
         "batch": false,
         "batch_note": "页面未公布 Batch File / Batch Chat 折扣价，暂不启用批量价"
       },
+      "deepseek-v4.1-flash": {
+        "category": "third-party",
+        "note": "用户口述价格，未填 source 链接",
+        "tiers": [
+          { "range": "unlimited", "input": 1, "output": 4, "cache_hit": 0.1 }
+        ],
+        "cache": true,
+        "modifiers": [
+          {
+            "type": "schedule",
+            "note": "按东八区时段计价（timestamp 缺失时回退闲时价）",
+            "windows": [
+              {
+                "from": "22:00",
+                "to": "08:00",
+                "override": {
+                  "input": 1,
+                  "output": 4,
+                  "cache_read": 0.1,
+                  "cache_write": 1
+                },
+                "note": "闲时价（东八区 22:00-次日 08:00）"
+              },
+              {
+                "from": "08:00",
+                "to": "22:00",
+                "override": {
+                  "input": 2,
+                  "output": 8,
+                  "cache_read": 0.2,
+                  "cache_write": 2
+                },
+                "note": "忙时价（东八区 08:00-22:00）"
+              }
+            ]
+          }
+        ],
+        "context_length": "1M",
+        "max_input": "1M",
+        "max_output": "393K",
+        "thinking": {
+          "max_input": "1M",
+          "max_output": "393K",
+          "max_chain_of_thought": "393K"
+        },
+        "rate_limit": {
+          "tpm": "12M",
+          "rpm": "150K"
+        }
+      },
       "ZHIPU/GLM-5.3-Flash": {
         "category": "third-party",
         "source": "https://www.qianwenai.com/models/ZHIPU%2FGLM-5.3-Flash",
