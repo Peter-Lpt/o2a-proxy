@@ -31,9 +31,6 @@ pub fn classify_final(finish_reason: Option<&str>, has_tool_call: bool) -> bool 
 
 #[derive(Clone)]
 struct ToolBuf {
-    /// Python 缓冲里的 id 字段从不回读（开块时直接用 tc_id）；保留以对齐源结构
-    #[allow(dead_code)]
-    id: String,
     name: String,
     input_str: String,
 }
@@ -374,7 +371,6 @@ impl ChunkTranslator {
                     self.tool_input_buf.insert(
                         block_idx,
                         ToolBuf {
-                            id: tc_id.to_string(),
                             name: tc_name.to_string(),
                             input_str: input_str.clone(),
                         },

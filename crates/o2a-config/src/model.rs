@@ -126,20 +126,8 @@ impl ModelsMap {
         self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
     }
 
-    pub fn contains_key(&self, key: &str) -> bool {
-        self.get(key).is_some()
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = (&String, &String)> {
-        self.0.iter().map(|(k, v)| (k, v))
-    }
-
     pub fn keys(&self) -> impl Iterator<Item = &String> {
         self.0.iter().map(|(k, _)| k)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
     }
 
     /// {上游名: 对外名}（统计按对外名记录用），对齐 `reverse_models_map`。
@@ -174,7 +162,6 @@ pub struct Service {
     pub model: String,
     pub override_model: bool,
     pub max_tokens: i64,
-    pub proxy: String,
     /// 入口协议显式声明；None = 未声明（回退 client/auto 识别）
     pub api: Option<OpenaiApi>,
     pub upstream_api: UpstreamApi,
@@ -187,7 +174,6 @@ pub struct Service {
     pub pricing_raw: Value,
     /// 客户端凭证（接入层鉴权）：非空时校验 Authorization: Bearer / x-api-key
     pub auth_token: String,
-    pub order: i64,
     pub enabled: bool,
     pub autostart: bool,
     /// 服务级模型白名单（对外名）；空 = 不限制

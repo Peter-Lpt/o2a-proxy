@@ -56,7 +56,7 @@ pub fn detect_client(path: &str, payload: Option<&Value>) -> &'static str {
     if p.contains("/v1/messages") {
         return "anthropic";
     }
-    if p.contains("/responses") || p.contains("/chat/completions") || p.contains("/completions") {
+    if p.contains("/responses") || p.contains("/completions") {
         return "openai";
     }
     if let Some(Value::Object(obj)) = payload {
@@ -254,20 +254,6 @@ pub fn extract_text(content: &Value) -> String {
             parts.join("\n")
         }
         other => other.to_string(),
-    }
-}
-
-/// 将 Anthropic input_schema 转为 OpenAI function parameters 格式（对齐 `convert_tool_input`）。
-pub fn convert_tool_input(input_schema: &Value) -> Value {
-    match input_schema {
-        Value::Object(obj) => {
-            let mut params = obj.clone();
-            if !params.contains_key("type") {
-                params.insert("type".into(), Value::String("object".into()));
-            }
-            Value::Object(params)
-        }
-        other => other.clone(),
     }
 }
 

@@ -123,7 +123,6 @@ fn test_v0_legacy_config_loads() {
     assert_eq!(services[0].name, "legacy");
     assert!(services[0].enabled); // 缺省启用
     assert!(!services[0].autostart); // 缺省不自启
-    assert_eq!(services[0].order, 0);
     // mode=claude → client=anthropic；账号只有 openai 端点 → mode=claude（转换）
     assert_eq!(services[0].mode(), o2a_config::DispatchMode::Claude);
     assert_eq!(services[0].account.id, "acc-1");
@@ -134,12 +133,10 @@ fn test_v0_legacy_config_loads() {
 fn test_v1_config_new_fields() {
     let tmp = tempfile::tempdir().unwrap();
     let mut svc = svc_min(1);
-    svc["order"] = json!(5);
     svc["enabled"] = json!(false);
     svc["autostart"] = json!(true);
     let p = write_cfg(tmp.path(), &cfg_with_services(json!([svc])));
     let services = load_config_at(&p);
-    assert_eq!(services[0].order, 5);
     assert!(!services[0].enabled);
     assert!(services[0].autostart);
 }

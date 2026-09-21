@@ -91,7 +91,6 @@ impl TaskState {
     }
 }
 
-#[allow(dead_code)]
 fn unix_now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -243,10 +242,8 @@ impl RunnerHandle {
     }
 }
 
-/// 引擎级状态：共享上游客户端 + runner 表（热重载 diff 的操作对象）。
+/// 引擎级状态：runner 表（热重载 diff 的操作对象）。
 pub struct EngineState {
-    #[allow(dead_code)] // 上游请求使用
-    pub client: reqwest::Client,
     pub config_path: std::path::PathBuf,
     pub filter: Option<String>,
     pub runners: RwLock<HashMap<String, RunnerHandle>>,
@@ -263,10 +260,6 @@ pub struct EngineState {
 
 impl EngineState {
     pub fn new(config_path: std::path::PathBuf, filter: Option<String>) -> anyhow::Result<Self> {
-        let client = reqwest::Client::builder()
-            .pool_max_idle_per_host(UPSTREAM_POOL_LIMIT)
-            .use_rustls_tls()
-            .build()?;
         // 统计设置（对齐 Python：CACHE_STATS_* env setdefault + config 顶层字段）
         let cfg_raw: serde_json::Value = std::fs::read_to_string(&config_path)
             .ok()
@@ -284,7 +277,6 @@ impl EngineState {
             None
         };
         Ok(Self {
-            client,
             config_path,
             filter,
             runners: RwLock::new(HashMap::new()),
@@ -426,7 +418,6 @@ mod tests {
             model: model.to_string(),
             override_model: true,
             max_tokens: 4096,
-            proxy: String::new(),
             api: None,
             upstream_api: UpstreamApi::OpenaiCompletions,
             thinking_mode: ThinkingMode::Auto,
@@ -434,7 +425,6 @@ mod tests {
             pricing_extra: None,
             pricing_raw: serde_json::Value::String(String::new()),
             auth_token: String::new(),
-            order: 0,
             enabled: true,
             autostart: false,
             models: Vec::new(),

@@ -17,13 +17,11 @@ o2a-quota = { workspace = true }
 o2a-pricing = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 reqwest = { workspace = true, features = ["gzip"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
-async-trait = "0.1"
 sha2 = "0.10"
 tokio-stream = "0.1"
 chrono = { workspace = true }
@@ -32,4 +30,5 @@ chrono = { workspace = true }
 libc = "0.2"
 
 [dev-dependencies]
+async-trait = "0.1"
 tempfile = "3"

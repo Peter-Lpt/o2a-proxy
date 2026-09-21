@@ -7,7 +7,6 @@ use chrono::Local;
 use filetime::{set_file_mtime, FileTime};
 use serde_json::{json, Value};
 
-use o2a_stats::meta::{build_meta, ReqTiming};
 use o2a_stats::query::{get_account_summary, ServiceSummaryRef, StatsEnv};
 use o2a_stats::registry::{is_cache_stats_enabled_with, StatsRegistry};
 use o2a_stats::stats::{CacheStats, CacheStatsConfig, Usage};
@@ -86,7 +85,7 @@ fn conditional_fields() {
     // 错误记录：usage 空 + error
     stats.record("m", &Usage::default(), Some("upstream HTTP 500"), None, None, false);
     // batch + upstream_model + meta
-    let meta = build_meta(&ReqTiming::new(0.0, Some(1.0), 2.5), 1000);
+    let meta = serde_json::json!({"duration_ms": 2500.0, "first_token_ms": 1000.0, "output_tokens_per_sec": 666.6666666666666});
     stats.record("alias", &usage(10, 20, 0, 1000), None, Some(&meta), Some("m1"), true);
 
     let recs = read_jsonl(&dir);
@@ -366,7 +365,8 @@ fn stats_registry() {
     assert!(std::sync::Arc::ptr_eq(&a, &b));
     a.record("m", &usage(1, 0, 0, 1), None, None, None, false);
     reg.clear_pricing_cache();
-    assert!(dir.join(format!("{}.jsonl", a.today())).exists());
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    assert!(dir.join(format!("{}.jsonl", today)).exists());
 }
 
 #[test]
@@ -385,7 +385,7 @@ fn cache_stats_enabled_rules() {
 fn meta_rounded_to_two_decimals() {
     let dir = tmp_dir("metaround");
     let stats = CacheStats::new(cfg(&dir, "", "", "acc-1"));
-    let meta = build_meta(&ReqTiming::new(0.0, None, 1.234567), 0);
+    let meta = serde_json::json!({"duration_ms": 1234.567});
     stats.record("m", &usage(1, 0, 0, 0), None, Some(&meta), None, false);
     let rec = &read_jsonl(&dir)[0];
     assert_eq!(rec["duration_ms"], 1234.57);

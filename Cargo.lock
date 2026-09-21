@@ -801,7 +801,6 @@ name = "o2a-config"
 version = "0.4.0"
 dependencies = [
  "rand 0.8.8",
- "serde",
  "serde_json",
  "tempfile",
  "tracing",
@@ -832,7 +831,6 @@ dependencies = [
  "o2a-retry",
  "o2a-stats",
  "reqwest",
- "serde",
  "serde_json",
  "sha2",
  "tempfile",
@@ -864,7 +862,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "tracing",
  "url",
 ]
 
@@ -888,7 +885,6 @@ dependencies = [
  "chrono",
  "filetime",
  "o2a-pricing",
- "serde",
  "serde_json",
  "tempfile",
  "tracing",
@@ -1261,7 +1257,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
 dependencies = [
  "serde_core",
- "serde_derive",
 ]
 
 [[package]]

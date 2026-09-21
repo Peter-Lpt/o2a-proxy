@@ -21,9 +21,9 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use crate::adapters::openrouter::or_first;
 use crate::base::{
-    empty_window, make_snapshot, truthy, ts_to_local_naive, QuotaContext, QuotaError,
-    UPSTREAM_TIMEOUT_S,
+    empty_window, make_snapshot, truthy, ts_to_local_naive, QuotaContext, QuotaError, UPSTREAM_TIMEOUT_S,
 };
 use crate::registry::QuotaAdapter;
 
@@ -33,12 +33,6 @@ pub const TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 pub const DEFAULT_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 
 pub struct OpenAICodexAdapter;
-
-fn or_first(vals: Vec<Value>) -> Value {
-    vals.into_iter()
-        .find(truthy)
-        .unwrap_or(Value::Null)
-}
 
 fn str_or_none(v: &Value) -> Option<String> {
     v.as_str().filter(|s| !s.is_empty()).map(|s| s.to_string())

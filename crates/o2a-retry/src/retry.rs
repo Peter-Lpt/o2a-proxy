@@ -232,7 +232,6 @@ fn unit_random(seed: u64, attempt: u64) -> f64 {
 // ---------------------------------------------------------------------------
 
 /// 解析 `Retry-After` 头:秒数或 HTTP-date(相对偏移);失败返回 None(回退指数退避)。
-#[allow(dead_code)]
 pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     let raw = headers.get(header::RETRY_AFTER)?.to_str().ok()?.trim();
     if raw.is_empty() {

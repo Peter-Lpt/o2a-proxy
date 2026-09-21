@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use axum::extract::Request;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use serde_json::{json, Value};
 
 use o2a_config::{DispatchMode, ModelPolicy, OpenaiApi, Service, UpstreamApi};
@@ -20,7 +20,7 @@ use o2a_convert::{
 use crate::claude;
 use crate::codex;
 use crate::direct;
-use crate::handlers::{error_response, openai_error_response};
+use crate::handlers::{error_response, json_response, openai_error_response};
 use crate::state::{ServiceState, MAX_BODY_SIZE};
 
 // 超时常量定义在 state.rs（引擎级共享，ServiceState 构造客户端时使用）
@@ -419,7 +419,7 @@ pub fn apply_model_policy(service: &Service, payload: &mut Value) -> Option<Resp
             sorted.sort();
             let sample = sorted.into_iter().take(10).collect::<Vec<_>>().join(", ");
             Some(json_response(
-                json!({
+                &json!({
                     "type": "error",
                     "error": {
                         "type": "invalid_request_error",
@@ -437,15 +437,6 @@ pub fn apply_model_policy(service: &Service, payload: &mut Value) -> Option<Resp
         }
         ModelPolicy::Passthrough => None,
     }
-}
-
-fn json_response(v: Value, status: StatusCode) -> Response {
-    (
-        status,
-        [(header::CONTENT_TYPE, "application/json")],
-        serde_json::to_vec(&v).unwrap_or_default(),
-    )
-        .into_response()
 }
 
 // ---------------------------------------------------------------------------

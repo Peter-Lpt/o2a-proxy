@@ -624,7 +624,6 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
                     .unwrap_or("")
                     .trim()
                     .to_string(),
-                order: svc.get("order").map(|v| coerce_int(v, i as i64)).unwrap_or(i as i64),
                 enabled: svc.get("enabled").map(|v| v != &Value::Bool(false) && v != &Value::String("false".to_string())).unwrap_or(true),
                 autostart: svc.get("autostart").map(|v| v == &Value::Bool(true) || v == &Value::String("true".to_string())).unwrap_or(false),
                 models,
@@ -647,7 +646,6 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
                     .to_string(),
                 override_model: svc.get("override_model").map(truthy).unwrap_or(true),
                 max_tokens,
-                proxy: std::env::var("HTTP_PROXY").unwrap_or_default(),
                 api,
                 upstream_api,
                 thinking_mode,
@@ -697,7 +695,6 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
                 model,
                 override_model: true,
                 max_tokens,
-                proxy: std::env::var("HTTP_PROXY").unwrap_or_default(),
                 api: None,
                 upstream_api: UpstreamApi::OpenaiCompletions,
                 thinking_mode: ThinkingMode::Auto,
@@ -705,7 +702,6 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
                 pricing_extra: None,
                 pricing_raw: Value::String(String::new()),
                 auth_token: String::new(),
-                order: 0,
                 enabled: true,
                 autostart: false,
                 models: Vec::new(),

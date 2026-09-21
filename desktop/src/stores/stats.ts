@@ -25,7 +25,7 @@ type RangeKey = "today" | "yesterday" | "week" | "lastweek" | "month" | "lastmon
 // 区间档位（历史档由日历点选自定义区间替代，仅今日/本月暴露为主档）
 // 区间档位：下拉可选档 = 主档 + 快捷预设（近7天/近30天）；lastweek/lastmonth
 // 仅保留 label 兼容（原 rangeOptions 死代码， 统一取值集合）
-export const rangeOptions: { value: RangeKey; label: string }[] = [
+const rangeOptions: { value: RangeKey; label: string }[] = [
   { value: "today", label: "今日" },
   { value: "yesterday", label: "昨日" },
   { value: "week", label: "本周" },
@@ -33,7 +33,7 @@ export const rangeOptions: { value: RangeKey; label: string }[] = [
 ];
 // 持久化偏好（）：下拉全集 today/yesterday/week/month/7d/30d 都可记忆，
 // 重启后按同一语义恢复（7d/30d 重算相对日期）；自定义区间不记忆（原行为）
-export function readRangePref(): { range: RangeKey; preset: string | null } {
+function readRangePref(): { range: RangeKey; preset: string | null } {
   try {
     const v = localStorage.getItem("o2a-stats-range");
     if (v === "today" || v === "yesterday" || v === "week" || v === "month") {

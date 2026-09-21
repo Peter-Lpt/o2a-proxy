@@ -35,7 +35,7 @@ pub fn convert_request(req: &Value, service: &Service) -> Value {
 
         if let Some(blocks) = content.as_array() {
             let has_tool_results = blocks.iter().any(|b| {
-                b.get("type").and_then(|t| t.as_str()) == Some("tool_result") && b.is_object()
+                b.get("type").and_then(|t| t.as_str()) == Some("tool_result")
             });
             if has_tool_results {
                 // tool_result 块转 role=tool 消息；交错的 text 块按出现顺序冲刷为 user 消息
@@ -87,7 +87,7 @@ pub fn convert_request(req: &Value, service: &Service) -> Value {
             }
             if role.as_str() == Some("assistant") {
                 let has_tool_uses = blocks.iter().any(|b| {
-                    b.get("type").and_then(|t| t.as_str()) == Some("tool_use") && b.is_object()
+                    b.get("type").and_then(|t| t.as_str()) == Some("tool_use")
                 });
                 if has_tool_uses {
                     let mut text_parts: Vec<String> = Vec::new();

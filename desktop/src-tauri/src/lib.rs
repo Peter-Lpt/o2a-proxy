@@ -472,11 +472,6 @@ fn position_panel(app: &tauri::AppHandle, win: &tauri::WebviewWindow) -> Result<
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-fn resolve_root(state: State<'_, AppState>) -> String {
-    state.root.to_string_lossy().to_string()
-}
-
-#[tauri::command]
 fn read_config(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     let mut cfg = read_config_value(&state)?;
     ensure_service_ids_with_registry(&state, &mut cfg);
@@ -1734,7 +1729,6 @@ pub fn run() {
         )
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
-            resolve_root,
             read_config,
             save_config,
             get_status,
@@ -1744,8 +1738,6 @@ pub fn run() {
             start_service,
             stop_service,
             toggle_service,
-            start_all,
-            stop_all,
             get_stats,
             get_daily,
             get_live,
@@ -1755,7 +1747,6 @@ pub fn run() {
             set_config_location,
             toggle_panel,
             hide_panel,
-            toggle_float,
             toggle_float_for,
             set_float_size,
             quit_app,

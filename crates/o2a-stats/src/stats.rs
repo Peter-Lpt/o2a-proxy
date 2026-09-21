@@ -115,10 +115,6 @@ impl CacheStats {
         s
     }
 
-    pub fn config(&self) -> &CacheStatsConfig {
-        &self.cfg
-    }
-
     /// summary 写入目录：优先按服务 id，无 id 时按服务名（历史行为）。
     pub fn summary_root(&self) -> PathBuf {
         let root = self.cfg.stats_dir.join("summary");
@@ -865,22 +861,6 @@ impl CacheStats {
                 "avg_cache_coverage": if denom_cov > 0.0 { py_round(total[2] / denom_cov, 4) } else { 0.0 },
             }
         })
-    }
-
-    /// 当天日期字符串（本地时间，YYYY-MM-DD）。
-    pub fn today(&self) -> String {
-        fmt_ts(now_local())[..10].to_string()
-    }
-
-    /// 当前小时（本地时间，HH）。
-    pub fn current_hour(&self) -> String {
-        let now = now_local();
-        format!("{:02}", now.hour())
-    }
-
-    /// 当前完整时间戳（本地时间）。
-    pub fn now_ts(&self) -> String {
-        fmt_ts(now_local())
     }
 
     /// 供 /pricing-reload：清空定价与月累计缓存（下次读取自动重算）。

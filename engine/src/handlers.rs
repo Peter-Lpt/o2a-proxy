@@ -35,7 +35,6 @@ pub fn json_response(v: &Value, status: StatusCode) -> Response {
 }
 
 /// Anthropic 风格错误体（对齐 `error_response`；M3 流式/上游错误使用）。
-#[allow(dead_code)]
 pub fn error_response(status: StatusCode, message: &str) -> Response {
     json_response(
         &json!({"type": "error", "error": {"type": "api_error", "message": message}}),

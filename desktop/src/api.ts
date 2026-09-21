@@ -4,7 +4,6 @@ import { fmtCost, fmtNum, fmtPct } from "./format";
 export { fmtCost, fmtNum, fmtPct };
 
 export const api = {
-  resolveRoot: () => invoke<string>("resolve_root"),
   getConfig: () => invoke<any>("read_config"),
   saveConfig: (cfg: any) => invoke<void>("save_config", { cfg }),
   getStatus: () => invoke<any>("get_status"),
@@ -14,8 +13,6 @@ export const api = {
   startService: (name: string) => invoke<void>("start_service", { name }),
   stopService: (name: string) => invoke<void>("stop_service", { name }),
   toggleService: (name: string) => invoke<void>("toggle_service", { name }),
-  startAll: () => invoke<void>("start_all"),
-  stopAll: () => invoke<void>("stop_all"),
   getStats: (service: string, range = "today", start?: string, end?: string, model?: string) =>
     invoke<any>("get_stats", { service, range, start, end, model }),
   getDaily: (service: string, start: string, end: string) =>
@@ -26,7 +23,6 @@ export const api = {
   openConfigFile: () => invoke<void>("open_config_file"),
   getConfigLocation: () => invoke<any>("get_config_location"),
   setConfigLocation: (path: string) => invoke<any>("set_config_location", { path }),
-  toggleFloat: () => invoke<boolean>("toggle_float"),
   toggleFloatFor: (service: string) => invoke<boolean>("toggle_float_for", { service }),
   togglePanel: () => invoke<boolean>("toggle_panel"),
   hidePanel: () => invoke<void>("hide_panel"),

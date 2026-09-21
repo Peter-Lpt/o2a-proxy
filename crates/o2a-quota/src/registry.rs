@@ -29,12 +29,6 @@ pub struct Registry {
     adapters: HashMap<&'static str, Arc<dyn QuotaAdapter>>,
 }
 
-impl Default for Registry {
-    fn default() -> Self {
-        Registry::standard()
-    }
-}
-
 impl Registry {
     /// 全部 8 个内置适配器（对齐 Python 模块级 register 调用）。
     pub fn standard() -> Self {

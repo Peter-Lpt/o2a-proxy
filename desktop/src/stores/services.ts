@@ -122,7 +122,7 @@ watch(activeSvc, (s) => {
     .join("\n");
 });
 
-export function parseModelsMap(text: string): Record<string, string> {
+function parseModelsMap(text: string): Record<string, string> {
   const out: Record<string, string> = {};
   for (const line of String(text || "").split(/\r?\n/)) {
     const idx = line.indexOf("=");

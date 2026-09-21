@@ -26,11 +26,6 @@ use crate::sse_pump::{
 };
 use crate::state::{classify, py_truthy, ServiceState};
 
-/// Python truthiness 局部实现（bool(req.get("input")) 等）。
-fn truthy(v: Option<&Value>) -> bool {
-    v.map(py_truthy).unwrap_or(false)
-}
-
 /// codex 请求的统计模型名（对齐 Python：override ? svc.model : req.model or svc.model）。
 fn stats_model(svc: &Service, req: &Value) -> String {
     if svc.override_model {
@@ -359,7 +354,7 @@ pub async fn openai_stream(
 
     // 请求格式决定响应方向：Responses 入（input 真值）→ 转 Responses 出；
     // Chat Completions 入（messages）→ 上游 SSE 原样透传
-    let is_responses = truthy(req.get("input"));
+    let is_responses = req.get("input").map(py_truthy).unwrap_or(false);
     let model = stats_model(svc, req);
 
     let up = st
@@ -708,7 +703,7 @@ pub async fn openai_non_stream(
     };
     let raw = up.bytes().await.unwrap_or_default();
 
-    let is_responses = truthy(req.get("input"));
+    let is_responses = req.get("input").map(py_truthy).unwrap_or(false);
     let parsed = serde_json::from_slice::<Value>(&raw);
     match parsed {
         Ok(data) => {

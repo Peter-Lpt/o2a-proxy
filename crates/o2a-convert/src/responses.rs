@@ -629,7 +629,7 @@ impl ResponsesStreamTranslator {
         };
         if has_finish {
             // 只收尾内容块（done 事件）；response.completed 延迟到流结束（[DONE]/EOF）
-            // 由 complete() 发射，确保 usage 尾块（标准顺序在 finish_reason 之后）已到达
+            // 由 finish() 发射，确保 usage 尾块（标准顺序在 finish_reason 之后）已到达
             self.close_items(&mut events);
         }
         events
@@ -713,8 +713,8 @@ impl ResponsesStreamTranslator {
         }
     }
 
-    /// 发射 response.completed（含最终 usage），幂等。流结束（[DONE]/EOF）时调用。
-    pub fn complete(&mut self) -> Vec<Value> {
+    /// 完整收尾：done 事件 + response.completed（含最终 usage，幂等；流结束（[DONE]/EOF）时调用，对齐 `_finish`）。
+    pub fn finish(&mut self) -> Vec<Value> {
         let mut events = Vec::new();
         if self.completed {
             return events;
@@ -723,11 +723,6 @@ impl ResponsesStreamTranslator {
         self.completed = true;
         events.push(json!({"type": "response.completed", "response": self.assemble()}));
         events
-    }
-
-    /// 完整收尾：done 事件 + response.completed（幂等，供流结束统一调用，对齐 `_finish`）。
-    pub fn finish(&mut self) -> Vec<Value> {
-        self.complete()
     }
 
     fn assemble(&self) -> Value {

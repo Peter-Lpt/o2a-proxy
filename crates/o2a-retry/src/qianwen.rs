@@ -6,7 +6,7 @@
 
 use axum::http::StatusCode;
 
-pub use crate::retry::{Category, Retry};
+use crate::retry::{Category, Retry};
 
 /// 千问 429 判据表 + 非 429 回退通用规则。
 /// 注意:计费/资源型关键词必须先于“可重试关键词”匹配(避免消息里 "retry" 误判)。

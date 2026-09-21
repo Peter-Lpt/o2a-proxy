@@ -8,7 +8,6 @@ license.workspace = true
 o2a-config = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
-tracing = { workspace = true }
 reqwest = { workspace = true }
 tokio = { workspace = true }
 regex = { workspace = true }
