@@ -403,6 +403,25 @@
           "rpm": "150K"
         }
       },
+      "vanchin/deepseek-v4.1-flash": {
+        "category": "third-party",
+        "note": "用户口述价格，未填 source 链接",
+        "tiers": [
+          { "range": "unlimited", "input": 2, "output": 8, "cache_hit": 0.04 }
+        ],
+        "cache": true,
+        "context_length": "1M",
+        "max_input": "1M",
+        "max_output": "393K",
+        "thinking": {
+          "max_input": "1M",
+          "max_output": "393K"
+        },
+        "rate_limit": {
+          "tpm": "600K",
+          "rpm": "30"
+        }
+      },
       "ZHIPU/GLM-5.3-Flash": {
         "category": "third-party",
         "source": "https://www.qianwenai.com/models/ZHIPU%2FGLM-5.3-Flash",
