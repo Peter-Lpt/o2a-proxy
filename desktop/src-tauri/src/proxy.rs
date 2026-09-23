@@ -288,6 +288,7 @@ pub fn start_service(state: &AppState, name: &str) -> Result<(), String> {
         &host,
         port,
         &log,
+        false,
     );
     Ok(())
 }
@@ -307,14 +308,27 @@ fn spawn_monitor(
     host: &str,
     port: u16,
     log: &std::path::Path,
+    // true = 聚合入口子进程：就绪标记必须是「统一入口启动」。
+    // 旧引擎二进制不认识 --entry 时会退回普通模式（逐服务绑端口、日志「代理启动」），
+    // 那是级联起全部服务而不是启动失败 —— 见 wrong_mode 处理。
+    expect_entry: bool,
 ) {
     let ready = Arc::new(AtomicBool::new(false));
+    // 聚合入口「起错模式」标志：引擎二进制过旧（无 --entry）时会被当成普通模式拉起，
+    // 静默绑满所有服务端口。识别到即杀掉，避免“点聚合 = 起全部服务”。
+    let wrong_mode = Arc::new(AtomicBool::new(false));
     if let Some(out) = stdout {
         let file = Arc::clone(&file);
         let ready = Arc::clone(&ready);
+        let wrong_mode = Arc::clone(&wrong_mode);
         thread::spawn(move || {
             tee_lines(out, file, Box::new(std::io::stdout()), move |line| {
-                if !ready.load(Ordering::SeqCst) && (line.contains("代理启动") || line.contains("统一入口启动")) {
+                if expect_entry && line.contains("代理启动") {
+                    wrong_mode.store(true, Ordering::SeqCst);
+                    return;
+                }
+                let marker = if expect_entry { "统一入口启动" } else { "代理启动" };
+                if !ready.load(Ordering::SeqCst) && line.contains(marker) {
                     ready.store(true, Ordering::SeqCst);
                 }
             });
@@ -327,8 +341,24 @@ fn spawn_monitor(
     let host = host.to_string();
     let log = log.to_path_buf();
     let ready = Arc::clone(&ready);
+    let wrong_mode = Arc::clone(&wrong_mode);
     thread::spawn(move || loop {
         thread::sleep(Duration::from_millis(150));
+        // 起错模式：旧引擎按普通模式绑了全部服务端口，先杀掉它（端口随之释放）再报错
+        if wrong_mode.load(Ordering::SeqCst) {
+            let mut children = children.lock().unwrap();
+            if let Some(mut c) = children.remove(&name) {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            drop(children);
+            emit_proxy_event(
+                "proxy-start-failed",
+                &name,
+                "聚合启动失败：引擎二进制不支持 --entry（疑似旧版 o2a-engine），已按普通模式把全部服务都启动；请重新构建/替换 o2a-engine 后重试",
+            );
+            break;
+        }
         let mut children = children.lock().unwrap();
         match children.get_mut(&name) {
             // 仍是本实例：检查退出；就绪标记识别失败时端口可达也视为就绪
@@ -638,6 +668,7 @@ pub fn start_entry(state: &AppState) -> Result<(), String> {
         "127.0.0.1",
         port,
         &log,
+        true,
     );
     Ok(())
 }
