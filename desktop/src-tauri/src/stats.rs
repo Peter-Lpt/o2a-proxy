@@ -706,9 +706,10 @@ pub fn get_stats(
     start: Option<&str>,
     end: Option<&str>,
     model: &str,
+    via: &str,
 ) -> Result<Value, String> {
     let key = format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
         dir.to_string_lossy(),
         service,
         service_id,
@@ -716,7 +717,9 @@ pub fn get_stats(
         range,
         start.unwrap_or(""),
         end.unwrap_or(""),
-        model
+        model,
+        via
+    
     );
     if let Some(cache) = &*STATS_CACHE.lock().unwrap() {
         if let Some(mut v) = cache.get(&key) {
@@ -725,7 +728,7 @@ pub fn get_stats(
             return Ok(v);
         }
     }
-    let out = get_stats_impl(dir, service, service_id, primary, range, start, end, model)?;
+    let out = get_stats_impl(dir, service, service_id, primary, range, start, end, model, via)?;
     STATS_CACHE
         .lock()
         .unwrap()
@@ -743,6 +746,7 @@ fn get_stats_impl(
     start: Option<&str>,
     end: Option<&str>,
     model: &str,
+    via: &str,
 ) -> Result<Value, String> {
     let pricing = load_pricing(dir);
     let aliases = load_account_aliases(dir);
@@ -807,6 +811,8 @@ fn get_stats_impl(
         )
         .into_iter()
         .filter(|r| matches_service(r, service, service_id, primary))
+        // 入站过滤：聚合概览只统计经入口转发的请求（记录层 via=entry；空 = 不过滤）
+        .filter(|r| via.is_empty() || r.get("via").and_then(|v| v.as_str()) == Some(via))
         {
             if in_cur_range {
                 if let Some(m) = r.get("model").and_then(|v| v.as_str()) {
@@ -1270,7 +1276,7 @@ mod tests {
         )
         .unwrap();
 
-        let out = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "today", None, None, "").unwrap();
+        let out = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "today", None, None, "", "").unwrap();
         assert_eq!(out["current"]["requests"], 3);
         assert_eq!(out["current"]["hitRate"], 0.2857142857142857);
         assert_eq!(out["today"]["requests"], 3);
@@ -1285,22 +1291,22 @@ mod tests {
         assert_eq!(out["prevAgg"]["requests"], 0);
 
         // 昨日：单日与“今日”一致按分钟展示（测试数据只有今天，昨日序列为空）
-        let y = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "yesterday", None, None, "").unwrap();
+        let y = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "yesterday", None, None, "", "").unwrap();
         assert_eq!(y["range"], "yesterday");
         assert_eq!(y["seriesKind"], "minute");
         assert_eq!(y["series"].as_array().unwrap().len(), 0);
         assert_eq!(y["rangeAgg"]["requests"], 0);
 
         // 本月：逐日序列
-        let m = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "month", None, None, "").unwrap();
+        let m = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "month", None, None, "", "").unwrap();
         assert_eq!(m["seriesKind"], "day");
         assert!(m["series"].as_array().unwrap().len() >= 1);
 
         // 上周 / 上月：同样为逐日序列，无数据时请求数为 0
-        let lw = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "lastweek", None, None, "").unwrap();
+        let lw = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "lastweek", None, None, "", "").unwrap();
         assert_eq!(lw["seriesKind"], "day");
         assert_eq!(lw["rangeAgg"]["requests"], 0);
-        let lm = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "lastmonth", None, None, "").unwrap();
+        let lm = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "lastmonth", None, None, "", "").unwrap();
         assert_eq!(lm["seriesKind"], "day");
         assert_eq!(lm["rangeAgg"]["requests"], 0);
 
@@ -1316,6 +1322,7 @@ mod tests {
             "custom",
             Some(&prev_ds),
             Some(&ds),
+            "",
             "",
         )
         .unwrap();
@@ -1333,6 +1340,7 @@ mod tests {
             Some(&ds),
             Some(&ds),
             "",
+            "",
         )
         .unwrap();
         // 自定义选中今天：与“今日”一致按分钟展示
@@ -1348,6 +1356,7 @@ mod tests {
             "custom",
             Some(&prev_ds),
             Some(&prev_ds),
+            "",
             "",
         )
         .unwrap();
@@ -1404,7 +1413,7 @@ mod tests {
         .unwrap();
 
         // 不带模型过滤：全量口径
-        let all = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "today", None, None, "").unwrap();
+        let all = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "today", None, None, "", "").unwrap();
         assert_eq!(all["today"]["requests"], 3);
         assert_eq!(all["rangeAgg"]["requests"], 3);
         assert_eq!(all["series"].as_array().unwrap().len(), 3);
@@ -1413,7 +1422,7 @@ mod tests {
         assert_eq!(all["models"].as_array().unwrap().len(), 2);
 
         // 过滤 m1：所有输出只剩 m1 的 2 条；models 全集仍含两个模型
-        let f = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "today", None, None, "m1").unwrap();
+        let f = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "today", None, None, "m1", "").unwrap();
         assert_eq!(f["model"], "m1");
         assert_eq!(f["current"]["requests"], 2);
         assert_eq!(f["today"]["requests"], 2);
@@ -1428,13 +1437,13 @@ mod tests {
         assert_eq!(f["models"].as_array().unwrap().len(), 2);
 
         // 过滤 m2：只剩 1 条
-        let g = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "today", None, None, "m2").unwrap();
+        let g = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "today", None, None, "m2", "").unwrap();
         assert_eq!(g["today"]["requests"], 1);
         assert_eq!(g["rangeAgg"]["requests"], 1);
         assert_eq!(g["models"].as_array().unwrap().len(), 2);
 
         // 不存在的模型：全部归零但不报错
-        let n = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "today", None, None, "nope").unwrap();
+        let n = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "today", None, None, "nope", "").unwrap();
         assert_eq!(n["today"]["requests"], 0);
         assert_eq!(n["rangeAgg"]["requests"], 0);
         assert_eq!(n["models"].as_array().unwrap().len(), 2);
@@ -1539,18 +1548,18 @@ mod tests {
         .unwrap();
 
         // 按量服务：有费用、显示费用
-        let paid = get_stats(&dir.join("cache_stats"), "paid", "", "paid", "today", None, None, "").unwrap();
+        let paid = get_stats(&dir.join("cache_stats"), "paid", "", "paid", "today", None, None, "", "").unwrap();
         assert_eq!(paid["showCost"], true);
         assert_eq!(paid["today"]["cost"], 1.0); // 1M input × 1/百万
 
         // 订阅制服务：费用恒 0、隐藏费用
-        let sub = get_stats(&dir.join("cache_stats"), "sub", "", "sub", "today", None, None, "").unwrap();
+        let sub = get_stats(&dir.join("cache_stats"), "sub", "", "sub", "today", None, None, "", "").unwrap();
         assert_eq!(sub["showCost"], false);
         assert_eq!(sub["today"]["cost"], 0.0);
         assert_eq!(sub["today"]["cost"], 0.0);
 
         // 全部视图：存在按量服务 → 仍显示费用（订阅制贡献 0）
-        let all = get_stats(&dir.join("cache_stats"), "", "", "", "today", None, None, "").unwrap();
+        let all = get_stats(&dir.join("cache_stats"), "", "", "", "today", None, None, "", "").unwrap();
         assert_eq!(all["showCost"], true);
         assert_eq!(all["today"]["cost"], 1.0);
 
@@ -1573,7 +1582,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let all_sub = get_stats(&dir.join("cache_stats"), "", "", "", "month", None, None, "").unwrap();
+        let all_sub = get_stats(&dir.join("cache_stats"), "", "", "", "month", None, None, "", "").unwrap();
         assert_eq!(all_sub["showCost"], false);
         assert_eq!(all_sub["today"]["cost"], 0.0);
 
@@ -1617,12 +1626,12 @@ mod tests {
         )
         .unwrap();
 
-        let out = get_stats(&dir.join("cache_stats"), "new-name", "", "new-name", "today", None, None, "").unwrap();
+        let out = get_stats(&dir.join("cache_stats"), "new-name", "", "new-name", "today", None, None, "", "").unwrap();
         assert_eq!(out["today"]["requests"], 1, "改名后历史记录应按 service_id 命中");
         assert_eq!(out["byService"][0]["service"], "new-name", "byService 应显示当前名");
 
         // 不相关服务过滤不到
-        let other = get_stats(&dir.join("cache_stats"), "zzz", "", "zzz", "today", None, None, "").unwrap();
+        let other = get_stats(&dir.join("cache_stats"), "zzz", "", "zzz", "today", None, None, "", "").unwrap();
         assert_eq!(other["today"]["requests"], 0);
 
         let _ = fs::remove_dir_all(&dir);
@@ -1654,4 +1663,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn via_filter_scopes_records_to_entry_traffic() {
+        // via=entry 过滤：聚合概览只统计经入口转发的请求（直连独立端口的记录无 via）
+        let dir = std::env::temp_dir().join(format!("o2a_via_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("cache_stats")).unwrap();
+        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let hour = chrono::Local::now().format("%H").to_string();
+        let rec = |via: Option<&str>| {
+            let mut v = json!({
+                "timestamp": format!("{date}T{hour}:12:00"),
+                "service": "svc1",
+                "model": "m1",
+                "input_tokens": 100,
+                "output_tokens": 10,
+            });
+            if let Some(tag) = via {
+                v["via"] = json!(tag);
+            }
+            v
+        };
+        let jsonl = format!(
+            "{}\n{}\n{}\n",
+            serde_json::to_string(&rec(Some("entry"))).unwrap(),
+            serde_json::to_string(&rec(None)).unwrap(),
+            serde_json::to_string(&rec(None)).unwrap(),
+        );
+        fs::write(dir.join("cache_stats").join(format!("{date}.jsonl")), jsonl).unwrap();
+        fs::write(
+            dir.join("config.json"),
+            json!({
+                "cache_stats_dir": "cache_stats",
+                "services": [{"comment": "svc1", "mode": "claude", "model": "m1"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 不过滤 = 全部 3 条（服务页口径不变）
+        let all = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "today", None, None, "", "").unwrap();
+        assert_eq!(all["current"]["requests"], 3);
+        // via=entry = 只有 1 条
+        let entry = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "today", None, None, "", "entry").unwrap();
+        assert_eq!(entry["current"]["requests"], 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

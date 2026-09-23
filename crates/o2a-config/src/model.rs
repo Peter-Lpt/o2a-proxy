@@ -186,6 +186,9 @@ pub struct Service {
     /// 引擎每请求计算的运行时归因头（当前：opencode.ai 会话归因 x-opencode-session）。
     /// 配置加载恒为空；仅存在于 handle_proxy 每请求克隆出的 Service 副本上。
     pub extra_upstream_headers: Vec<(String, String)>,
+    /// 运行时标记：本副本由统一入口转发（统计记 via=entry，与独立端口直连区分）。
+    /// 配置加载恒为 false；仅存在于入口每请求克隆出的 Service 副本上。
+    pub via_entry: bool,
 }
 
 impl Service {

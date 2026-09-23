@@ -386,6 +386,10 @@ impl CacheStats {
                     rec.insert(key.into(), json!(py_round(v, 2)));
                 }
             }
+            // 入口入站标记（统一入口转发 vs 独立端口直连），透传字符串型 meta
+            if let Some(via) = meta.get("via").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                rec.insert("via".into(), json!(via));
+            }
         }
         Value::Object(rec)
     }
@@ -870,3 +874,33 @@ impl CacheStats {
     }
 }
 
+
+#[cfg(test)]
+mod via_tests {
+    use super::*;
+
+    fn cfg(dir: &std::path::Path) -> CacheStatsConfig {
+        CacheStatsConfig {
+            stats_dir: dir.to_path_buf(),
+            retention_days: 30,
+            service: "svc".into(),
+            service_id: "svc-id".into(),
+            account: "acc".into(),
+            account_name: String::new(),
+            no_cost: true,
+            pricing_path: None,
+        }
+    }
+
+    #[test]
+    fn via_meta_is_persisted_into_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = CacheStats::new(cfg(dir.path()));
+        let meta = serde_json::json!({"via": "entry"});
+        let rec = s.build_record("m", &Usage::default(), None, Some(&meta), None, false);
+        assert_eq!(rec["via"], "entry");
+        // 无 via meta 时不写字段（老记录形状不变）
+        let rec = s.build_record("m", &Usage::default(), None, None, None, false);
+        assert!(rec.get("via").is_none());
+    }
+}

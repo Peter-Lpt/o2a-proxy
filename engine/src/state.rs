@@ -287,11 +287,8 @@ impl EngineState {
         })
     }
 
-    /// 绑定端口并后台起服务（对齐 `_start_service_app`）。
-    pub async fn start_service(self: &Arc<Self>, svc: Service) -> anyhow::Result<RunnerHandle> {
-        let port = u16::try_from(svc.port)
-            .map_err(|_| anyhow::anyhow!("非法端口 {}", svc.port))?;
-        let listener = tokio::net::TcpListener::bind((svc.host.as_str(), port)).await?;
+    /// 构造服务状态（不绑定端口；统一入口装载用）。
+    pub fn build_service_state(self: &Arc<Self>, svc: Service) -> Arc<ServiceState> {
         let st = match &self.stats {
             Some(reg) => {
                 let mut s = ServiceState::with_stats_registry(
@@ -308,6 +305,16 @@ impl EngineState {
                 Arc::new(s)
             }
         };
+        st
+    }
+
+    /// 绑定端口并后台起服务（对齐 `_start_service_app`）。
+    pub async fn start_service(self: &Arc<Self>, svc: Service) -> anyhow::Result<RunnerHandle> {
+        let port = u16::try_from(svc.port)
+            .map_err(|_| anyhow::anyhow!("非法端口 {}", svc.port))?;
+        let listener =
+            crate::bind_listener_with_reuse(&svc.host, port).map_err(anyhow::Error::from)?;
+        let st = self.build_service_state(svc);
         let router = crate::handlers::build_router(st.clone());
         let (tx, mut rx) = tokio::sync::watch::channel(false);
         let join = tokio::spawn(async move {
@@ -432,6 +439,7 @@ mod tests {
             model_policy: ModelPolicy::Clamp,
             mode_override: None,
             extra_upstream_headers: Vec::new(),
+            via_entry: false,
         }
     }
 

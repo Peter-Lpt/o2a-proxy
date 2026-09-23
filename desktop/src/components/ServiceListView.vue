@@ -14,7 +14,12 @@
         @keydown.up.prevent="focusRow(i - 1)"
         @keydown.down.prevent="focusRow(i + 1)"
       >
-        <span class="slv-grip" title="拖动调整顺序" @pointerdown="onDragStart($event, r.id)">
+        <span
+          class="slv-grip"
+          :class="{ ghost: r.pinned }"
+          :title="r.pinned ? '固定行（不参与排序）' : '拖动调整顺序'"
+          @pointerdown="r.pinned ? undefined : onDragStart($event, r.id)"
+        >
           <Icon name="grip" :size="12" />
         </span>
         <span class="dot" :class="{ on: r.running, busy: r.busy }"></span>
@@ -54,6 +59,7 @@ export interface ServiceRow {
   host: string;
   running: boolean;
   busy: boolean;
+  pinned?: boolean; // 构造出来的行（如聚合）：不参与拖动排序
 }
 
 const props = defineProps<{ services: ServiceRow[] }>();
@@ -95,6 +101,7 @@ let stopDrag: (() => void) | null = null;
 
 function onDragStart(e: PointerEvent, id: string) {
   if (e.pointerType === "mouse" && e.button !== 0) return;
+  if (rows.value.find((x: any) => x.id === id)?.pinned) return; // 聚合等构造行不可拖
   e.preventDefault(); // 不触发文本选择 / 原生拖拽
   stopDrag?.(); // 防御：上一会话未正常结束时先清理
   dragId.value = id;
@@ -211,6 +218,10 @@ function onDragMove(ev: PointerEvent) {
   color: var(--muted-2);
   cursor: grab;
   touch-action: none; /* 触屏拖拽不被页面滚动手势接管 */
+}
+.slv-grip.ghost {
+  opacity: 0.25;
+  cursor: default;
 }
 .slv-grip:hover {
   color: var(--text);

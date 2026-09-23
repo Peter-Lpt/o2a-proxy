@@ -26,6 +26,18 @@
               <span class="dot" :class="{ on: anyRunning, busy: anyBusy }"></span>全部
             </button>
             <button
+              v-if="entryCfg.enabled"
+              class="svc-tab svc-entry-tab"
+              :class="{ active: selected === ENTRY_KEY }"
+              :title="'聚合 · :' + entryPortLive + ' · ' + (entryRunning ? '运行中' : '已停止')"
+              @click="selectEntry"
+            >
+              <span class="dot" :class="{ on: entryRunning, busy: entryBusy }"></span>聚合
+              <span class="power" @click.stop="toggleEntryRun" :title="entryRunning ? '停止聚合' : '启动聚合'">
+                <Icon :name="entryRunning ? 'stop' : 'play'" :size="10" />
+              </span>
+            </button>
+            <button
               v-for="s in serviceList"
               :key="s.id || s.comment"
               class="svc-tab"
@@ -88,9 +100,11 @@
       <section v-show="page === 'stats'" class="panel stats-panel" :class="{ active: page === 'stats' }">
         <StatsView :theme="theme" @add-service="addService" @go-accounts="goAccounts" />
       </section>
-      <!-- 配置（ 拆分为 views/ServicesView.vue） -->
+      <!-- 配置（拆分为 views/ServicesView.vue；选中「聚合」时展示统一入口配置 views/EntryView.vue） -->
       <section v-show="page === 'config'" class="panel" :class="{ active: page === 'config' }">
+        <EntryView v-if="selected === ENTRY_KEY" @save="saveConfig()" />
         <ServicesView
+          v-else
           @save="saveConfig()"
           @save-and-restart="saveAndRestart"
           @clone="cloneService()"
@@ -163,6 +177,17 @@ import {
   serviceList,
 } from "./stores/services";
 import { dirty, ensureSvcIds, newSvcId, page, selected, selectedSvc, snapCfg, status, cfg, ALL } from "./stores/config";
+import {
+  ensureEntryCfg,
+  entryAccounts,
+  entryCfg,
+  entryBusy,
+  entryNameCount,
+  entryPortLive,
+  entryRunning,
+  toggleEntryRun,
+} from "./stores/services";
+import EntryView from "./views/EntryView.vue";
 import {
   confirmBox,
   toast,
@@ -414,6 +439,11 @@ function selectService(s: any) {
   selectedSvc.value = s;
   selected.value = s.id || s.comment;
 }
+/** 选中聚合作为统计口径（与真实服务标签一致：只选中不跳页；聚合配置页走底部页签）。 */
+function selectEntry() {
+  selectedSvc.value = null;
+  selected.value = ENTRY_KEY;
+}
 function selectAll() {
   selectedSvc.value = null;
   selected.value = ALL;
@@ -458,10 +488,18 @@ function cloneService(svc?: any) {
   showToast(`已克隆「${s.comment}」→ 端口 :${port}，保存后生效`, "success");
 }
 function cloneById(id: string) {
+  if (isEntryRow(id)) {
+    showToast("聚合不需要克隆（它已经把参与账号合并在一个端口上）", "error");
+    return;
+  }
   const s = (cfg.services || []).find((x: any) => (x.id || x.comment) === id);
   if (s) cloneService(s);
 }
 function removeById(id: string) {
+  if (isEntryRow(id)) {
+    showToast("聚合是构造出来的服务，不能删除；到「聚合」页关闭启用即可", "error");
+    return;
+  }
   const s = (cfg.services || []).find((x: any) => (x.id || x.comment) === id);
   if (s) removeSvc(s);
 }
@@ -473,8 +511,23 @@ function toggleListView() {
   useListView.value = !useListView.value;
   localStorage.setItem(LIST_PREF_KEY, useListView.value ? "1" : "0");
 }
-const listRows = computed<ServiceRow[]>(() =>
-  (cfg.services || []).map((s: any) => {
+const listRows = computed<ServiceRow[]>(() => [
+  // 聚合（统一入口）作为构造出来的服务排在最前：与真实服务同一行格式、同一端口列
+  ...(entryCfg.value.enabled
+    ? [{
+        id: ENTRY_KEY,
+        comment: "聚合",
+        accountLabel: entryAccounts.value.join(" · ") || "全部账号",
+        api: "entry",
+        model: entryNameCount.value + " 个对外名",
+        port: entryPortLive.value,
+        host: "127.0.0.1",
+        running: entryRunning.value,
+        busy: entryBusy.value,
+        pinned: true,
+      } as ServiceRow]
+    : []),
+  ...(cfg.services || []).map((s: any) => {
     const st = (status.services || []).find((x: any) => x.id === s.id);
     const acc = accountById(s.account);
     return {
@@ -489,9 +542,21 @@ const listRows = computed<ServiceRow[]>(() =>
       busy: !!busyMap.value[s.id || s.comment],
       ...(st ? {} : {}),
     };
-  })
-);
+  }),
+]);
+const ENTRY_KEY = "__entry__";
+function isEntryRow(id: string) {
+  return id === ENTRY_KEY;
+}
+
 function openServiceFromList(id: string) {
+  if (isEntryRow(id)) {
+    // 聚合：选中后进「配置」页（其配置已并入配置页签）
+    selectedSvc.value = null;
+    selected.value = ENTRY_KEY;
+    page.value = "config";
+    return;
+  }
   const s = (cfg.services || []).find((x: any) => (x.id || x.comment) === id);
   if (s) {
     selectService(s);
@@ -551,11 +616,11 @@ function goAccounts() {
 const runningList = computed(() =>
   serviceList.value.filter((s: any) => runningMap.value[s.id || s.comment])
 );
-const onMeta = computed(() =>
-  runningList.value.length
-    ? "运行中 · " + runningList.value.map((s: any) => s.listen_address).join(" / ")
-    : "运行中"
-);
+const onMeta = computed(() => {
+  const ports = runningList.value.map((s: any) => s.listen_address);
+  if (entryRunning.value) ports.unshift(entryPortLive.value); // 聚合端口排在最前
+  return ports.length ? "运行中 · " + ports.join(" / ") : "运行中";
+});
 const offMeta = computed(() => {
   if (selected.value === ALL) {
     return "代理未启动 · 共 " + serviceList.value.length + " 个服务";
@@ -570,17 +635,23 @@ const offMeta = computed(() => {
 async function loadConfig() {
   try {
     const prev = selectedSvc.value;
+    const prevEntry = selected.value === "__entry__"; // 聚合选中：重载后保持，不走服务重新关联
     const prevId = prev?.id || null;
-    const prevName = prev?.comment || (selected.value === ALL ? null : selected.value);
+    const prevName = prev?.comment || (prevEntry || selected.value === ALL ? null : selected.value);
     const prevPort = prev?.listen_address;
     const c = await api.getConfig();
     Object.keys(cfg).forEach((k) => delete (cfg as any)[k]);
     Object.assign(cfg, c || {});
     migrateAccounts(cfg);
     ensureSvcIds(cfg);
+    ensureEntryCfg(cfg);
     // 配置重载后重新关联选中服务：优先按 id（稳定身份，改名不丢选中），
     // 其次按名称 / 端口（兼容）；找不到则回到“全部”，不静默跳到第一个服务。
-    if (prevId || prevName) {
+    // 聚合选中不受影响（prevEntry 时 prevId/prevName 均为 null，走最后分支）。
+    if (prevEntry) {
+      selectedSvc.value = null;
+      selected.value = "__entry__";
+    } else if (prevId || prevName) {
       const svcs: any[] = cfg.services || [];
       const next =
         (prevId ? svcs.find((s: any) => s.id === prevId) : null) ||
@@ -607,6 +678,10 @@ async function loadConfig() {
 
 // 配置位置应用/恢复后（ServicesView）重新加载配置与状态
 async function toggleSvc(id: string) {
+  if (isEntryRow(id)) {
+    await toggleEntryRun();
+    return;
+  }
   const svc = (cfg.services || []).find((s: any) => (s.id || s.comment) === id);
   if (!svc) {
     showToast("服务不存在或尚未添加", "error");
@@ -991,7 +1066,9 @@ async function saveConfig() {
 
 // 配置文件位置来源标签
 watch(selected, (v) => {
-  if (v === ALL) {
+  // 「全部」与「聚合」都不是真实服务：清空 selectedSvc 即可，
+  // 不能走服务回退（否则聚合选中会被立刻覆盖成第一个服务）
+  if (v === ALL || v === "__entry__") {
     selectedSvc.value = null;
   } else {
     // id 优先（稳定身份），comment 兼容兜底

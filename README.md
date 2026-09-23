@@ -253,6 +253,68 @@ o2a-engine                      # 读 /etc/o2a-proxy/config.json
 
 > **模型列表拿不到协议**：`/models` 接口只返回模型 id，不含协议类型（同一中转账号下三种协议的模型可能并存），所以协议必须在配置中显式声明——这正是 pi 中 `provider.api` 的做法。桌面客户端「服务配置」里也已提供 `api` 下拉。
 
+### 统一入口（聚合）：一个端口接 Claude Code / pi / Codex
+
+多个服务可以只开**一个端口**（`config.json` 顶层 `entry` 块，缺省 `http://127.0.0.1:11010`）。
+客户端照常用自己协议的标准路径访问，入口按请求体里的 `model` 字段选服务：
+
+| 客户端 | 路径 | 入站协议 |
+|---|---|---|
+| Claude Code、pi（anthropic provider） | `/v1/messages`（含 `/count_tokens`） | Anthropic Messages |
+| pi（openai provider）、任意 OpenAI SDK | `/v1/chat/completions` | OpenAI Chat |
+| Codex | `/v1/responses` | OpenAI Responses |
+
+**上游协议自动适配**：不同账号可能说不同协议，入口按「入站协议 × 该服务声明的上游协议」选链路；
+服务自身已经支持的组合一字不改（与独立端口直连语义等价，差分测试保护）：
+
+| 服务声明 | Anthropic 入站 | Chat 入站 | Responses 入站 |
+|---|---|---|---|
+| `api: anthropic-messages` + anthropic 端点 | Direct 透传 | 转 Chat 上游 | 转 Chat 上游 |
+| `api: openai-completions` | Claude 转换 | Chat 透传 | Responses→Chat 转换 |
+| `api: openai-responses` + `upstream_api: openai-responses` | 400（无 Anthropic→Responses） | 400（无 Chat→Responses） | Responses 透传 |
+| 未声明 `api`（auto） | 与独立端口一致 | 与独立端口一致 | 与独立端口一致 |
+
+接不了的组合直接 400 并说明原因，**不会静默改写模型名**（入口路径的模型策略缺省 `reject`，不做 clamp）。
+
+**模型名**：对外名 = 白名单 ∪ `models_map` 别名键 ∪ 主模型；`override_model: true` 的钉选式服务只用服务名调用。
+同账号多服务同名模型自动归并（账号对该名只提供一次，不算重名）；跨账号重名在「配置」页的聚合视图做重名体检
+（写入 `entry.providers`，提供方 = 账号）收窄，或改用 `账号名/模型名` 调用（`服务名/模型名` 仍可精确到具体服务）。
+
+**接 Claude Code 固定发送的模型名**（`claude-haiku-4-5` 等后台功能模型）：给对应服务的 `models_map`
+加一个含 `claude` 的别名键即可（别名本就是「接客户端固定名字」的机制，零新增配置）。入口 `/v1/models`
+对 Anthropic 客户端返回 Anthropic 形状，而 Claude Code 只保留 id 含 `claude` / `anthropic` 的条目 ——
+所以别名键同时决定它在下拉里看不看得见。
+
+```bash
+# Claude Code（Anthropic 协议）
+export ANTHROPIC_BASE_URL=http://127.0.0.1:11010
+export ANTHROPIC_AUTH_TOKEN=<config.json 顶层 auth_token>
+export ANTHROPIC_MODEL=wb/deepseek-v4.1-flash
+export ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-haiku-4-5   # 指向某个别名键
+
+# pi / OpenAI 兼容客户端
+#   base_url = http://127.0.0.1:11010/v1
+#   api_key  = <config.json 顶层 auth_token>
+#   model    = wb/deepseek-v4.1-flash
+
+# Codex（~/.codex/config.toml）
+#   model = "wb/deepseek-v4.1-flash"
+#   model_provider = "o2a"
+#   [model_providers.o2a]
+#   name = "o2a"
+#   base_url = "http://127.0.0.1:11010/v1"
+#   env_key = "O2A_API_KEY"
+#   wire_api = "responses"
+```
+
+「聚合」配置（顶部服务标签选中「聚合」后，在「配置」页展示）会把地址、凭证与三类客户端片段直接列出来（可一键复制），另有概览、聚合账号表与重名检测。
+
+**诚实边界**：
+
+- 入口由**一个引擎进程**承载 —— 进程不在就没有端口（聚合配置视图与托盘都能手动启停）。
+- 白名单为空的服务在入口下**不再接受任意模型名**：这是相对独立端口的一次收紧，只有原本「透传任意名」的服务受影响。
+- 单独改服务端口需要重启聚合进程（`entry.port` 变更同理）；服务集合、模型、凭证、重名指定的变更会随保存 / `POST /_reload` 生效。
+
 ### Codex 接入（Responses 协议）
 
 Codex CLI 通过 **Responses API** 与模型交互（`wire_api = "responses"`），且 **DeepSeek 官方原生支持 Responses**（`base_url = https://api.deepseek.com`）。两种接入方式：

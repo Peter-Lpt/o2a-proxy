@@ -92,7 +92,9 @@ fn find_service<'a>(services: &'a [serde_json::Value], name: &str) -> Option<&'a
 }
 
 fn is_service_enabled(svc: &serde_json::Value) -> bool {
-    svc.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true)
+    // 与引擎同口径（o2a-config 的 parse_service_enabled）：字符串 "false" 也算停用。
+    // 过去这里是 as_bool().unwrap_or(true)，字符串 "false" 会变成「桌面 spawn、引擎退出 1」。
+    o2a_config::parse_service_enabled(svc.get("enabled"))
 }
 
 fn is_alive(child: &mut std::process::Child) -> bool {
@@ -312,7 +314,7 @@ fn spawn_monitor(
         let ready = Arc::clone(&ready);
         thread::spawn(move || {
             tee_lines(out, file, Box::new(std::io::stdout()), move |line| {
-                if !ready.load(Ordering::SeqCst) && line.contains("代理启动") {
+                if !ready.load(Ordering::SeqCst) && (line.contains("代理启动") || line.contains("统一入口启动")) {
                     ready.store(true, Ordering::SeqCst);
                 }
             });
@@ -482,6 +484,167 @@ pub fn stop_all(state: &AppState) -> Result<(), String> {
         let _ = stop_service(state, &n);
     }
     Ok(())
+}
+
+/// 统一入口引擎在 children 表里的 key（区别于服务 id / comment）。
+pub const ENTRY_KEY: &str = "__entry__";
+
+/// 顶层 entry.port（缺省 11010）。
+pub fn entry_port(state: &AppState) -> u16 {
+    crate::read_config_value(state)
+        .ok()
+        .and_then(|c| c.get("entry").cloned())
+        .and_then(|e| e.get("port").and_then(|p| p.as_u64()).map(|p| p as u16))
+        .filter(|&p| p > 0)
+        .unwrap_or(o2a_config::DEFAULT_ENTRY_PORT)
+}
+
+/// 顶层 entry.enabled。
+pub fn entry_enabled(state: &AppState) -> bool {
+    entry_bool(state, "enabled", false)
+}
+
+/// 顶层 entry.listen：聚合是否随应用自动监听端口。
+/// false = 聚合仍作为“构造出来的服务”存在（选择/路由表/重名指定都有效），
+/// 只是不自动占用端口，需要时手动启动。
+pub fn entry_listen(state: &AppState) -> bool {
+    entry_bool(state, "listen", true)
+}
+
+fn entry_bool(state: &AppState, key: &str, default: bool) -> bool {
+    crate::read_config_value(state)
+        .ok()
+        .and_then(|c| c.get("entry").cloned())
+        .and_then(|e| e.get(key).and_then(|v| v.as_bool()))
+        .unwrap_or(default)
+}
+
+/// 已配置账号列表（显示名，缺名回退 id），逗号分隔 → 引擎 --entry-accounts。
+pub fn entry_account_list(state: &AppState) -> String {
+    crate::read_config_value(state)
+        .ok()
+        .and_then(|c| c.get("accounts").cloned())
+        .and_then(|v| v.as_array().cloned())
+        .map(|list| {
+            list.iter()
+                .map(|a| {
+                    a.get("name")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            a.get("id")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                                .filter(|id| !id.trim().is_empty())
+                        })
+                        .unwrap_or_default()
+                })
+                .filter(|n| !n.is_empty())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default()
+}
+
+/// 统一入口引擎是否存活（本桌面端管理的子进程）。
+pub fn entry_running(state: &AppState) -> bool {
+    let mut children = state.children.lock().unwrap();
+    children.get_mut(ENTRY_KEY).map(is_alive).unwrap_or(false)
+}
+
+/// 启动统一入口引擎（o2a-engine --entry）：装载全部服务但不绑定独立端口。
+/// 端口/凭证/重名提供方由 config.json 顶层 entry 块决定，引擎自读。
+pub fn start_entry(state: &AppState) -> Result<(), String> {
+    if entry_running(state) {
+        return Ok(());
+    }
+    if !entry_enabled(state) {
+        return Err("聚合未启用：请先在「聚合」页勾选启用并保存".to_string());
+    }
+    let port = entry_port(state);
+    if port > 0 && crate::port_open("127.0.0.1", port) {
+        return Err(format!(
+            "端口 {port} 已有进程监听（可能是外部启动的入口或其它程序），请先处理后再启动"
+        ));
+    }
+    let Some(bin) = &state.engine_binary else {
+        return Err("未找到 o2a-engine 引擎二进制（O2A_ENGINE / 项目根 / 程序同目录）".to_string());
+    };
+    let config_path = crate::config_path(state);
+    let auth_path = crate::auth_path(state);
+    let has_stats_dir = crate::read_config_value(state)
+        .ok()
+        .and_then(|c| {
+            c.get("cache_stats_dir")
+                .and_then(|v| v.as_str())
+                .map(|s| !s.trim().is_empty())
+        })
+        .unwrap_or(false);
+    let log = log_path(state, "__entry__");
+    let file = Arc::new(Mutex::new(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .map_err(|e| format!("无法创建日志文件: {e}"))?,
+    ));
+    let mut cmd = Command::new(bin);
+    cmd.arg("--entry")
+        .arg("--config")
+        .arg(&config_path)
+        .arg("--auth")
+        .arg(&auth_path);
+    // 聚合单位 = 账号：把已配置的账号自动传给引擎（页面只配端口，不用选账号）。
+    let accounts = entry_account_list(state);
+    if !accounts.is_empty() {
+        cmd.arg("--entry-accounts").arg(&accounts);
+    }
+    cmd.arg("--parent").arg(std::process::id().to_string());
+    let pricing = crate::pricing_path(state);
+    let plans = crate::plans_path(state);
+    if pricing.is_file() {
+        cmd.env("O2A_PRICING", &pricing);
+    }
+    if plans.is_file() {
+        cmd.env("O2A_PLANS", &plans);
+    }
+    cmd.current_dir(crate::base_dir(state))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    if !has_stats_dir {
+        cmd.env("CACHE_STATS_DIR", crate::default_stats_dir(state));
+    }
+    cmd.env("O2A_CONFIG", &config_path);
+    cmd.env("O2A_AUTH", &auth_path);
+    let mut child = cmd.spawn().map_err(|e| format!("启动失败: {e}"))?;
+    let pid = child.id();
+    let stdout = child.stdout.take().map(|r| Box::new(r) as Box<dyn Read + Send>);
+    let stderr = child.stderr.take().map(|r| Box::new(r) as Box<dyn Read + Send>);
+    state.children.lock().unwrap().insert(ENTRY_KEY.to_string(), child);
+    spawn_monitor(
+        Arc::clone(&state.children),
+        ENTRY_KEY,
+        pid,
+        file,
+        stdout,
+        stderr,
+        "127.0.0.1",
+        port,
+        &log,
+    );
+    Ok(())
+}
+
+/// 停止统一入口引擎。
+pub fn stop_entry(state: &AppState) -> Result<(), String> {
+    stop_service(state, ENTRY_KEY)
 }
 
 #[cfg(test)]

@@ -20,6 +20,31 @@ pub fn new_service_id() -> String {
     format!("svc-{:08x}", n)
 }
 
+/// `services[].enabled` / `entry.enabled` 的统一解析（引擎与桌面端必须同口径）。
+///
+/// - 缺失 / null → 默认启用（老配置一字不变）
+/// - 布尔 → 原值
+/// - 字符串 → 仅 `"false"`（大小写/空白不敏感）视为停用，其余字符串视为启用
+/// - 其它类型（数字/数组/对象）→ 默认启用并告警
+///
+/// 这条规则过去只在引擎侧生效（`load.rs`），桌面端用 `as_bool().unwrap_or(true)`，
+/// 于是字符串 `"false"` 在引擎=不加载、桌面=启用 → 桌面 spawn 后引擎
+/// `select_services` 为空直接退出 1。两端现在共用本函数。
+pub fn parse_service_enabled(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            !t.eq_ignore_ascii_case("false")
+        }
+        Some(_) => {
+            tracing::warn!("[config] enabled 非法类型，回退默认 true");
+            true
+        }
+    }
+}
+
 /// 从 auth.json 读取账号密钥（对齐 `load_auth`）。
 ///
 /// 格式（键可为账号 id 或 name，兼容 dict {"type","key"} 与纯字符串两形态）；
@@ -310,6 +335,65 @@ pub fn resolve_retry_settings(config: &Value) -> RetrySettings {
     } else {
         RetrySettings { enabled, max_attempts, base_ms, max_ms }
     }
+}
+
+/// 统一入口缺省监听端口（handover §0：http://127.0.0.1:11010）。
+pub const DEFAULT_ENTRY_PORT: u16 = 11010;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntrySettings {
+    /// 入口监听端口（缺省 11010）。
+    pub port: u16,
+    /// 入口接入凭证；非空时作为唯一凭证，空 = 沿用各服务 auth_token 集合。
+    pub auth_token: String,
+    /// 重名提供方指定：对外名 → 服务 id 或显示名；提供方占用裸名，其余加前缀。
+    pub providers: Vec<(String, String)>,
+}
+
+impl Default for EntrySettings {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_ENTRY_PORT,
+            auth_token: String::new(),
+            providers: Vec::new(),
+        }
+    }
+}
+
+/// 从 config 顶层 `entry` 块解析统一入口设置（缺省全部默认）。
+pub fn resolve_entry_settings(config: &Value) -> EntrySettings {
+    let Some(obj) = config.get("entry").and_then(Value::as_object) else {
+        return EntrySettings::default();
+    };
+    let port = match obj.get("port") {
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| {
+                tracing::warn!("[config] entry.port 非法，回退默认 {DEFAULT_ENTRY_PORT}");
+                DEFAULT_ENTRY_PORT
+            }),
+        None => DEFAULT_ENTRY_PORT,
+    };
+    let auth_token = obj
+        .get("auth_token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let mut providers: Vec<(String, String)> = Vec::new();
+    if let Some(map) = obj.get("providers").and_then(Value::as_object) {
+        for (k, v) in map {
+            let target = v.as_str().unwrap_or("").trim().to_string();
+            let name = k.trim().to_string();
+            if name.is_empty() || target.is_empty() {
+                continue;
+            }
+            providers.push((name, target));
+        }
+    }
+    EntrySettings { port, auth_token, providers }
 }
 
 /// 解析入口协议声明（对齐 `_OPENAI_API_VALUES` 校验）。
@@ -624,7 +708,7 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
                     .unwrap_or("")
                     .trim()
                     .to_string(),
-                enabled: svc.get("enabled").map(|v| v != &Value::Bool(false) && v != &Value::String("false".to_string())).unwrap_or(true),
+                enabled: parse_service_enabled(svc.get("enabled")),
                 autostart: svc.get("autostart").map(|v| v == &Value::Bool(true) || v == &Value::String("true".to_string())).unwrap_or(false),
                 models,
                 models_map: ModelsMap(models_map),
@@ -657,6 +741,7 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
                 client,
                 mode_override: None,
                 extra_upstream_headers: Vec::new(),
+                via_entry: false,
             });
         }
     }
@@ -709,6 +794,7 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
                 model_policy: ModelPolicy::Clamp,
                 mode_override: None,
                 extra_upstream_headers: Vec::new(),
+                via_entry: false,
             });
         }
     }
@@ -730,6 +816,35 @@ pub fn load_config() -> Vec<Service> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resolve_entry_settings_defaults_and_parse() {
+        use super::*;
+        // 无 entry 块 → 全默认（老配置向后兼容）
+        let cfg: Value = serde_json::json!({"services": []});
+        let e = resolve_entry_settings(&cfg);
+        assert_eq!(e.port, 11010);
+        assert!(e.auth_token.is_empty());
+        assert!(e.providers.is_empty());
+
+        let cfg: Value = serde_json::json!({
+            "entry": {
+                "port": 12000,
+                "auth_token": " tok ",
+                "providers": {"deepseek-v4.1-flash": "svc-a", "": "x", "q": "  "},
+            }
+        });
+        let e = resolve_entry_settings(&cfg);
+        assert_eq!(e.port, 12000);
+        assert_eq!(e.auth_token, "tok");
+        assert_eq!(e.providers, vec![("deepseek-v4.1-flash".to_string(), "svc-a".to_string())]);
+
+        // 非法值回退默认
+        let cfg: Value = serde_json::json!({"entry": {"port": 99999, "providers": "x"}});
+        let e = resolve_entry_settings(&cfg);
+        assert_eq!(e.port, 11010);
+        assert!(e.providers.is_empty());
+    }
+
     use super::*;
 
     #[test]

@@ -63,6 +63,7 @@
 import { computed, ref } from "vue";
 import { api, fmtCost, fmtNum } from "../api";
 import { cfg } from "../stores/config";
+import { accKindClass, accKindLabel } from "../stores/services";
 import { askConfirm, showToast } from "../stores/ui";
 import { cacheKey, modelCache } from "../composables/useModels";
 import Icon from "../components/Icon.vue";
@@ -81,20 +82,6 @@ let testSeq = 0;
 let accTimer: ReturnType<typeof setTimeout> | null = null;
 
 const accountList = computed(() => cfg.accounts || []);
-
-function accKindLabel(acc: any): string {
-  const o = !!String(acc?.openai_url || "").trim();
-  const a = !!String(acc?.anthropic_url || "").trim();
-  if (o && a) return "双协议";
-  if (o) return "OpenAI";
-  if (a) return "Anthropic";
-  return "未配置端点";
-}
-function accKindClass(acc: any): string {
-  const o = !!String(acc?.openai_url || "").trim();
-  const a = !!String(acc?.anthropic_url || "").trim();
-  return o && a ? "both" : o ? "openai" : a ? "anthropic" : "none";
-}
 
 const accStatsText = (acc: any) => {
   const st = props.accStats[acc.id];

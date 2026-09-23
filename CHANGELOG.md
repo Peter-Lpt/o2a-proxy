@@ -7,6 +7,26 @@
 
 ### 新增
 
+- **聚合单位 = 账号**：引擎 `EntryState` 名字表按账号归并（`acct_bare`，裸名归属服务 = 配置顺序第一个
+  提供该名字的服务），同账号多服务同名模型不再判重名；跨账号同名才算重名，消歧用 `账号名/模型名`，
+  `entry.providers` 提供方改为账号 id/显示名（兼容旧服务值，自动折算账号）。桌面端聚合配置重名检测、
+  候选与文案同步账号化。方案与审计记录见 `docs/entry-account-aggregation-plan.md`。
+- **统一入口（聚合）—— 一个端口 + 一份凭证，接入 Claude Code / pi / Codex**：`config.json` 顶层新增可选
+  `entry` 块（`enabled` / `port` / `listen` / `auth_token` / `providers`），缺省关闭、老配置行为一字不变。
+  启用后 `o2a-engine --entry` 装载全部启用服务但**不绑定各自端口**，只在入口端口（缺省 11010）监听，
+  按请求体 `model` 字段选服务（服务名精确 → `服务名/模型名` 最长前缀 → `账号名/模型名` 最长前缀 → 唯一裸名，
+  歧义与未知名 400 + 候选）。
+  新增**入站协议适配**：同一端口同时服务 `/v1/messages`（Anthropic）、`/v1/chat/completions`（Chat）、
+  `/v1/responses`（Responses），并按各账号的上游协议自动选链路（Anthropic 原生 Direct 透传、Anthropic↔Chat
+  双向转换、Responses↔Chat 转换、Responses 原生透传）；服务自身已支持的组合保持独立端口语义（差分测试保护），
+  无法适配的组合 400 并说明原因。入口路径的模型策略**缺省 reject**（不再把白名单外的名字静默 clamp 成主模型）。
+  `/v1/models` 对 Anthropic 客户端返回 Anthropic 形状（Claude Code 的网关模型发现要求）；入口另提供
+  `/quota`、`/pricing-meta`、`/status`、`/health` 与 `POST /_reload`（按磁盘配置重建名字表，端口不变）。
+- **桌面端「聚合」配置并入「配置」页**：顶部服务标签点「聚合」即选中，配置页显示其详情（端口 / 凭证 / 随应用
+  自动监听 / 启停 / 概览 / 聚合账号 / 重名检测 / 三客户端接入片段）；启用入口在「配置 · 全局」的全局配置卡。
+  聚合以「构造出来的服务」与真实服务同列展示（不可拖拽/删除/克隆），顶部服务条、悬浮窗观测目标、统计页按服务
+  全部自动包含它；托盘新增「启动 / 停止 聚合 :端口」项，tooltip 不再把聚合算成服务。
+
 - **opencode.ai 会话归因（`x-opencode-session`）**：上游为 opencode.ai（zen / zen/go）的服务
   现在会为每个请求注入会话归因头，注入链（首个命中即止，`engine/src/proxy.rs`
   `opencode_session_headers`）：① 客户端自带 `x-opencode-session` 原样透传（连同

@@ -115,13 +115,24 @@ watch(selValue, async (v) => {
     selValue.value = floatService.value; // 失败回弹
   }
 });
-const floatOptions = computed(() => [
-  { value: "", label: "全部" },
-  ...(status.value.services || []).map((s: any) => ({
-    value: s.name,
-    label: s.name,
-  })),
-]);
+// 聚合（统一入口）作为可观测目标：记录按真实服务记账，观测量 = 参与聚合的服务合集
+const ENTRY_NAME = "聚合";
+const entryMembers = computed<string[]>(() => status.value.entry?.members || []);
+const floatOptions = computed(() => {
+  const entry = (status.value.services || []).find((s: any) => s.isEntry);
+  return [
+    { value: "", label: "全部" },
+    ...(entry
+      ? [{ value: ENTRY_NAME, label: entry.port ? `聚合 :${entry.port}` : "聚合" }]
+      : []),
+    ...(status.value.services || [])
+      .filter((s: any) => !s.isEntry)
+      .map((s: any) => ({
+        value: s.name,
+        label: s.name,
+      })),
+  ];
+});
 
 // 服务状态文案（运行条 tooltip 用）：灰=未启动，绿=已启动无请求，琥珀=有请求未结束
 function svcStateTxt(s: any): string {
@@ -276,8 +287,15 @@ const liveFeed = computed(() =>
 async function refresh() {
   try {
     status.value = await api.getStatus();
-    const d = await api.getLive(floatService.value);
-    records.value = d?.records || [];
+    if (floatService.value === ENTRY_NAME) {
+      // 聚合视图：全量最近记录 → 只保留参与聚合的服务
+      const d = await api.getLive("");
+      const names = new Set(entryMembers.value);
+      records.value = (d?.records || []).filter((r: any) => names.has(String(r.service || "")));
+    } else {
+      const d = await api.getLive(floatService.value);
+      records.value = d?.records || [];
+    }
   } catch (e) {
     records.value = [];
   }

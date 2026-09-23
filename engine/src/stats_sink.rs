@@ -54,6 +54,9 @@ impl StatsSink for O2aStatsSink {
         let stats = self.stats_for(svc);
 
         let mut meta_obj = serde_json::Map::new();
+        if svc.via_entry {
+            meta_obj.insert("via".into(), json!("entry"));
+        }
         if let Some(d) = meta.duration_ms {
             meta_obj.insert("duration_ms".into(), json!(d));
         }
@@ -85,5 +88,74 @@ impl StatsSink for O2aStatsSink {
             }
             Err(_) => job(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use o2a_config::{Account, ClientKind, ModelsMap, PricingMode, ThinkingMode, UpstreamApi};
+    use std::fs;
+
+    fn svc(via_entry: bool) -> Service {
+        Service {
+            id: "svc-1".into(),
+            name: "svc1".into(),
+            account: Account {
+                id: "acc-1".into(),
+                name: "账号A".into(),
+                api_key: "sk-test".into(),
+                openai_url: String::new(),
+                anthropic_url: String::new(),
+                api: String::new(),
+                quota_source: "auto".into(),
+                quota: None,
+            },
+            client: ClientKind::Anthropic,
+            host: "127.0.0.1".into(),
+            port: 0,
+            model: "m-main".into(),
+            override_model: true,
+            max_tokens: 4096,
+            api: None,
+            upstream_api: UpstreamApi::OpenaiCompletions,
+            thinking_mode: ThinkingMode::Auto,
+            pricing_mode: PricingMode::Token,
+            pricing_extra: None,
+            pricing_raw: serde_json::Value::String(String::new()),
+            auth_token: String::new(),
+            enabled: true,
+            autostart: false,
+            models: Vec::new(),
+            models_map: ModelsMap::default(),
+            model_policy: o2a_config::ModelPolicy::Clamp,
+            mode_override: None,
+            extra_upstream_headers: Vec::new(),
+            via_entry,
+        }
+    }
+
+    #[test]
+    fn entry_marked_requests_persist_via_field() {
+        // CACHE_STATS_ENABLED 为进程级 env，m5 的 env 测试可能并发改写，串行化
+        let _env = crate::m5_quota::tests::env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let sink = O2aStatsSink {
+            registry: Arc::new(StatsRegistry::new(dir.path().to_path_buf(), 30, None)),
+        };
+        let usage = json!({"input_tokens": 1, "output_tokens": 1});
+
+        for via in [false, true] {
+            sink.record(&svc(via), "m-up", &usage, None, StatsMeta::default());
+        }
+        let mut text = String::new();
+        for f in fs::read_dir(dir.path()).unwrap().flatten() {
+            text.push_str(&fs::read_to_string(f.path()).unwrap_or_default());
+        }
+        assert_eq!(
+            text.matches("\"via\":\"entry\"").count(),
+            1,
+            "只有入口转发的记录带 via: {text}"
+        );
     }
 }

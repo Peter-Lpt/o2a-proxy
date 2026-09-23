@@ -13,6 +13,8 @@
             <input v-model="cfg.auth_token" type="text" placeholder="留空 = 不校验（本机任意进程可用）" :disabled="anyRunning" />
           </label>
           <label class="inline"><input v-model="cfg.cache_stats_enabled" type="checkbox" :disabled="anyRunning" /><span>启用缓存统计</span></label>
+          <label class="inline"><input v-model="entryCfg.enabled" type="checkbox" /><span>启用聚合（统一入口）</span></label>
+          <div class="model-hint">启用后可在顶部服务中选择「聚合」，在聚合的配置页设置端口 / 凭证 / 重名检测。</div>
           <div class="grid2">
             <label>保留天数 <input v-model.number="cfg.cache_stats_retention_days" type="number" min="1" max="365" :disabled="anyRunning" /></label>
             <label>统计目录 <input v-model="cfg.cache_stats_dir" type="text" placeholder="留空使用默认" :disabled="anyRunning" /></label>
@@ -167,6 +169,7 @@ import {
   commitModelsMap,
   commentErr,
   draftComment,
+  entryCfg,
   entryProto,
   fetchedModels,
   modelsMapDraft,

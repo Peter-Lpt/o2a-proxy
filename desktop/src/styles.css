@@ -280,6 +280,7 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   background: var(--blue-dim);
 }
 .svc-tab .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--dot-idle); transition: all 0.2s; }
+/* 顶部标签状态点 */
 .svc-tab .dot.on {
   background: var(--green);
   box-shadow: 0 0 6px var(--green);

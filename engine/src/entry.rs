@@ -1,0 +1,931 @@
+//! 统一入口（`--entry`）：一个端口 + 一份凭证，按 `model` 字段选服务，
+//! 并按**入站协议**适配各账号不同的上游协议。
+//!
+//! 行为基准：docs/one-entry-handover.md §4.4（名字解析算法）、§4.5（未知模型名策略）、
+//! §4.3（入口路径不做静默改写）与 §4.9（/v1/models 双形状）。
+//!
+//! ## 名字四类
+//! - 钉选形式（服务名/id 整串，仅 `override_model=true` 的服务）：模型字段被服务自身忽略
+//! - 账号命名空间（`账号名/对外名`）：跨账号重名的消歧形式
+//! - 服务命名空间（`服务名/对外名`）：精确到具体服务的逃生门（同账号多服务同名时用）
+//! - 唯一裸名 / 别名（models_map 键，沿用服务自身的别名改写链路）
+//!
+//! 解析规则（§4.4 的账号化扩展，顺序即契约）：
+//!   1) 整串 trim 后与服务名集合精确比对 → 命中即钉选形式
+//!   2) 否则按服务名取 `名 + "/"` 前缀（最长优先）→ 服务命名空间；余下部分必须在
+//!      该服务对外名集合内；校验失败不立即报错（账号名可能与服务名同名，
+//!      账号前缀仍可解析），记住错误继续；多个服务前缀命中必须报错（不猜）
+//!   3) 否则按账号名取 `名 + "/"` 前缀（最长优先，账号 id 或显示名均可）→
+//!      余下部分必须在该账号对外名集合内（不在 → 400 + 候选，不落回裸名）
+//!   4) 否则整串按裸名做账号级唯一性匹配；跨账号重名 → 400 + `账号名/名` 候选
+//!   5) 全部不命中 → 若第 2 步留有 pending 错误则返回它，否则 400 + 最接近候选
+//!
+//! 聚合单位 = 账号：裸名按账号归并（`acct_bare`），同账号多服务同名不算重名，
+//! 归属服务 = 配置顺序第一个提供该名字的服务；重名提供方指定（entry.providers）
+//! 值为账号 id/显示名（兼容旧服务值，折算所属账号）。
+//! ## 协议适配（本轮新增）
+//! 入口是**唯一**端口，同一地址上要同时服务三类客户端：
+//!
+//! | 客户端 | 常规路径 | 入站协议 |
+//! |---|---|---|
+//! | Claude Code / pi(anthropic) | `/v1/messages`（含 `/count_tokens`） | Anthropic Messages |
+//! | pi(openai) / 通用 SDK | `/v1/chat/completions` | OpenAI Chat |
+//! | Codex | `/v1/responses` | OpenAI Responses |
+//!
+//! 服务侧上游协议由账号与服务声明决定（与独立端口今天的行为一一对应）：
+//!
+//! | 服务声明 | 上游 | Anthropic 入站 | Chat 入站 | Responses 入站 |
+//! |---|---|---|---|---|
+//! | `api: anthropic-messages` + anthropic 端点 | Anthropic 原生 | Direct 透传 | 转 Codex | 转 Codex |
+//! | `api: openai-completions` | OpenAI Chat | Claude 转换 | Chat 透传 | Responses→Chat |
+//! | `api: openai-responses` | OpenAI Responses | ✗（无 Anthropic→Responses） | ✗（无 Chat→Responses） | Responses 透传 |
+//! | `api: openai-responses` + `upstream_api: openai-completions` | OpenAI Chat | Claude 转换 | Chat 透传 | Responses→Chat |
+//! | 未声明 `api`（auto） | 按端点推导 | 与独立端口一致 | 与独立端口一致 | 与独立端口一致 |
+//!
+//! 关键不变式：**服务自身配置已经能服务的协议一字不改**（`adapt` 只在
+//! 「服务自己解析出来的模式与入站协议不匹配」时才追加 `api` + `mode_override` 覆盖），
+//! 因此入口转发与独立端口直连在共同支持的路由上语义等价（差分测试保护）。
+//!
+//! ## 入口路径上的模型策略（§4.3 / 决策 D2）
+//! 入口路径不静默改写模型名：白名单外的名字拒绝（400 + 最接近候选），
+//! 服务名（对非钉选服务）也不再被 clamp 成主模型 —— 缺省 `reject`。
+//!
+//! ## 鉴权
+//! 一份凭证 —— 请求 token 匹配任一服务的 auth_token 即放行；
+//! 全部服务未配置 token 时放行（与独立端口行为一致）。
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, RwLock};
+
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::any;
+use axum::Router;
+use serde_json::{json, Value};
+
+use o2a_config::{AccountKind, DispatchMode, OpenaiApi, Service, UpstreamApi, DEFAULT_ENTRY_PORT};
+
+use crate::auth;
+use crate::handlers::json_response;
+use crate::proxy::dispatch_request_as;
+use crate::state::{EngineState, ServiceState, MAX_BODY_SIZE};
+
+
+// ---------------------------------------------------------------------------
+// 名字表
+// ---------------------------------------------------------------------------
+
+/// 账号单元：参与聚合的一个账号（按 account.id 优先、否则 account.name 归并服务）。
+struct AccountUnit {
+    /// 归并键：account.id 非空用 id，否则 account.name
+    key: String,
+    /// 展示与调用前缀：account.name 非空用 name，否则 id
+    display: String,
+}
+
+/// 账号内一个对外名的归属：账号下标 + 持有该名字的服务下标（配置顺序第一个提供者）。
+#[derive(Clone, Copy)]
+struct AcctName {
+    acct: usize,
+    svc: usize,
+}
+
+/// 入口聚合状态：服务状态表 + 名字表（可整体热替换，见 [`EntryApp`]）。
+///
+/// 聚合单位 = 账号：裸名（模型名）按账号归并（`acct_bare`），同账号多服务同名不算重名；
+/// 跨账号同名才是重名，消歧用 `账号名/模型名`。服务名/钉选/服务前缀保持原语义。
+pub struct EntryState {
+    pub states: Vec<Arc<ServiceState>>,
+    /// 接入凭证集合（非空的服务 auth_token 去重；空 = 全部未配置，放行）
+    pub token_set: Vec<String>,
+    /// 服务名/id → 服务下标（一个服务可同时以 id 与 name 命中）
+    pub service_names: BTreeMap<String, Vec<usize>>,
+    /// 账号单元（下标即账号下标）
+    accounts: Vec<AccountUnit>,
+    /// 账号级裸名表：对外名 → 各账号归属（每账号至多一个；多账号 = 歧义重名）
+    acct_bare: HashMap<String, Vec<AcctName>>,
+    /// 每个账号的对外名集合（账号前缀解析校验用）
+    acct_name_sets: Vec<std::collections::HashSet<String>>,
+    /// 可用名字全集（候选提示用，确定性顺序）
+    pub candidates: Vec<String>,
+}
+
+/// 对外名集合（非钉选服务）：白名单 ∪ 别名键 ∪ 主模型，去重保序。
+fn external_names(svc: &Service) -> Vec<String> {
+    let mut out = svc.models.clone();
+    for k in svc.models_map.keys() {
+        if !out.contains(k) {
+            out.push(k.clone());
+        }
+    }
+    if !svc.model.is_empty() && !out.contains(&svc.model) {
+        out.insert(0, svc.model.clone());
+    }
+    out
+}
+
+impl EntryState {
+    /// `providers`: entry.providers（对外名 → 账号 id/显示名；兼容旧服务 id/显示名，折算其所属账号），
+    /// 重名提供方指定；`token_override`: entry.auth_token 非空时作为唯一接入凭证。
+    pub fn build(
+        states: Vec<Arc<ServiceState>>,
+        providers: &[(String, String)],
+        token_override: &str,
+    ) -> Self {
+        let mut service_names: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut token_set: Vec<String> = Vec::new();
+        let mut accounts: Vec<AccountUnit> = Vec::new();
+        let mut acct_bare: HashMap<String, Vec<AcctName>> = HashMap::new();
+        for (i, st) in states.iter().enumerate() {
+            let svc = st.service.read().unwrap().clone();
+            for n in [&svc.id, &svc.name] {
+                if !n.is_empty() && !service_names.get(n).map(|v| v.contains(&i)).unwrap_or(false) {
+                    service_names.entry(n.clone()).or_default().push(i);
+                }
+            }
+            // 账号归并键与展示名（两者都空时回退服务名，避免所有空账号堆进一个桶）
+            let id = svc.account.id.trim();
+            let name = svc.account.name.trim();
+            let mut key = if id.is_empty() { name.to_string() } else { id.to_string() };
+            let mut display = if name.is_empty() { id.to_string() } else { name.to_string() };
+            if key.is_empty() {
+                key = svc.name.clone();
+                display = svc.name.clone();
+            }
+            let acct_idx = match accounts.iter().position(|a| a.key == key) {
+                Some(a) => a,
+                None => {
+                    accounts.push(AccountUnit { key: key.clone(), display: display.clone() });
+                    accounts.len() - 1
+                }
+            };
+            if !svc.override_model {
+                for e in external_names(&svc) {
+                    let slots = acct_bare.entry(e).or_default();
+                    // 每账号只记一次；归属服务 = 配置顺序第一个提供该名字的服务
+                    if !slots.iter().any(|s| s.acct == acct_idx) {
+                        slots.push(AcctName { acct: acct_idx, svc: i });
+                    }
+                }
+            }
+            if !svc.auth_token.is_empty() && !token_set.contains(&svc.auth_token) {
+                token_set.push(svc.auth_token.clone());
+            }
+        }
+        let acct_name_sets: Vec<std::collections::HashSet<String>> = {
+            let mut sets: Vec<std::collections::HashSet<String>> =
+                (0..accounts.len()).map(|_| Default::default()).collect();
+            for (e, slots) in &acct_bare {
+                for s in slots {
+                    sets[s.acct].insert(e.clone());
+                }
+            }
+            sets
+        };
+        // 提供方指定：重名裸名收窄到指定账号（占用裸名），其余账号仍可经 账号名/模型名 调用。
+        // 值匹配优先级：账号 id → 账号显示名 → 服务 id → 服务显示名（折算所属账号）；都不匹配则忽略。
+        for (model, prov) in providers {
+            let Some(slots) = acct_bare.get_mut(model) else { continue };
+            if slots.len() <= 1 {
+                continue;
+            }
+            let owner = slots
+                .iter()
+                .copied()
+                .find(|&s| accounts[s.acct].key == *prov || accounts[s.acct].display == *prov)
+                .or_else(|| {
+                    slots.iter().copied().find(|&s| {
+                        let svc = states[s.svc].service.read().unwrap();
+                        svc.id == *prov || svc.name == *prov
+                    })
+                });
+            if let Some(o) = owner {
+                *slots = vec![o];
+            }
+        }
+        if !token_override.is_empty() {
+            token_set = vec![token_override.to_string()];
+        }
+        // 候选全集：服务名优先，其次每个对外名（歧义裸名展开为 账号名/模型名 形式）；
+        // 内部 id（svc-*）可路由但不作为推荐候选（对用户是噪音）
+        let mut candidates: Vec<String> = Vec::new();
+        for (name, _) in &service_names {
+            if !candidates.contains(name) && !name.starts_with("svc-") {
+                candidates.push(name.clone());
+            }
+        }
+        let mut bare_sorted: Vec<(&String, &Vec<AcctName>)> = acct_bare.iter().collect();
+        bare_sorted.sort_by(|a, b| a.0.cmp(b.0));
+        for (e, slots) in bare_sorted {
+            if slots.len() == 1 {
+                if !candidates.contains(e) {
+                    candidates.push(e.clone());
+                }
+            } else {
+                for s in slots {
+                    let c = format!("{}/{}", accounts[s.acct].display, e);
+                    if !candidates.contains(&c) {
+                        candidates.push(c);
+                    }
+                }
+            }
+        }
+        Self {
+            states,
+            token_set,
+            service_names,
+            accounts,
+            acct_bare,
+            acct_name_sets,
+            candidates,
+        }
+    }
+
+    fn svc_display(&self, i: usize) -> String {
+        self.states[i].service.read().unwrap().name.clone()
+    }
+
+    fn acct_display(&self, a: usize) -> &str {
+        &self.accounts[a].display
+    }
+
+    /// 歧义裸名清单（跨账号重名）：(模型名, 提供账号显示名列表)，确定性排序。
+    pub fn ambiguous_names(&self) -> Vec<(String, Vec<String>)> {
+        let mut out: Vec<(String, Vec<String>)> = self
+            .acct_bare
+            .iter()
+            .filter(|(_, slots)| slots.len() > 1)
+            .map(|(k, slots)| {
+                (
+                    k.clone(),
+                    slots.iter().map(|s| self.accounts[s.acct].display.clone()).collect(),
+                )
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// 服务当前配置的拷贝（适配时按请求改写副本，不落库）。
+    pub fn service(&self, i: usize) -> Service {
+        self.states[i].service.read().unwrap().clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 入站协议与上游协议适配
+// ---------------------------------------------------------------------------
+
+/// 入站协议（由路径 + 请求体形状判定，顺序即契约）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Proto {
+    Anthropic,
+    Chat,
+    Responses,
+}
+
+impl Proto {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Proto::Anthropic => "anthropic-messages",
+            Proto::Chat => "openai-chat",
+            Proto::Responses => "openai-responses",
+        }
+    }
+}
+
+/// 从路径（首选）与请求体形状（无路径线索时）判定入站协议。
+pub fn proto_of(path: &str, payload: &Value) -> Proto {
+    let p = path.to_ascii_lowercase();
+    if p.contains("/messages") {
+        return Proto::Anthropic; // /v1/messages、/v1/messages/count_tokens、/anthropic/v1/messages
+    }
+    if p.contains("/responses") {
+        return Proto::Responses;
+    }
+    if p.contains("/completions") || p.contains("/chat") {
+        return Proto::Chat;
+    }
+    // 无路径线索（自定义端点）：按请求体形状，复用 detect_client 的判定族
+    if payload.get("input").is_some() && payload.get("messages").is_none() {
+        return Proto::Responses;
+    }
+    if o2a_convert::detect_client(path, Some(payload)) == "anthropic" {
+        return Proto::Anthropic;
+    }
+    Proto::Chat
+}
+
+/// 上游协议能力 → (分派模式, 声明 api)。Err = 该账号的上游协议接不了这种入站协议。
+fn target(svc: &Service, proto: Proto) -> Result<(DispatchMode, OpenaiApi), ResolveError> {
+    let has_openai = !svc.account.openai_url.is_empty();
+    let has_anthropic = matches!(svc.kind(), AccountKind::Anthropic | AccountKind::Both);
+    let resp_upstream = svc.upstream_api == UpstreamApi::OpenaiResponses;
+    match proto {
+        Proto::Anthropic => {
+            // 原生 Anthropic 端点可用，且服务没有明确声明「走 OpenAI chat 上游」→ 直连透传
+            if has_anthropic && svc.api != Some(OpenaiApi::OpenaiCompletions) {
+                return Ok((DispatchMode::Direct, OpenaiApi::AnthropicMessages));
+            }
+            if !has_openai {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "服务 '{}' 的账号没有可用端点（openai_url / anthropic_url 均为空），无法接 Anthropic /v1/messages",
+                        svc.name
+                    ),
+                ));
+            }
+            if resp_upstream {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "服务 '{}' 的上游是 OpenAI Responses 协议，没有 Anthropic→Responses 的请求转换；\
+                         该服务请改用 /v1/responses，或把模型挂到 chat 上游的服务上",
+                        svc.name
+                    ),
+                ));
+            }
+            Ok((DispatchMode::Claude, OpenaiApi::AnthropicMessages))
+        }
+        Proto::Chat => {
+            if !has_openai {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "服务 '{}' 的账号没有 OpenAI 端点，无法接 /v1/chat/completions",
+                        svc.name
+                    ),
+                ));
+            }
+            if resp_upstream {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "服务 '{}' 的上游只接受 OpenAI Responses 协议，没有 Chat→Responses 的请求转换；\
+                         请改用 /v1/responses",
+                        svc.name
+                    ),
+                ));
+            }
+            Ok((DispatchMode::Codex, OpenaiApi::OpenaiCompletions))
+        }
+        Proto::Responses => {
+            if !has_openai {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    format!("服务 '{}' 的账号没有 OpenAI 端点，无法接 /v1/responses", svc.name),
+                ));
+            }
+            Ok((DispatchMode::Codex, OpenaiApi::OpenaiResponses))
+        }
+    }
+}
+
+/// 按入站协议适配服务副本。
+///
+/// **只在需要时改写**：服务自身解析出的模式已匹配、且 codex 分支选择正确时原样返回，
+/// 保证「入口 ≡ 独立端口直连」在共同支持的路由上语义等价。
+pub(crate) fn adapt(
+    svc: &Service,
+    path: &str,
+    payload: &Value,
+    proto: Proto,
+) -> Result<Service, ResolveError> {
+    let (mode, api) = target(svc, proto)?;
+    let already = o2a_convert::resolve_mode(svc, path, Some(payload));
+    // codex 分支选择：api=openai-responses 才是 Responses 入站；chat 入站不能被它接走
+    let branch_ok = match proto {
+        Proto::Anthropic => true,
+        Proto::Chat => svc.api != Some(OpenaiApi::OpenaiResponses),
+        Proto::Responses => svc.api != Some(OpenaiApi::OpenaiCompletions),
+    };
+    if already == Some(mode) && branch_ok {
+        return Ok(svc.clone());
+    }
+    let mut out = svc.clone();
+    out.api = Some(api);
+    out.mode_override = Some(mode);
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// 名字解析
+// ---------------------------------------------------------------------------
+
+/// 解析结果。
+pub(crate) enum Route {
+    /// 钉选形式：模型字段原样交给服务自身策略（clamp / 别名 / 白名单）
+    Pinned(usize),
+    /// 命名空间或唯一裸名：ext 为该服务的对外名，转发前写回 payload["model"]
+    Named(usize, String),
+}
+
+/// 解析失败（handler 转 HTTP 响应；测试断言用）。
+#[derive(Debug)]
+pub(crate) struct ResolveError {
+    pub status: StatusCode,
+    pub message: String,
+}
+
+fn err(status: StatusCode, message: String) -> ResolveError {
+    ResolveError { status, message }
+}
+
+/// 最接近候选：先按「同首段前缀」再按长度差，各档内保持全集顺序（确定性）。
+fn closest(m: &str, candidates: &[String], n: usize) -> Vec<String> {
+    let head = m.split('/').next().unwrap_or(m);
+    let mut scored: Vec<(u8, usize, usize)> = candidates
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let c_head = c.split('/').next().unwrap_or(c);
+            let near = (c.starts_with(head) || head.starts_with(c_head)) as u8;
+            (1 - near, c.len().abs_diff(m.len()), i)
+        })
+        .collect();
+    scored.sort();
+    scored
+        .into_iter()
+        .take(n)
+        .map(|(_, _, i)| candidates[i].clone())
+        .collect()
+}
+
+fn candidates_message(es: &EntryState, m: &str, extra: Option<String>) -> ResolveError {
+    let sample = closest(m, &es.candidates, 3).join(", ");
+    let msg = match extra {
+        Some(e) => format!("{e} closest candidates: {sample}"),
+        None => format!("unknown model '{m}'. closest candidates: {sample}"),
+    };
+    err(StatusCode::BAD_REQUEST, msg)
+}
+
+/// §4.4 名字解析（顺序即契约，见模块文档）。
+pub(crate) fn resolve(es: &EntryState, model: &str) -> Result<Route, ResolveError> {
+    let m = model.trim();
+    if m.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "missing model".into()));
+    }
+    // 1) 整串精确命中服务名/id
+    if let Some(idxs) = es.service_names.get(m) {
+        if idxs.len() == 1 {
+            let svc = es.service(*idxs.first().unwrap());
+            // 钉选式：模型名本来就被忽略，按服务名调用是它的正常用法
+            if svc.override_model {
+                return Ok(Route::Pinned(idxs[0]));
+            }
+            // 非钉选式：服务名不是模型名。入口路径不做静默改写（§4.3 / D2）——
+            // 若该字符串本身也是这个服务的对外名（服务名与模型名重名），按模型名走。
+            let names = external_names(&svc);
+            if names.iter().any(|n| n == m) {
+                return Ok(Route::Named(idxs[0], m.to_string()));
+            }
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "'{m}' 是服务名而不是模型名（服务 '{}' 不是钉选式）。可用模型: {}",
+                    svc.name,
+                    names.join(", ")
+                ),
+            ));
+        }
+        let names: Vec<String> = idxs.iter().map(|&i| es.svc_display(i)).collect();
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!("service name '{m}' is ambiguous: {}", names.join(", ")),
+        ));
+    }
+    // 2) 服务名 + "/" 最长前缀 → 命名空间形式；多个命中必须报错（不猜）。
+    // rest 校验失败不立即报错（见下方 pending）：账号名可能与服务名同名，账号前缀仍可解析。
+    let mut pending: Option<ResolveError> = None;
+    let mut hits: Vec<(usize, usize, String)> = Vec::new(); // (前缀长度, 服务下标, 余下对外名)
+    for (name, idxs) in &es.service_names {
+        let with_sep = format!("{name}/");
+        if let Some(rest) = m.strip_prefix(with_sep.as_str()) {
+            for &i in idxs {
+                hits.push((name.len(), i, rest.to_string()));
+            }
+        }
+    }
+    if !hits.is_empty() {
+        hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        let best_len = hits[0].0;
+        let unique: Vec<&(usize, usize, String)> =
+            hits.iter().filter(|(l, _, _)| *l == best_len).collect();
+        if unique.len() > 1 {
+            let names: Vec<String> = unique.iter().map(|(_, i, _)| es.svc_display(*i)).collect();
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!("ambiguous service prefix in '{m}': {}", names.join(", ")),
+            ));
+        }
+        let (_, idx, rest) = unique[0];
+        // §4.4 第 6 条：余下部分必须在该服务的对外名集合内
+        let svc = es.service(*idx);
+        let allowed = if svc.override_model {
+            vec![svc.model.clone()]
+        } else {
+            external_names(&svc)
+        };
+        if !allowed.iter().any(|a| a == rest) {
+            // 服务前缀命中但 rest 不在该服务对外名集合内：不立即报错（账号名可能与服务名同名，
+            // 账号前缀形式仍可解析），先继续尝试账号前缀与裸名；都不命中才返回该错误。
+            pending = Some(candidates_message(
+                es,
+                rest,
+                Some(format!(
+                    "model '{rest}' is not offered by service '{}'.",
+                    svc.name
+                )),
+            ));
+        } else {
+            return Ok(Route::Named(*idx, rest.clone()));
+        }
+    }
+    // 3) 账号名 + "/" 最长前缀 → 账号命名空间（聚合单位 = 账号）；同长多命中报错（不猜）。
+    //    余下部分必须在该账号对外名集合内（不在 → 400 + 候选，不落回裸名匹配）。
+    let mut acct_hits: Vec<(usize, usize, String)> = Vec::new(); // (前缀长度, 账号下标, 余下对外名)
+    for (a, acct) in es.accounts.iter().enumerate() {
+        for label in [&acct.display, &acct.key] {
+            let with_sep = format!("{label}/");
+            if let Some(rest) = m.strip_prefix(with_sep.as_str()) {
+                acct_hits.push((label.len(), a, rest.to_string()));
+            }
+        }
+    }
+    if !acct_hits.is_empty() {
+        acct_hits.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
+        let best_len = acct_hits[0].0;
+        let mut seen = std::collections::HashSet::new();
+        let unique: Vec<&(usize, usize, String)> = acct_hits
+            .iter()
+            .filter(|(l, _, _)| *l == best_len)
+            .filter(|(_, a, _)| seen.insert(*a))
+            .collect();
+        if unique.len() > 1 {
+            let names: Vec<String> = unique.iter().map(|(_, a, _)| es.acct_display(*a).to_string()).collect();
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!("ambiguous account prefix in '{m}': {}", names.join(", ")),
+            ));
+        }
+        let (_, a, rest) = unique[0];
+        if !es.acct_name_sets[*a].contains(rest) {
+            // 账号前缀也失败：若此前服务前缀已命中但校验失败（账号名==服务名场景），
+            // 服务前缀优先，返回那个错误；否则按账号口径报错（不落回裸名，审计 S2）。
+            return Err(pending.take().unwrap_or_else(|| {
+                candidates_message(
+                    es,
+                    rest,
+                    Some(format!(
+                        "model '{rest}' is not offered by account '{}'.",
+                        es.acct_display(*a)
+                    )),
+                )
+            }));
+        }
+        let slot = es
+            .acct_bare
+            .get(rest)
+            .and_then(|slots| slots.iter().find(|s| s.acct == *a))
+            .copied()
+            .expect("acct_name_sets 与 acct_bare 同源，必然命中");
+        return Ok(Route::Named(slot.svc, rest.clone()));
+    }
+    // 4) 裸名账号级唯一匹配；多账号同名 → 400 + 账号名/模型名 候选
+    match es.acct_bare.get(m) {
+        Some(slots) if slots.len() == 1 => Ok(Route::Named(slots[0].svc, m.to_string())),
+        Some(slots) => {
+            let alts: Vec<String> = slots
+                .iter()
+                .map(|s| format!("{}/{}", es.acct_display(s.acct), m))
+                .collect();
+            Err(err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "model '{m}' is ambiguous ({} accounts); use one of: {}",
+                    slots.len(),
+                    alts.join(", ")
+                ),
+            ))
+        }
+        // 账号/裸名路径都不命中：若服务前缀曾命中但校验失败，返回那个错误（不猜）
+        None => match pending {
+            Some(e) => Err(e),
+            None => Err(candidates_message(es, m, None)),
+        },
+    }
+}
+
+/// 统一入口错误体：同时兼容 Anthropic / OpenAI 客户端解析（对齐 auth::error_response 形态）。
+fn entry_error(e: ResolveError) -> Response {
+    (
+        e.status,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        serde_json::to_vec(&json!({
+            "type": "error",
+            "error": {"type": "invalid_request_error", "message": e.message},
+        }))
+        .unwrap_or_default(),
+    )
+        .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// 运行态（名字表热替换）
+// ---------------------------------------------------------------------------
+
+/// 入口运行态：名字表可整体热替换（`/_reload`），监听端口本身不变。
+pub struct EntryApp {
+    inner: RwLock<Arc<EntryState>>,
+    reload: Option<ReloadCtx>,
+    port: u16,
+}
+
+struct ReloadCtx {
+    engine: Arc<EngineState>,
+    /// 参与聚合的账号（桌面端启动时按已配置账号传入；空 = 全部）
+    accounts: Vec<String>,
+}
+
+impl EntryApp {
+    /// 静态入口（仅测试用：无热重载上下文）。
+    #[cfg(test)]
+    pub fn stateless(es: Arc<EntryState>) -> Arc<Self> {
+        Arc::new(Self { inner: RwLock::new(es), reload: None, port: 0 })
+    }
+
+    /// 可热重载的入口（`serve_entry` 使用）。
+    pub fn new(
+        es: Arc<EntryState>,
+        engine: Arc<EngineState>,
+        accounts: Vec<String>,
+        port: u16,
+    ) -> Arc<Self> {
+        let port = if port > 0 { port } else { DEFAULT_ENTRY_PORT };
+        Arc::new(Self {
+            inner: RwLock::new(es),
+            reload: Some(ReloadCtx { engine, accounts }),
+            port,
+        })
+    }
+
+    /// 当前名字表（每请求取一次；重载期间的请求仍走旧表，天然无锁竞争）。
+    pub fn state(&self) -> Arc<EntryState> {
+        self.inner.read().unwrap().clone()
+    }
+
+    /// 按磁盘上的最新 config.json 重建服务状态与名字表并原子切换。
+    ///
+    /// 端口绑定不在重载范围（监听 socket 已建立）：`entry.port` 变更只告警，
+    /// 由桌面端停止/重启入口进程落地。
+    pub fn reload(&self) -> anyhow::Result<usize> {
+        let Some(ctx) = &self.reload else {
+            anyhow::bail!("该入口实例不支持热重载");
+        };
+        let cfg_raw: Value = std::fs::read_to_string(&ctx.engine.config_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| json!({}));
+        let entry_cfg = o2a_config::resolve_entry_settings(&cfg_raw);
+        if entry_cfg.port != self.port {
+            tracing::warn!(
+                "[ENTRY] entry.port {} → {}：端口变更需重启入口进程（本次仍监听 {}）",
+                self.port,
+                entry_cfg.port,
+                self.port
+            );
+        }
+        // 重载基准 = 引擎自己的 config_path（不依赖进程环境变量，测试可复现）
+        let services = crate::select_services(
+            o2a_config::load_config_at(&ctx.engine.config_path),
+            None,
+        );
+        let services = crate::pick_by_accounts(services, &ctx.accounts);
+        let mut states = Vec::new();
+        for svc in services {
+            states.push(ctx.engine.build_service_state(svc));
+        }
+        let es = Arc::new(EntryState::build(states, &entry_cfg.providers, &entry_cfg.auth_token));
+        let n = es.states.len();
+        let names = es.candidates.len();
+        *self.inner.write().unwrap() = es;
+        tracing::info!("[ENTRY] 热重载完成：{n} 个服务 / {names} 个对外名");
+        Ok(n)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GET 端点
+// ---------------------------------------------------------------------------
+
+/// 请求方是不是 Anthropic 形状（Claude Code / pi-anthropic 会带 `anthropic-version`）。
+fn wants_anthropic_shape(headers: &HeaderMap, _query: Option<&str>) -> bool {
+    if headers.contains_key("anthropic-version") {
+        return true;
+    }
+    headers.contains_key("x-api-key") && !headers.contains_key(header::AUTHORIZATION)
+}
+
+/// `/v1/models` 双形状（§4.9）：Anthropic 形状给 Claude Code 这类网关模型发现，
+/// OpenAI 形状给其余客户端。
+///
+/// 注意：Claude Code 的发现过滤器只保留 id 里含 `claude` / `anthropic` 的条目，
+/// 所以要让它下拉可见，需给对应服务的 `models_map` 加一个含 `claude` 的别名键
+/// （别名本来就是「接客户端固定发的名字」的机制，零新增配置）。
+fn models_response(es: &EntryState, anthropic: bool) -> Response {
+    if anthropic {
+        let created_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let data: Vec<Value> = es
+            .candidates
+            .iter()
+            .map(|id| {
+                json!({
+                    "type": "model",
+                    "id": id,
+                    "display_name": id,
+                    "created_at": created_at,
+                })
+            })
+            .collect();
+        json_response(
+            &json!({
+                "data": data,
+                "has_more": false,
+                "first_id": es.candidates.first(),
+                "last_id": es.candidates.last(),
+            }),
+            StatusCode::OK,
+        )
+    } else {
+        json_response(
+            &json!({
+                "object": "list",
+                "data": es.candidates.iter()
+                    .map(|c| json!({"id": c, "object": "model"}))
+                    .collect::<Vec<_>>(),
+            }),
+            StatusCode::OK,
+        )
+    }
+}
+
+/// 聚合级任务快照：任一参与服务有在途流即 active（悬浮窗/状态条驱动）。
+fn status_response(es: &EntryState) -> Response {
+    let mut active = false;
+    let mut streams = 0i64;
+    for st in &es.states {
+        let t = st.task_snapshot();
+        active |= t.active;
+        streams += t.active_streams;
+    }
+    json_response(
+        &json!({
+            "active": active,
+            "active_streams": streams,
+        }),
+        StatusCode::OK,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 路由
+// ---------------------------------------------------------------------------
+
+pub fn build_router(app: Arc<EntryApp>) -> Router {
+    Router::new()
+        .route("/", any(handle_entry))
+        .route("/{*tail}", any(handle_entry))
+        .layer(DefaultBodyLimit::max(MAX_BODY_SIZE))
+        .with_state(app)
+}
+
+async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Response {
+    let es = app.state();
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let query = req.uri().query().map(|q| q.to_string());
+    let headers = req.headers().clone();
+
+    if path == "/health" {
+        return json_response(&json!({"status": "ok", "mode": "entry"}), StatusCode::OK);
+    }
+    // 一份凭证：匹配任一服务 auth_token 即放行（管理端点同样在鉴权之后）
+    if !es.token_set.is_empty() {
+        let supplied = auth::extract_client_token(&headers);
+        if supplied.is_empty() || !es.token_set.iter().any(|t| *t == supplied) {
+            return auth::error_response();
+        }
+    }
+    // 热重载：重建名字表与服务状态（端口不变）
+    if method == Method::POST && path == "/_reload" {
+        return match app.reload() {
+            Ok(n) => json_response(&json!({"status": "reloaded", "services": n}), StatusCode::OK),
+            Err(e) => json_response(&json!({"error": e.to_string()}), StatusCode::OK),
+        };
+    }
+    // 定价缓存清理（对齐独立端口 /pricing-reload）
+    if method == Method::POST && path == "/pricing-reload" {
+        if let Some(st) = es.states.first() {
+            if let Some(reg) = &st.stats_registry {
+                reg.clear_pricing_cache();
+            }
+        }
+        return json_response(&json!({"status": "pricing reloaded"}), StatusCode::OK);
+    }
+    if method == Method::GET {
+        return match path.as_str() {
+            "/models" | "/v1/models" => {
+                models_response(&es, wants_anthropic_shape(&headers, query.as_deref()))
+            }
+            "/status" => status_response(&es),
+            // 额度/定价是账号维度，与当前服务无关（§4.6）：入口端口也提供，
+            // 这样「仅入口」模式下桌面端仍能取到额度与费用依据。
+            "/quota" => match es.states.first() {
+                Some(st) => crate::m5_quota::handle_quota(st, query.as_deref()).await,
+                None => json_response(&json!({"error": "no service in entry"}), StatusCode::OK),
+            },
+            "/pricing-meta" => match es.states.first() {
+                Some(st) => crate::m5_quota::handle_pricing_meta(st),
+                None => json_response(&json!({"error": "no service in entry"}), StatusCode::OK),
+            },
+            _ => json_response(
+                &json!({
+                    "status": "ok",
+                    "mode": "entry",
+                    "services": es.states.len(),
+                    "endpoints": ["/v1/messages", "/v1/chat/completions", "/v1/responses",
+                                  "/v1/models", "/quota", "/health", "/status"],
+                }),
+                StatusCode::OK,
+            ),
+        };
+    }
+    if method != Method::POST {
+        return json_response(
+            &json!({"type": "error", "error": {"type": "api_error", "message": "method not allowed"}}),
+            StatusCode::METHOD_NOT_ALLOWED,
+        );
+    }
+
+    let body: Vec<u8> = match axum::body::to_bytes(req.into_body(), MAX_BODY_SIZE).await {
+        Ok(b) => b.into(),
+        Err(_) => return json_response(
+            &json!({"type": "error", "error": {"type": "api_error", "message": "read error"}}),
+            StatusCode::BAD_REQUEST,
+        ),
+    };
+    let mut payload: Value = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(_) => return json_response(
+            &json!({"type": "error", "error": {"type": "api_error", "message": "invalid json"}}),
+            StatusCode::BAD_REQUEST,
+        ),
+    };
+    let model = payload.get("model").and_then(Value::as_str).unwrap_or("").to_string();
+    let proto = proto_of(&path, &payload);
+    let (idx, ext) = match resolve(&es, &model) {
+        Ok(Route::Pinned(i)) => (i, None),
+        Ok(Route::Named(i, ext)) => (i, Some(ext)),
+        Err(e) => return entry_error(e),
+    };
+    let base = es.service(idx);
+    let mut adapted = match adapt(&base, &path, &payload, proto) {
+        Ok(s) => s,
+        Err(e) => return entry_error(e),
+    };
+    // 入站标记：统计记 via=entry，聚合概览只计入口流量（与独立端口直连区分）
+    adapted.via_entry = true;
+    let name = adapted.name.clone();
+    let body = match &ext {
+        Some(ext) => {
+            if payload.get("model").and_then(Value::as_str) != Some(ext.as_str()) {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("model".into(), Value::String(ext.clone()));
+                }
+            }
+            serde_json::to_vec(&payload).unwrap_or(body)
+        }
+        None => body,
+    };
+    let proto_s = proto.as_str();
+    match &ext {
+        Some(ext) => tracing::info!(
+            "[ENTRY] {proto_s} model='{model}' → 服务 '{name}' 对外名 '{ext}' mode={} api={}",
+            adapted.mode().as_str(),
+            adapted.api.map(|a| match a {
+                OpenaiApi::AnthropicMessages => "anthropic-messages",
+                OpenaiApi::OpenaiCompletions => "openai-completions",
+                OpenaiApi::OpenaiResponses => "openai-responses",
+            }).unwrap_or("auto"),
+        ),
+        None => tracing::info!(
+            "[ENTRY] {proto_s} model='{model}' → 服务 '{name}'（钉选）mode={}",
+            adapted.mode().as_str()
+        ),
+    }
+    dispatch_request_as(es.states[idx].clone(), headers, &path, query.as_deref(), body, Some(adapted))
+        .await
+}

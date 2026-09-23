@@ -6,11 +6,14 @@
 //!
 //! CLI（对齐 Python `python -m o2a`）：
 //!   o2a-engine [--service <id|comment|port>] [--config <路径|目录>] [--auth <路径|目录>]
+//!   o2a-engine --entry [--entry-port <N>] [--entry-accounts a,b]
+//!       统一入口（聚合）：单监听按模型名选服务；账号列表限定参与聚合的账号（缺省 = 全部）
 
 mod auth;
 mod claude;
 mod codex;
 mod direct;
+mod entry;
 mod handlers;
 mod proxy;
 mod reload;
@@ -20,6 +23,8 @@ mod stats_sink;
 #[cfg(test)]
 mod m4_tests;
 mod m5_quota;
+#[cfg(test)]
+mod entry_tests;
 #[cfg(test)]
 mod proxy_tests;
 #[cfg(test)]
@@ -37,6 +42,13 @@ struct Args {
     service: Option<String>,
     config: Option<String>,
     auth: Option<String>,
+    /// 统一入口模式：装载全部服务但不绑定独立端口，只开一个入口监听按模型名选服务
+    entry: bool,
+    /// 统一入口监听端口（缺省 11010）
+    entry_port: u16,
+    /// 参与聚合的账号（逗号分隔，id 或显示名）；空 = 配置里全部账号。
+    /// 桌面端启动聚合时自动把已配置账号填进来（页面上只需配端口）。
+    entry_accounts: Vec<String>,
     /// 父进程 PID（桌面端显式传入自身 PID）：watchdog 用它检测父进程退出，
     /// 避免引擎初始化期间父进程就退出时 getppid 快照到 1（launchd 收养）导致永不退出。
     /// 缺省或非正数（含 1）视为无效，回退到快照路径。
@@ -52,6 +64,20 @@ fn parse_args(argv: Vec<String>) -> Args {
             "--service" => args.service = it.next(),
             "--config" => args.config = it.next(),
             "--auth" => args.auth = it.next(),
+            "--entry" => args.entry = true,
+            "--entry-port" => args.entry_port = it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
+            "--entry-accounts" => {
+                args.entry_accounts = it
+                    .next()
+                    .map(|v| {
+                        v.split(',')
+                            .map(str::trim)
+                            .filter(|x| !x.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            }
             "--parent" => args.parent = it.next().and_then(|s| s.parse().ok()).filter(|&p| p > 1),
             _ => {}
         }
@@ -94,6 +120,58 @@ fn init_logging() {
         .init();
 }
 
+/// 绑定 TCP 监听并设置 SO_REUSEADDR：进程退出后立刻重启（旧连接处于
+/// TIME_WAIT）时不再误报 "Address already in use"。
+pub fn bind_listener_with_reuse(host: &str, port: u16) -> std::io::Result<tokio::net::TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let addr: std::net::SocketAddr = format!("{host}:{port}")
+        .parse()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_reuse_address(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(1024)?;
+    socket.set_nonblocking(true)?;
+    tokio::net::TcpListener::from_std(socket.into())
+}
+
+#[cfg(test)]
+mod entry_args_tests {
+    use super::parse_args;
+
+    #[test]
+    fn entry_accounts_csv_parses_and_tolerates_gaps() {
+        let a = parse_args(vec![
+            "--entry".to_string(),
+            "--entry-port".to_string(),
+            "11010".to_string(),
+            "--entry-accounts".to_string(),
+            " aliyun , beta ,,  ".to_string(),
+        ]);
+        assert!(a.entry);
+        assert_eq!(a.entry_port, 11010);
+        assert_eq!(a.entry_accounts, vec!["aliyun".to_string(), "beta".to_string()]);
+        // 不传 = 空列表（引擎侧 = 全部账号）
+        let b = parse_args(vec!["--entry".to_string()]);
+        assert!(b.entry_accounts.is_empty());
+    }
+}
+
+/// 按 --entry-accounts 选择参与聚合的服务（服务所属账号按 id 或显示名匹配）；空 = 全部保留。
+/// 匹配不到的账号（已删除/改名）不猜，结果里自然没有它的服务。
+pub fn pick_by_accounts(services: Vec<Service>, wanted: &[String]) -> Vec<Service> {
+    if wanted.is_empty() {
+        return services;
+    }
+    let hits = |acc: &o2a_config::Account| wanted.iter().any(|k| k == &acc.id || k == &acc.name);
+    let all: Vec<Service> = services
+        .into_iter()
+        .filter(|s| hits(&s.account))
+        .collect();
+    tracing::info!("[聚合] 参与账号 {} 个 → 服务 {} 个", wanted.len(), all.len());
+    all
+}
+
 fn main() -> ExitCode {
     let args = parse_args(std::env::args().skip(1).collect());
     // --config / --auth 写等价 env（对齐 Python main() 的 os.environ 方式，
@@ -111,7 +189,12 @@ fn main() -> ExitCode {
         tracing::error!("没有可用的服务（请检查 config.json 的 services 与 API key）");
         return ExitCode::from(1);
     }
-    match run_engine(selected, args.service, args.parent) {
+    let run = if args.entry {
+        run_engine_entry(selected, args.entry_port, args.entry_accounts, args.parent)
+    } else {
+        run_engine(selected, args.service, args.parent)
+    };
+    match run {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!("{e:#}");
@@ -131,6 +214,83 @@ fn run_engine(
     rt.block_on(serve_all(services, filter, parent))
 }
 
+/// 统一入口模式：不绑定独立端口，只开一个入口监听（§4.1 目标形态）。
+fn run_engine_entry(
+    services: Vec<Service>,
+    port: u16,
+    accounts: Vec<String>,
+    parent: Option<i32>,
+) -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(serve_entry(services, port, accounts, parent))
+}
+
+async fn serve_entry(
+    services: Vec<Service>,
+    port: u16,
+    accounts: Vec<String>,
+    parent_arg: Option<i32>,
+) -> anyhow::Result<()> {
+    let state = Arc::new(EngineState::new(o2a_config::resolve_config_path(), None)?);
+    // 顶层 entry 块：端口（CLI > config > 11010）/ 凭证覆盖 / 重名提供方指定
+    let cfg_raw: serde_json::Value = std::fs::read_to_string(&state.config_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(serde_json::json!({}));
+    let entry_cfg = o2a_config::resolve_entry_settings(&cfg_raw);
+    let port = if port > 0 { port } else { entry_cfg.port };
+    // 聚合单位 = 账号（CLI --entry-accounts；空 = 全部账号）
+    let services = pick_by_accounts(services, &accounts);
+    let mut states = Vec::new();
+    for svc in services {
+        tracing::info!(
+            "入口装载: {} mode={} model={}",
+            svc.name,
+            svc.mode().as_str(),
+            svc.model
+        );
+        states.push(state.build_service_state(svc));
+    }
+    let es = Arc::new(entry::EntryState::build(
+        states,
+        &entry_cfg.providers,
+        &entry_cfg.auth_token,
+    ));
+    // 重名检测提示（启用门禁在桌面端；引擎侧至少把歧义裸名打出来）
+    // 重名检测提示（启用门禁在桌面端；引擎侧至少把跨账号重名打出来）
+    for (name, accounts) in es.ambiguous_names() {
+        tracing::warn!(
+            "[重名检测] 裸名 '{name}' 由 {} 个账号提供（{}）；入口调用需用 账号名/{name}",
+            accounts.len(),
+            accounts.join(", ")
+        );
+    }
+    let listener = bind_listener_with_reuse("127.0.0.1", port)?;
+    tracing::info!(
+        "统一入口启动: http://127.0.0.1:{port} （{} 个服务，{} 个对外名）",
+        es.states.len(),
+        es.candidates.len()
+    );
+    spawn_watchdog(parent_arg);
+    // 可热重载入口：POST /_reload 按磁盘上的最新 config.json 重建名字表（端口不变）
+    let app = entry::EntryApp::new(es, Arc::clone(&state), accounts, port);
+    let router = entry::build_router(app);
+    let (tx, mut rx) = tokio::sync::watch::channel(false);
+    let join = tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = rx.changed().await;
+            })
+            .await;
+    });
+    tokio::signal::ctrl_c().await.ok();
+    tracing::info!("收到中断信号，关闭统一入口");
+    let _ = tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), join).await;
+    Ok(())
+}
 async fn serve_all(
     services: Vec<Service>,
     filter: Option<String>,

@@ -448,12 +448,26 @@ pub async fn handle_proxy(st: Arc<ServiceState>, req: Request) -> Response {
     let query = req.uri().query().map(|q| q.to_string());
     // 客户端请求头（direct 模式转发 anthropic-beta 用；body 消费前先克隆）
     let client_headers = req.headers().clone();
-    let req_start = std::time::Instant::now();
-
     let body: Vec<u8> = match axum::body::to_bytes(req.into_body(), MAX_BODY_SIZE).await {
         Ok(b) => b.into(),
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "read error"),
     };
+    dispatch_request_as(st, client_headers, &path, query.as_deref(), body, None).await
+}
+
+/// 请求分发管线（body 已就绪；统一入口在解析出目标服务后也走这里，
+/// 保证入口转发与独立端口直连共享同一条转换/统计/重试链路）。允许调用方（统一入口的
+/// 协议适配）传入**按请求改写过的服务副本**（`api` / `mode_override`）：共享态
+/// `ServiceState.service` 不动，因此同一个服务可被不同协议入站同时使用。
+pub async fn dispatch_request_as(
+    st: Arc<ServiceState>,
+    client_headers: HeaderMap,
+    path: &str,
+    query: Option<&str>,
+    body: Vec<u8>,
+    service_override: Option<Service>,
+) -> Response {
+    let req_start = std::time::Instant::now();
 
     // JSON 解析失败的错误风格按服务当前 mode 区分（对齐 Python：
     // `if service.mode == "codex"` → OpenAI 风格，否则 Anthropic 风格）
@@ -470,8 +484,9 @@ pub async fn handle_proxy(st: Arc<ServiceState>, req: Request) -> Response {
     };
 
     // 分派模式（api 显式时直接采用推导，不再按请求体识别）
-    let locked = st.service.read().unwrap().clone();
-    let mode = match resolve_mode(&locked, &path, Some(&payload)) {
+    let locked = service_override
+        .unwrap_or_else(|| st.service.read().unwrap().clone());
+    let mode = match resolve_mode(&locked, path, Some(&payload)) {
         Some(m) => m,
         None => {
             return openai_error_response(
@@ -487,7 +502,6 @@ pub async fn handle_proxy(st: Arc<ServiceState>, req: Request) -> Response {
     } else {
         locked
     };
-
     // opencode.ai 会话归因头（每请求计算一次，随 svc 副本流到各模式的 upstream_headers；
     // 注入链与理由见 opencode_session_headers）。必须在模型策略改写前基于原始 payload 派生。
     svc.extra_upstream_headers = opencode_session_headers(&svc, &client_headers, &payload);

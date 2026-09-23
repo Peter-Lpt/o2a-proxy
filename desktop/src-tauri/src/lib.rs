@@ -665,7 +665,7 @@ fn rebuild_tray_menu(app: &tauri::AppHandle) -> tauri::Result<()> {
         let mut children = state.children.lock().unwrap();
         let mut parts: Vec<String> = Vec::new();
         for s in &services {
-            if !s.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true) {
+            if !o2a_config::parse_service_enabled(s.get("enabled")) {
                 continue;
             }
             let sid = s.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -678,6 +678,15 @@ fn rebuild_tray_menu(app: &tauri::AppHandle) -> tauri::Result<()> {
                 .map(|c| c.try_wait().ok().flatten().is_none())
                 .unwrap_or(false);
             parts.push(format!("{sid}\u{1}{name}\u{1}{alive}"));
+        }
+        // 聚合（统一入口）状态一并进签名：启停后托盘菜单即时重建
+        if crate::proxy::entry_enabled(&state) {
+            let port = crate::proxy::entry_port(&state);
+            let alive = children
+                .get_mut(crate::proxy::ENTRY_KEY)
+                .map(|c| c.try_wait().ok().flatten().is_none())
+                .unwrap_or(false);
+            parts.push(format!("{}\u{1}聚合 :{port}\u{1}{alive}", crate::proxy::ENTRY_KEY));
         }
         parts.join("\u{2}")
     };
@@ -697,7 +706,7 @@ fn rebuild_tray_menu(app: &tauri::AppHandle) -> tauri::Result<()> {
     proxy_sub.append(&stop_all_i)?;
     proxy_sub.append(&PredefinedMenuItem::separator(app)?)?;
     for s in &services {
-        let enabled = s.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+        let enabled = o2a_config::parse_service_enabled(s.get("enabled"));
         if !enabled {
             continue;
         }
@@ -726,6 +735,18 @@ fn rebuild_tray_menu(app: &tauri::AppHandle) -> tauri::Result<()> {
         let item = MenuItem::with_id(app, id.as_str(), label.as_str(), true, None::<&str>)?;
         proxy_sub.append(&item)?;
     }
+    // 统一入口（聚合）：一个端口 + 一份凭证，靠模型名选服务。启用后才出现在菜单里。
+    if crate::proxy::entry_enabled(&state) {
+        let port = crate::proxy::entry_port(&state);
+        let running = crate::proxy::entry_running(&state);
+        let label = if running {
+            format!("● 停止 聚合 :{port}")
+        } else {
+            format!("○ 启动 聚合 :{port}")
+        };
+        let entry_item = MenuItem::with_id(app, "entry:toggle", label.as_str(), true, None::<&str>)?;
+        proxy_sub.append(&entry_item)?;
+    }
     let open_cfg_i = MenuItem::with_id(app, "open_cfg", "打开 config.json", true, None::<&str>)?;
     let quit_i = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
     let menu = tauri::menu::Menu::with_items(app, &[&panel_i, &float_i, &proxy_sub, &open_cfg_i, &quit_i])?;
@@ -748,6 +769,25 @@ fn reload_engine_impl(state: &AppState) -> Result<serde_json::Value, String> {
     let mut reloaded = 0usize;
     let mut skipped = 0usize;
     let mut errors: Vec<String> = Vec::new();
+    // 统一入口（聚合）也是桌面端托管的进程，必须一起重载：
+    // 它装载全部参与服务并按模型名建路由表，光靠逐服务端口重载不会更新它。
+    if crate::proxy::entry_enabled(state) && crate::proxy::entry_running(state) {
+        let port = crate::proxy::entry_port(state);
+        let token = entry_token_or_top(&cfg, &top_token);
+        let url = format!("http://127.0.0.1:{port}/_reload");
+        let mut req = ureq::post(&url).timeout(Duration::from_secs(5));
+        if !token.is_empty() {
+            req = req.set("Authorization", &format!("Bearer {token}"));
+        }
+        match req.call() {
+            Ok(resp) if resp.status() == 200 => reloaded += 1,
+            Ok(resp) => errors.push(format!("聚合 :{port}: HTTP {}", resp.status())),
+            Err(e) => {
+                skipped += 1;
+                errors.push(format!("聚合 :{port} {e}"));
+            }
+        }
+    }
     for s in &services {
         let host = s.get("listen_host").and_then(|v| v.as_str()).unwrap_or("127.0.0.1").to_string();
         let port = s
@@ -876,7 +916,7 @@ fn get_status_impl(state: &AppState) -> Result<serde_json::Value, String> {
             rows.push(StatusRow {
                 sid,
                 name,
-                enabled: s.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
+                enabled: o2a_config::parse_service_enabled(s.get("enabled")),
                 port: s
                     .get("listen_address")
                     .and_then(|v| v.as_u64().map(|n| n as u16))
@@ -922,11 +962,120 @@ fn get_status_impl(state: &AppState) -> Result<serde_json::Value, String> {
         }
         out.push(svc);
     }
+    let entry_enabled = cfg
+        .get("entry")
+        .and_then(|e| e.get("enabled").and_then(|v| v.as_bool()))
+        .unwrap_or(false);
+    let entry_port = cfg
+        .get("entry")
+        .and_then(|e| e.get("port").and_then(|p| p.as_u64()).map(|p| p as u16))
+        .filter(|&p| p > 0)
+        .unwrap_or(o2a_config::DEFAULT_ENTRY_PORT);
+    // 聚合（统一入口）伪服务行：进入 services 列表，顶部运行列表 / 悬浮窗自动获得
+    let entry_running = crate::proxy::entry_running(state);
+    let mut entry_row = serde_json::json!({
+        "id": crate::proxy::ENTRY_KEY,
+        "name": "聚合",
+        "running": entry_running,
+        "enabled": true,
+        "port": entry_port,
+        "host": "127.0.0.1",
+        // 前端服务行与顶部标签按 listen_address 取端口（与真实服务同一字段），两处都给全
+        "listen_address": entry_port,
+        "listen_host": "127.0.0.1",
+        "mode": "entry",
+        "model": "按模型名路由",
+        "comment": "聚合",
+        "isEntry": true,
+    });
+    // 运行中探 /status 拿聚合级任务快照（active / active_streams）：
+    // 服务行与 entry 对象两处都给（前者驱动列表行，后者驱动顶栏/聚合页的忙碌态）
+    let mut entry_task = serde_json::Value::Null;
+    if entry_running {
+        let token = entry_token_or_top(&cfg, &top_token);
+        if let Some(task) = fetch_task_status("127.0.0.1", entry_port, &token) {
+            entry_task = task.clone();
+            entry_row["task"] = task;
+        }
+    }
+    // 聚合成员（参与聚合的账号下、enabled 服务的显示名）：悬浮窗据此展示聚合实时调用
+    let (entry_accounts, entry_members) = entry_membership(&cfg);
+    entry_row["accounts"] = serde_json::json!(entry_accounts);
+    entry_row["members"] = serde_json::json!(entry_members);
+    // 聚合放在服务列表最前：与真实服务同列展示、同受状态条/悬浮窗驱动
+    out.insert(0, entry_row);
     Ok(serde_json::json!({
         "root": state.root.to_string_lossy().to_string(),
         "statsDir": stats_dir(state).to_string_lossy().to_string(),
         "services": out,
+        "entry": {
+            "enabled": entry_enabled,
+            "port": entry_port,
+            "running": entry_running,
+            "accounts": serde_json::json!(entry_accounts),
+            "members": serde_json::json!(entry_members),
+            "task": entry_task,
+        },
     }))
+}
+
+/// 入口接入凭证：entry.auth_token 优先，缺省回退顶层 auth_token（与引擎 token_set 同源）。
+fn entry_token_or_top(cfg: &serde_json::Value, top_token: &str) -> String {
+    cfg.get("entry")
+        .and_then(|e| e.get("auth_token"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| top_token.to_string())
+}
+
+/// 聚合成员：全部账号显示名 + 这些账号下 enabled 服务的显示名。聚合单位是账号，
+/// 桌面端把已配置账号整体交给引擎（--entry-accounts），界面只配端口。
+/// 悬浮窗据此把「聚合」当作可观测目标（记录按真实服务记账）。
+fn entry_membership(cfg: &serde_json::Value) -> (Vec<String>, Vec<String>) {
+    let mut accounts: Vec<String> = Vec::new();
+    let mut by_id: HashMap<String, String> = Default::default();
+    if let Some(list) = cfg.get("accounts").and_then(|v| v.as_array()) {
+        for a in list {
+            let id = a.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let name = a
+                .get("name")
+                .and_then(|v| v.as_str())
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or(&id)
+                .to_string();
+            if !id.is_empty() {
+                by_id.insert(id, name.clone());
+            }
+            if !name.is_empty() && !accounts.contains(&name) {
+                accounts.push(name);
+            }
+        }
+    }
+    let mut members: Vec<String> = Vec::new();
+    if let Some(list) = cfg.get("services").and_then(|v| v.as_array()) {
+        for svc in list {
+            if !o2a_config::parse_service_enabled(svc.get("enabled")) {
+                continue;
+            }
+            // 只认 accounts[] 里声明过的账号：引擎按 --entry-accounts（账号显示名）过滤，
+            // 引用了未知账号的服务不会被传进去，这里也不列入成员，保持与引擎同一口径。
+            let acc = svc.get("account").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(acc_name) = by_id.get(acc).cloned() else {
+                continue;
+            };
+            if !accounts.contains(&acc_name) {
+                accounts.push(acc_name.clone());
+            }
+            if let Some(c) = svc.get("comment").and_then(|v| v.as_str()) {
+                if !c.is_empty() && !members.contains(&c.to_string()) {
+                    members.push(c.to_string());
+                }
+            }
+        }
+    }
+    (accounts, members)
 }
 
 #[tauri::command]
@@ -991,6 +1140,34 @@ async fn start_all(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn start_entry(app: tauri::AppHandle) -> Result<(), String> {
+    let app2 = app.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let state = app2.state::<AppState>();
+        crate::proxy::start_entry(&state)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    res?;
+    update_tray_tooltip(&app);
+    Ok(())
+}
+
+#[tauri::command]
+async fn stop_entry(app: tauri::AppHandle) -> Result<(), String> {
+    let app2 = app.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let state = app2.state::<AppState>();
+        crate::proxy::stop_entry(&state)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    res?;
+    update_tray_tooltip(&app);
+    Ok(())
+}
+
+#[tauri::command]
 async fn stop_all(app: tauri::AppHandle) -> Result<(), String> {
     let app2 = app.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
@@ -1012,6 +1189,7 @@ async fn get_stats(
     start: Option<String>,
     end: Option<String>,
     model: Option<String>,
+    via: Option<String>,
 ) -> Result<serde_json::Value, String> {
     // 全量读 jsonl + 按月重算费用较重，异步执行 + stats.rs 内部 TTL 缓存
     tauri::async_runtime::spawn_blocking(move || {
@@ -1027,6 +1205,7 @@ async fn get_stats(
             start.as_deref(),
             end.as_deref(),
             model.as_deref().unwrap_or(""),
+            via.as_deref().unwrap_or(""),
         );
         out
     })
@@ -1138,6 +1317,13 @@ fn get_quota_impl(state: &AppState, account: &str, force: bool) -> Result<serde_
     let services = cfg.get("services").and_then(|s| s.as_array()).cloned().unwrap_or_default();
     // 目标账号绑定的服务优先，其次任意运行中的服务（引擎进程可查任意账号）
     let mut candidates: Vec<(String, u16, String)> = Vec::new();
+    // 统一入口（聚合）兜底候选：/quota 是账号维度、与当前服务无关，入口端口一样能查。
+    // 「仅入口」模式（所有服务都停着，只有聚合在跑）下这是唯一可用候选。
+    if crate::proxy::entry_enabled(state) && crate::proxy::entry_running(state) {
+        let port = crate::proxy::entry_port(state);
+        let token = entry_token_or_top(&cfg, &top_token);
+        candidates.push(("127.0.0.1".to_string(), port, token));
+    }
     for s in &services {
         let acc = s.get("account").and_then(|v| v.as_str()).unwrap_or("");
         let sid = s.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -1273,6 +1459,29 @@ async fn fetch_models(base_url: String, api_key: String) -> Result<serde_json::V
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn entry_membership_lists_accounts_and_enabled_services() {
+        let cfg = serde_json::json!({
+            "accounts": [
+                {"id": "acc-1", "name": "aliyun"},
+                {"id": "acc-2", "name": "beta"}
+            ],
+            "services": [
+                {"comment": "direct", "account": "acc-1"},
+                {"comment": "hermes", "account": "acc-1", "enabled": true},
+                {"comment": "Wb", "account": "acc-2"},
+                {"comment": "停用服务", "account": "acc-2", "enabled": false},
+                {"comment": "孤儿服务", "account": "acc-9"}
+            ]
+        });
+        let (accounts, members) = entry_membership(&cfg);
+        assert_eq!(accounts, vec!["aliyun".to_string(), "beta".to_string()]);
+        // enabled=false 的服务、以及引用未知账号（acc-9）的服务都不进成员列表
+        assert_eq!(
+            members,
+            vec!["direct".to_string(), "hermes".to_string(), "Wb".to_string()]
+        );
+    }
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -1656,16 +1865,22 @@ fn set_float_size(app: tauri::AppHandle, width: f64, height: f64) -> Result<(), 
     Ok(())
 }
 
-/// 托盘 tooltip 动态状态：桌面端托管的运行中服务数。
+/// 托盘 tooltip 动态状态：桌面端托管的运行中服务数（聚合入口不计入服务数）。
 /// children 仅含桌面端启动的子进程；外部启动的引擎进程不统计（仅作提示）。
 fn update_tray_tooltip(app: &tauri::AppHandle) {
     if let Some(tray) = app.tray_by_id("main") {
         let state = app.state::<AppState>();
-        let running = state.children.lock().unwrap().len();
-        let _ = tray.set_tooltip(Some(format!("o2a-proxy · {} 个服务运行中", running)));
+        let guard = state.children.lock().unwrap();
+        let entry = guard.get(crate::proxy::ENTRY_KEY).is_some();
+        let running = guard.keys().filter(|k| *k != crate::proxy::ENTRY_KEY).count();
+        drop(guard);
+        let suffix = if entry { " · 聚合入口已开" } else { "" };
+        let _ = tray.set_tooltip(Some(format!(
+            "o2a-proxy · {} 个服务运行中{suffix}",
+            running
+        )));
     }
 }
-
 #[tauri::command]
 fn quit_app(app: tauri::AppHandle) {
     app.exit(0);
@@ -1737,6 +1952,8 @@ pub fn run() {
             reload_engine,
             start_service,
             stop_service,
+            start_entry,
+            stop_entry,
             toggle_service,
             get_stats,
             get_daily,
@@ -1820,6 +2037,21 @@ pub fn run() {
                         let app = app.clone();
                         tauri::async_runtime::spawn(async move {
                             let _ = stop_all(app).await;
+                        });
+                    }
+                    "entry:toggle" => {
+                        // 聚合启停（未启用配置时 start_entry 会给出明确错误提示）
+                        let app = app.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let state = app.state::<AppState>();
+                            let res = if crate::proxy::entry_running(&state) {
+                                crate::proxy::stop_entry(&state)
+                            } else {
+                                crate::proxy::start_entry(&state)
+                            };
+                            if let Err(e) = res {
+                                eprintln!("托盘启停聚合失败: {e}");
+                            }
                         });
                     }
                     id if id.starts_with("svc:toggle:") => {
@@ -1912,6 +2144,10 @@ pub fn run() {
                     std::thread::sleep(std::time::Duration::from_millis(300));
                     let state = app2.state::<AppState>();
                     let _ = crate::proxy::start_autostart(&state);
+                    // 聚合：启用且允许监听才随应用拉起（listen=false 只作为服务定义存在）
+                    if crate::proxy::entry_enabled(&state) && crate::proxy::entry_listen(&state) {
+                        let _ = crate::proxy::start_entry(&state);
+                    }
                 })
                 .await;
             });

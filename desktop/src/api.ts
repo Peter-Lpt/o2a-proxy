@@ -13,8 +13,10 @@ export const api = {
   startService: (name: string) => invoke<void>("start_service", { name }),
   stopService: (name: string) => invoke<void>("stop_service", { name }),
   toggleService: (name: string) => invoke<void>("toggle_service", { name }),
-  getStats: (service: string, range = "today", start?: string, end?: string, model?: string) =>
-    invoke<any>("get_stats", { service, range, start, end, model }),
+  startEntry: () => invoke<void>("start_entry"),
+  stopEntry: () => invoke<void>("stop_entry"),
+  getStats: (service: string, range = "today", start?: string, end?: string, model?: string, via?: string) =>
+    invoke<any>("get_stats", { service, range, start, end, model, via }),
   getDaily: (service: string, start: string, end: string) =>
     invoke<any>("get_daily", { service, start, end }),
   getLive: (service: string) => invoke<any>("get_live", { service }),

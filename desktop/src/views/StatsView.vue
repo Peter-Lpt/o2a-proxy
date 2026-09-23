@@ -56,7 +56,7 @@
         </div>
 
         <!--  订阅制服务的额度卡（pricing=none 时费用卡隐藏，这里展示额度） -->
-        <div v-if="quotaVisible && selected === ALL" class="quota-grid">
+        <div v-if="quotaVisible && isAllScope(selected)" class="quota-grid">
           <div class="quota-head-row">
             <button type="button" class="quota-grid-head" :class="{ open: quotaOpen }" @click="quotaOpen = !quotaOpen">
               <span class="quota-grid-title">订阅额度</span>
@@ -178,12 +178,20 @@
           <div class="empty-tip">还没有按模型的统计数据，代理跑起来后这里会展示各模型的用量。</div>
         </div>
 
-        <!-- 多服务视图：全部 下按服务汇总（含错误） -->
-        <div v-if="selected === ALL && serviceStats.length" class="card svc-stats-card">
+        <div v-if="isAllScope(selected) && serviceStats.length" class="card svc-stats-card">
           <div class="fc-h"><span>{{ rangeLabel }}按服务</span><span class="model-stats-total">共 {{ fmtNum(serviceTotal) }} 次</span></div>
           <div class="model-stats-list">
+            <div v-if="entryStatRow" class="ms-row entry-row" :title="'聚合端口 · 只统计经入口转发的请求（via=entry）'">
+              <span class="m svc">聚合<span class="svc-port">:{{ entryStatRow.port }}</span></span>
+              <span class="n">{{ fmtNum(entryStatRow.requests) }} 次</span>
+              <span class="n">{{ fmtNum(entryStatRow.errors) }} 错</span>
+              <span class="n">{{ fmtNum(entryStatRow.input + entryStatRow.read + entryStatRow.output) }} tok</span>
+              <span class="n meta-sm">命中 {{ fmtPct(entryStatRow.hitRate) }}</span>
+              <span v-if="entryStatRow.avgDurationMs" class="n meta-sm">{{ fmtMs(entryStatRow.avgDurationMs) }}</span>
+              <span v-if="showCost" class="c">¥{{ fmtCost(entryStatRow.cost) }}</span>
+            </div>
             <div v-for="s in serviceStats" :key="s.service" class="ms-row">
-              <span class="m svc" :title="s.service">{{ s.service }}</span>
+              <span class="m svc" :title="s.service">{{ s.service }}<span class="svc-port" :title="'监听端口'">:{{ svcPort(s.service) }}</span></span>
               <span class="n" :title="`${fmtNum(s.requests)} 次请求`">{{ fmtNum(s.requests) }} 次</span>
               <span class="n" :title="`错误 ${fmtNum(s.errors)} 次`">{{ fmtNum(s.errors) }} 错</span>
               <span class="n" :title="`${fmtNum(s.input + s.read + s.output)} tok（输入+缓存读+输出）`">{{ fmtNum(s.input + s.read + s.output) }} tok</span>
@@ -225,8 +233,9 @@
 import { computed, ref } from "vue";
 import { fmtCost, fmtNum, fmtPct } from "../api";
 import { hitTier, todayLiveRecords } from "../format";
-import { cfg, selected, ALL } from "../stores/config";
-import { anyRunning, serviceList } from "../stores/services";
+import { cfg, selected } from "../stores/config";
+import { anyRunning, entryPortLive, serviceList } from "../stores/services";
+import { status } from "../stores/config";
 import {
   calOpen,
   chartResetKey,
@@ -237,8 +246,10 @@ import {
   quotaSnapshot,
   quotaSnapshots,
   quotaVisible,
+  isAllScope,
   range,
   rangeLabel,
+  entryAgg,
   rangeSelectOptions,
   rangeSelectValue,
   setRange,
@@ -391,6 +402,33 @@ const serviceTotal = computed(() =>
   (serviceStats.value as any[]).reduce((a: number, s: any) => a + Number(s.requests || 0), 0)
 );
 
+// 服务名 → 监听端口（配置里的 listen_address；聚合行用 status 的入口端口）
+function svcPort(name: string): number | string {
+  const s = (serviceList.value as any[]).find((x) => String(x.comment) === String(name));
+  if (s) return s.listen_address ?? "?";
+  const st = (status.services || []).find((x: any) => String(x.name) === String(name));
+  return st?.port ?? "?";
+}
+
+// 聚合行：只统计经入口端口转发的请求（via=entry），与成员服务的直连流量无关；
+// 没有入口流量就不显示（与其他服务一致：不调用不统计）
+const entryStatRow = computed(() => {
+  const agg = entryAgg.value;
+  if (!agg || !Number(agg.requests)) return null;
+  return {
+    service: "聚合",
+    port: entryPortLive.value,
+    requests: Number(agg.requests || 0),
+    errors: Number(agg.errors || 0),
+    input: Number(agg.input || 0),
+    read: Number(agg.read || 0),
+    output: Number(agg.output || 0),
+    cost: Number(agg.cost || 0),
+    hitRate: Number(agg.hitRate || 0),
+    avgDurationMs: Number(agg.avgDurationMs || 0),
+  };
+});
+
 // 所选范围的相关文案与同比
 // 历史入口已由日历取代（点两个日期即可），仅保留今日/本月两档
 const prevLabel = computed(() => String(stats.prevLabel || "上期"));
@@ -439,9 +477,12 @@ const chartHit = computed(() => chartData.value.hit);
 // 跨天残留的旧记录不会出现在实时列表 / 走势 / 汇总任一处。
 const livePool = computed(() => {
   const today = todayLiveRecords(liveRecords.value);
+  // 聚合选中 = 只看经入口转发的实时请求（记录自带 via 字段）
+  const scoped =
+    selected.value === "__entry__" ? today.filter((r: any) => r.via === "entry") : today;
   return !modelFilter.value
-    ? today
-    : today.filter((r: any) => r.model === modelFilter.value);
+    ? scoped
+    : scoped.filter((r: any) => r.model === modelFilter.value);
 });
 
 const liveSpark = computed(() =>
@@ -589,5 +630,21 @@ const liveSum = computed(() => {
   .quota-grid {
     grid-template-columns: 1fr;
   }
+}
+/* 聚合行与端口角标（按服务列表） */
+.svc-port {
+  margin-left: 4px;
+  font-size: 10px;
+  color: var(--muted-2);
+  font-variant-numeric: tabular-nums;
+}
+.ms-row.entry-row {
+  border-color: rgba(79, 140, 255, 0.35);
+  background: var(--blue-dim);
+  border-radius: 6px;
+}
+.ms-row.entry-row .m {
+  color: var(--text);
+  font-weight: 600;
 }
 </style>

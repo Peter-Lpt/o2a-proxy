@@ -13,8 +13,11 @@ export const stats = reactive<any>({});
 // config 被外部修正/恢复 id 后，面板内存可能还持有旧 id（如 svc-0783f757），
 // 直接传 id 会导致后端按 id 查不到数据；comment 能命中 JSONL 的 service 字段，
 // 后端读取层还会按当前 config 把 service_id 归一化为 comment，改名也不丢。
+/** 「全部」或「聚合」都查全量（记账在真实服务上；聚合选中时另拉 via=entry 合计）。 */
+export const isAllScope = (s: string) => s === ALL || s === "__entry__";
+
 export const statsService = computed(() => {
-  if (selected.value === ALL) return "";
+  if (isAllScope(selected.value)) return "";
   return activeSvc.value?.comment || selected.value;
 });
 // 当前所选服务集合是否展示费用（订阅制如 opencode token/code plan 不计价）
@@ -83,24 +86,45 @@ export const rangeLabel = computed(() => {
 });
 
 
+/** 聚合（统一入口）端口的流量合计：只含经入口转发的请求（记录层 via=entry）。 */
+export const entryAgg = ref<any>(null);
+
 export async function loadStats() {
   statsLoading.value = true;
   try {
     const c = customRange.value;
     const isCustom = range.value === "custom";
+    // 聚合选中 = 只看经入口转发的流量（记录层 via=entry 过滤，后端全链路生效）
+    const via = selected.value === "__entry__" ? "entry" : undefined;
     const s = await api.getStats(
       statsService.value,
       range.value,
       isCustom && c ? c.start : undefined,
       isCustom && c ? c.end : undefined,
-      modelFilter.value || undefined
+      modelFilter.value || undefined,
+      via
     );
     Object.keys(stats).forEach((k) => delete (stats as any)[k]);
     Object.assign(stats, s || {});
     statsError.value = "";
+    // 聚合行（仅「全部」视图需要；聚合选中时主数据已是 via=entry，不需要单独拉）
+    if (selected.value === ALL) {
+      const e = await api.getStats(
+        "",
+        range.value,
+        isCustom && c ? c.start : undefined,
+        isCustom && c ? c.end : undefined,
+        modelFilter.value || undefined,
+        "entry"
+      );
+      entryAgg.value = e?.rangeAgg || null;
+    } else {
+      entryAgg.value = null;
+    }
   } catch (e: any) {
     // 统计目录缺失/未启用统计时给出可操作提示，不再静默
     statsError.value = "统计读取失败：" + (e || "未知错误") + "。请确认 config.json 已启用 cache_stats_enabled 且统计目录存在";
+    entryAgg.value = null;
   } finally {
     statsLoading.value = false;
   }
@@ -115,7 +139,7 @@ function isSubscriptionSvc(s: any): boolean {
 }
 export const quotaVisible = computed(() => {
   const svcs = (cfg.services || []) as any[];
-  if (selected.value === ALL) return svcs.some(isSubscriptionSvc);
+  if (isAllScope(selected.value)) return svcs.some(isSubscriptionSvc);
   return isSubscriptionSvc(activeSvc.value);
 });
 export const quotaSnapshot = ref<any>(null);
@@ -128,7 +152,7 @@ function accountName(id: string): string {
 }
 
 export async function loadQuota(force = false) {
-  if (selected.value === ALL) {
+  if (isAllScope(selected.value)) {
     const accs = Array.from(
       new Set((cfg.services || [])
         .filter(isSubscriptionSvc)

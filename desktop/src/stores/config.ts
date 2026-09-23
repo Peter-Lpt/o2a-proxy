@@ -17,6 +17,14 @@ export const selected = ref<string>(ALL);
 export const selectedSvc = ref<any | null>(null);
 export const page = ref<"stats" | "config" | "accounts">("stats");
 
+/** `enabled` 统一解析（与引擎 o2a-config::parse_service_enabled、桌面端 Rust 侧同口径）：
+ *  缺失/其它值 = 启用；仅布尔 false 或字符串 "false" = 停用。 */
+export function isSvcEnabled(v: any): boolean {
+  if (v === false) return false;
+  if (typeof v === "string") return v.trim().toLowerCase() !== "false";
+  return true;
+}
+
 // ----------  服务身份 id ----------
 // svc-<8 位十六进制随机>：稳定身份，生成后终生不变；comment 仅为显示名。
 export function newSvcId(): string {

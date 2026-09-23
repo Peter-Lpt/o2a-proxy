@@ -52,6 +52,7 @@ fn make_service(account: Account, client: ClientKind) -> Service {
         model_policy: ModelPolicy::Clamp,
         mode_override: None,
         extra_upstream_headers: Vec::new(),
+        via_entry: false,
     }
 }
 
