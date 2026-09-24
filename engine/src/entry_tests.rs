@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use crate::entry::{EntryState, Route};
 use crate::state::ServiceState;
-use o2a_config::{ClientKind, ModelPolicy, ModelsMap};
+use o2a_config::{ClientKind, EntrySettings, ModelPolicy, ModelsMap};
 
 // ---------------------------------------------------------------------------
 // 夹具
@@ -81,19 +81,37 @@ fn entry_state_with(
     providers: &[(String, String)],
     token: &str,
 ) -> EntryState {
+    entry_state_cfg(
+        services,
+        EntrySettings {
+            providers: providers.to_vec(),
+            auth_token: token.to_string(),
+            ..Default::default()
+        },
+    )
+}
+
+/// 直接拿顶层 entry 块建名字表（白名单 / 主模型 / 凭证覆盖等场景）。
+fn entry_state_cfg(services: Vec<o2a_config::Service>, cfg: EntrySettings) -> EntryState {
     let states = services
         .into_iter()
         .map(|s| Arc::new(ServiceState::new(s, None)))
         .collect();
-    EntryState::build(states, providers, token)
+    EntryState::build(states, &cfg)
 }
 
 fn resolve_ok(es: &EntryState, m: &str) -> (usize, Option<String>) {
     match crate::entry::resolve(es, m) {
         Ok(Route::Pinned(i)) => (i, None),
         Ok(Route::Named(i, ext)) => (i, Some(ext)),
+        Ok(Route::Passthrough(i, ext)) => (i, Some(ext)),
         Err(e) => panic!("expect route for '{m}', got {}: {}", e.status, e.message),
     }
+}
+
+/// 该名字是否走「白名单兜底归属」（没有任何服务发布它，靠 entry.models 声明放行）。
+fn is_passthrough(es: &EntryState, m: &str) -> bool {
+    matches!(crate::entry::resolve(es, m), Ok(Route::Passthrough(_, _)))
 }
 
 fn resolve_err(es: &EntryState, m: &str) -> (StatusCode, String) {
@@ -296,6 +314,14 @@ async fn spawn_mock() -> MockUpstream {
 
 /// 起统一入口（随机端口），返回地址。
 async fn spawn_entry(services: Vec<o2a_config::Service>) -> (u16, Vec<Arc<Mutex<Vec<Value>>>>) {
+    spawn_entry_cfg(services, EntrySettings::default()).await
+}
+
+/// 起统一入口（可指定顶层 entry 块：白名单 / 主模型 / 凭证覆盖）。
+async fn spawn_entry_cfg(
+    services: Vec<o2a_config::Service>,
+    cfg: EntrySettings,
+) -> (u16, Vec<Arc<Mutex<Vec<Value>>>>) {
     let mut states = Vec::new();
     let mut captures = Vec::new();
     for mut s in services {
@@ -304,7 +330,7 @@ async fn spawn_entry(services: Vec<o2a_config::Service>) -> (u16, Vec<Arc<Mutex<
         captures.push(mock.captured.clone());
         states.push(Arc::new(ServiceState::new(s, None)));
     }
-    let es = Arc::new(EntryState::build(states, &[], ""));
+    let es = Arc::new(EntryState::build(states, &cfg));
     let router = crate::entry::build_router(crate::entry::EntryApp::stateless(es));
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -490,7 +516,10 @@ async fn e2e_entry_forward_equivalent_to_direct_port() {
     let svc_for_port = s.clone();
 
     // 入口：单服务表
-    let es = Arc::new(EntryState::build(vec![Arc::new(ServiceState::new(s, None))], &[], ""));
+    let es = Arc::new(EntryState::build(
+        vec![Arc::new(ServiceState::new(s, None))],
+        &Default::default(),
+    ));
     let entry_router = crate::entry::build_router(crate::entry::EntryApp::stateless(es));
     let l1 = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let entry_port = l1.local_addr().unwrap().port();
@@ -837,7 +866,7 @@ fn hot_reload_rebuilds_name_table_from_disk() {
         .into_iter()
         .map(|s| Arc::new(ServiceState::new(s, None)))
         .collect();
-    let es = Arc::new(EntryState::build(states, &[], ""));
+    let es = Arc::new(EntryState::build(states, &Default::default()));
     let app = crate::entry::EntryApp::new(es, Arc::new(engine), vec![], 0);
     assert!(app.state().candidates.contains(&"alpha".to_string()));
 
@@ -960,4 +989,229 @@ fn provider_designation_by_account_and_legacy_service_value() {
     let es = entry_state_with(cross_dup(), &[("m".to_string(), "ghost".to_string())], "");
     let (status, _) = resolve_err(&es, "m");
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+// ---------------------------------------------------------------------------
+// 聚合模型白名单与主模型（entry.models / entry.model / entry.override_model）
+// ---------------------------------------------------------------------------
+
+fn cfg_models(models: &[&str]) -> EntrySettings {
+    EntrySettings {
+        models: models.iter().map(|m| m.to_string()).collect(),
+        ..Default::default()
+    }
+}
+
+/// 白名单非空 = 对外名集合只剩它，且按配置顺序输出（= /v1/models 展示顺序）。
+#[test]
+fn whitelist_narrows_candidates_in_config_order() {
+    let es = entry_state_cfg(sample_services(), cfg_models(&["claude-sonnet-4", "qwen3.8-flash"]));
+    assert_eq!(
+        es.candidates,
+        vec!["claude-sonnet-4".to_string(), "qwen3.8-flash".to_string()]
+    );
+    resolve_ok(&es, "qwen3.8-flash");
+    let (status, msg) = resolve_err(&es, "oc-main");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(msg.contains("entry whitelist"), "{msg}");
+}
+
+/// entry.models 是入口层的权威声明：条目原样列出（不要求服务已发布），
+/// 没发布的名字按账号归属兜底；多账号都能兜底时要求改用 账号名/模型名 声明。
+#[test]
+fn whitelist_advertises_entries_verbatim_and_routes_by_account() {
+    let es = entry_state_cfg(
+        sample_services(),
+        cfg_models(&["ghost-model", "wb/other-model", "qwen3.8-flash"]),
+    );
+    assert_eq!(
+        es.candidates,
+        vec![
+            "ghost-model".to_string(),
+            "wb/other-model".to_string(),
+            "qwen3.8-flash".to_string()
+        ],
+        "条目原样列出，顺序即 /v1/models 顺序"
+    );
+    // 两个账号都有非钉选服务 → 裸名归属有歧义，不猜
+    let (_, msg) = resolve_err(&es, "ghost-model");
+    assert!(msg.contains("not published by any service"), "{msg}");
+    assert!(msg.contains("oc-go/ghost-model"), "{msg}");
+    // 按账号前缀声明就能落到该账号的兜底服务
+    let (i, ext) = resolve_ok(&es, "wb/other-model");
+    assert_eq!((i, ext), (1, Some("other-model".to_string())));
+    assert!(is_passthrough(&es, "wb/other-model"));
+}
+
+/// 只有一个账号能兜底时，裸名条目直接按账号归属落到该账号第一个非钉选服务
+/// （钉选服务会忽略客户端模型名，不能拿来透传）。
+#[test]
+fn whitelist_bare_name_falls_back_to_the_single_account() {
+    let one = || {
+        vec![
+            acct(svc("svc-a1", "one", "m-one", true, vec![], vec![]), "acc-1", "solo"),
+            acct(svc("svc-a2", "two", "m-two", false, vec!["m-two"], vec![]), "acc-1", "solo"),
+        ]
+    };
+    let es = entry_state_cfg(one(), cfg_models(&["brand-new"]));
+    let (i, ext) = resolve_ok(&es, "brand-new");
+    assert_eq!((i, ext), (1, Some("brand-new".to_string())));
+    assert!(is_passthrough(&es, "brand-new"));
+}
+
+/// 白名单未启用（entry.models 留空）= 行为一字不变：没有服务发布的名字仍然 400。
+#[test]
+fn empty_whitelist_keeps_unpublished_names_rejected() {
+    let es = entry_state(sample_services());
+    let (status, msg) = resolve_err(&es, "ghost-model");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(msg.contains("unknown model"), "{msg}");
+}
+
+/// 主模型恒放行（对齐服务层 apply_model_policy）：不必重复写进 entry.models。
+#[test]
+fn primary_model_is_always_allowed() {
+    let cfg = EntrySettings {
+        models: vec!["qwen3.8-flash".to_string()],
+        model: "oc-main".to_string(),
+        ..Default::default()
+    };
+    let es = entry_state_cfg(sample_services(), cfg);
+    assert!(es.candidates.contains(&"oc-main".to_string()), "{:?}", es.candidates);
+    resolve_ok(&es, "oc-main");
+}
+
+/// 白名单按**目标**判定：同一目标的裸名与服务/账号前缀写法一起放行。
+#[test]
+fn whitelist_gates_the_target_not_the_spelling() {
+    let es = entry_state_cfg(sample_services(), cfg_models(&["claude-sonnet-4"]));
+    let (i, ext) = resolve_ok(&es, "claude-sonnet-4");
+    assert_eq!((i, ext), (1, Some("claude-sonnet-4".to_string())));
+    resolve_ok(&es, "wb/claude-sonnet-4");
+}
+
+/// 跨账号重名：勾了某个账号的前缀形式，另一账号的同名模型仍被拒。
+#[test]
+fn whitelist_selects_one_owner_of_an_ambiguous_name() {
+    let es = entry_state_cfg(sample_services(), cfg_models(&["wb/deepseek-v4.1-flash"]));
+    resolve_ok(&es, "wb/deepseek-v4.1-flash");
+    let (_, msg) = resolve_err(&es, "oc-go/deepseek-v4.1-flash");
+    assert!(msg.contains("entry whitelist"), "{msg}");
+}
+
+/// 钉选服务的白名单条目 = 服务显示名。
+#[test]
+fn whitelist_entry_for_a_pinned_service_is_its_display_name() {
+    let es = entry_state_cfg(sample_services(), cfg_models(&["step"]));
+    let (i, ext) = resolve_ok(&es, "step");
+    assert_eq!((i, ext), (2, None::<String>));
+    let (_, msg) = resolve_err(&es, "qwen3.8-flash");
+    assert!(msg.contains("entry whitelist"), "{msg}");
+}
+
+#[tokio::test]
+async fn e2e_models_listing_follows_the_whitelist() {
+    let (port, _) = spawn_entry_cfg(
+        sample_services(),
+        cfg_models(&["claude-sonnet-4", "qwen3.8-flash", "ghost-model"]),
+    )
+    .await;
+    let resp = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{port}/v1/models"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    let ids: Vec<&str> = body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["claude-sonnet-4", "qwen3.8-flash", "ghost-model"],
+        "entry.models 原样列出（含尚未被任何服务发布的声明）"
+    );
+}
+
+
+/// 白名单声明的名字不在任何服务白名单里：按账号归属透传，并跳过服务层白名单
+/// （不跳过会被服务自己的 clamp 静默改成主模型）。
+#[tokio::test]
+async fn e2e_whitelist_only_name_bypasses_service_whitelist() {
+    let (port, caps) =
+        spawn_entry_cfg(sample_services(), cfg_models(&["oc-go/brand-new-model"])).await;
+    let resp = post_entry(
+        port,
+        "/v1/messages",
+        &anthropic_post("oc-go/brand-new-model"),
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "白名单声明的名字应能透传");
+    assert_eq!(last_model(&caps[0]), "brand-new-model");
+}
+
+#[tokio::test]
+async fn e2e_entry_whitelist_rejects_names_outside_the_list() {
+    let (port, caps) = spawn_entry_cfg(sample_services(), cfg_models(&["qwen3.8-flash"])).await;
+    let resp = post_entry(port, "/v1/messages", &anthropic_post("qwen3.8-flash"), None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(last_model(&caps[0]), "qwen3.8-flash");
+
+    let resp = post_entry(port, "/v1/messages", &anthropic_post("oc-main"), None).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body: Value = resp.json().await.unwrap();
+    assert!(
+        body["error"]["message"].as_str().unwrap_or("").contains("entry whitelist"),
+        "{body}"
+    );
+}
+
+/// override_model=true：客户端模型名被忽略，一律钉到主模型。
+#[tokio::test]
+async fn e2e_override_model_pins_every_request_to_the_primary_model() {
+    let cfg = EntrySettings {
+        model: "qwen3.8-flash".to_string(),
+        override_model: true,
+        ..Default::default()
+    };
+    let (port, caps) = spawn_entry_cfg(sample_services(), cfg).await;
+    let resp = post_entry(port, "/v1/messages", &anthropic_post("claude-sonnet-4"), None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(last_model(&caps[0]), "qwen3.8-flash");
+    assert!(caps[1].lock().unwrap().is_empty(), "wb 不应收到请求");
+}
+
+/// override_model=false（缺省）：主模型只在客户端没传模型名时兜底。
+#[tokio::test]
+async fn e2e_primary_model_fills_in_when_client_sends_no_model() {
+    let cfg = EntrySettings {
+        model: "qwen3.8-flash".to_string(),
+        ..Default::default()
+    };
+    let (port, caps) = spawn_entry_cfg(sample_services(), cfg).await;
+    let resp = post_entry(port, "/v1/messages", &anthropic_post(""), None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(last_model(&caps[0]), "qwen3.8-flash");
+    // 客户端传了名字 → 仍按名字路由，主模型不插手
+    let resp = post_entry(port, "/v1/messages", &anthropic_post("claude-sonnet-4"), None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(last_model(&caps[1]), "wb-real");
+}
+
+/// 非钉选服务的服务名不是模型名：不列进 /v1/models（列了也调不通），但直接发它仍给专属错误。
+#[test]
+fn non_pinned_service_name_is_not_advertised() {
+    let es = entry_state(sample_services());
+    assert!(
+        !es.candidates.contains(&"oc-go".to_string()),
+        "非钉选服务名不该出现在对外名里：{:?}",
+        es.candidates
+    );
+    assert!(es.candidates.contains(&"step".to_string()), "钉选服务名仍可发现");
+    let (_, msg) = resolve_err(&es, "oc-go");
+    assert!(msg.contains("是服务名而不是模型名"), "{msg}");
 }

@@ -10,7 +10,7 @@ import { cfg, status, selected, selectedSvc, page, isSvcEnabled, ALL } from "./c
 import { range } from "./stats";
 import { api } from "../api";
 import { showToast } from "./ui";
-import { modelCache } from "../composables/useModels";
+import { cacheKey, modelCache, performFetchModels } from "../composables/useModels";
 
 // ---------- 列表与运行态 ----------
 
@@ -274,6 +274,10 @@ export function ensureEntryCfg(c: any) {
   if (typeof e.auth_token !== "string") e.auth_token = "";
   if (typeof e.listen !== "boolean") e.listen = true; // 缺省 = 启用即自动监听
   if (!e.providers || typeof e.providers !== "object") e.providers = {};
+  if (!Array.isArray(e.accounts)) e.accounts = []; // 参与账号（id）；空 = 全部
+  if (!Array.isArray(e.models)) e.models = []; // 模型白名单（对外名）；空 = 不限制
+  if (typeof e.model !== "string") e.model = "";
+  if (typeof e.override_model !== "boolean") e.override_model = false;
 }
 
 export const entryCfg = computed<any>(() => {
@@ -331,23 +335,72 @@ export function setEntryProvider(name: string, accountId: string) {
   else delete entryCfg.value.providers[name];
 }
 
-// ---------- 聚合成员（聚合单位 = 账号；桌面端把已配置账号整体交给引擎） ----------
+// ---------- 聚合成员（聚合单位 = 账号；参与哪些账号由聚合页勾选） ----------
 
-/** 参与聚合的账号显示名（来自桌面端 status，回退配置）。 */
+/** 聚合页勾选的参与账号（entry.accounts，账号 id；空 = 全部参与）。 */
+export const entryAccountsSelected = computed<string[]>(() => entryCfg.value.accounts || []);
+
+/** 未做任何勾选限制 = 全部账号参与。 */
+export const entryAccountAll = computed(() => entryAccountsSelected.value.length === 0);
+
+/** 账号勾选面板数据源：id / 显示名 / 该账号下 enabled 服务数 / 当前是否参与。 */
+export const entryAccountChoices = computed(() => {
+  const sel = entryAccountsSelected.value;
+  return (cfg.accounts || []).map((a: any) => {
+    const id = String(a.id || "").trim();
+    const name = String(a.name || id).trim();
+    const services = (cfg.services || []).filter(
+      (s: any) => String(s.account || "") === id && isSvcEnabled(s.enabled),
+    ).length;
+    return { id, name, services, on: entryAccountAll.value || sel.includes(id) };
+  });
+});
+
+/** 「全部账号参与」开关：开 = entry.accounts 置空；关 = 固化为当前全部账号 id。 */
+export function setEntryAllAccounts(on: boolean) {
+  const all = (cfg.accounts || []).map((a: any) => String(a.id || "").trim()).filter(Boolean);
+  entryCfg.value.accounts = on ? [] : all;
+}
+
+/**
+ * 勾选 / 取消某个账号。从「全部参与」状态开始取消时，先把其余账号固化为显式列表；
+ * 取消到空 = 回到「全部参与」（与 entry.accounts 留空同语义）。
+ */
+export function toggleEntryAccount(id: string, on: boolean) {
+  const e = entryCfg.value;
+  const all = (cfg.accounts || []).map((a: any) => String(a.id || "").trim()).filter(Boolean);
+  if (!on && !e.accounts.length) {
+    e.accounts = all.filter((x: string) => x !== id);
+    return;
+  }
+  const next = new Set<string>(e.accounts);
+  if (on) next.add(id);
+  else next.delete(id);
+  e.accounts = [...next];
+}
+
+/** 参与聚合的账号显示名（来自桌面端 status，回退配置 + entry.accounts 勾选）。 */
 export const entryAccounts = computed<string[]>(() => {
   const fromStatus: string[] = status.entry?.accounts || [];
   if (fromStatus.length) return fromStatus;
+  const sel = entryAccountsSelected.value;
   return (cfg.accounts || [])
+    .filter(
+      (a: any) =>
+        !sel.length || sel.includes(String(a.id || "")) || sel.includes(String(a.name || "")),
+    )
     .map((a: any) => String(a.name || a.id || "").trim())
     .filter(Boolean);
 });
 
-/** 参与聚合的服务显示名（= 这些账号下 enabled 的服务）。 */
+/** 参与聚合的服务显示名（= 参与账号下 enabled 的服务）。 */
 export const entryMembers = computed<string[]>(() => {
   const fromStatus: string[] = status.entry?.members || [];
   if (fromStatus.length) return fromStatus;
+  const sel = entryAccountsSelected.value;
   return (cfg.services || [])
     .filter((x: any) => x.enabled !== false)
+    .filter((x: any) => !sel.length || sel.includes(String(x.account || "")))
     .map((x: any) => String(x.comment || x.id || "").trim())
     .filter(Boolean);
 });
@@ -388,28 +441,135 @@ export const entryDupSummary = computed(() => {
   return { total: all.length, fixed, pending: all.length - fixed };
 });
 
-/** 入口对外名清单（与引擎名字表同口径：白名单 ∪ 别名键 ∪ 主模型；钉选服务用服务名）。 */
-export const entryNames = computed<string[]>(() => {
+/**
+ * 服务侧已发布的对外名：名 → 提供账号显示名（同账号多服务同名只记一次，配置顺序
+ * 第一个服务为归属）。钉选式服务不在此列（它只以服务名发布）。
+ */
+const entryPublished = computed<Map<string, string[]>>(() => {
   const members = new Set(entryMembers.value);
-  const list: string[] = [];
-  const push = (n: any) => {
-    const v = String(n ?? "").trim();
-    if (v && !list.includes(v)) list.push(v);
-  };
+  const owners = new Map<string, string[]>();
   for (const s of cfg.services || []) {
     if (!isSvcEnabled(s.enabled)) continue;
-    if (members.size && !members.has(String(s.comment || ""))) continue;
-    if (s.override_model) {
-      push(s.comment || s.id);
-      continue;
+    const name = String(s.comment || s.id || "").trim();
+    if (!name || (members.size && !members.has(name))) continue;
+    if (s.override_model) continue;
+    const acct = accountOfService(s)?.comment || name;
+    for (const n of svcExternalNames(s)) {
+      const list = owners.get(n) || [];
+      if (!list.includes(acct)) list.push(acct);
+      owners.set(n, list);
     }
-    for (const n of svcExternalNames(s)) push(n);
+  }
+  return owners;
+});
+
+/** 参与聚合的账号对象（与引擎 account_in_entry 同口径：entry.accounts 空 = 全部）。 */
+export const entryParticipantAccounts = computed<any[]>(() => {
+  const sel = entryAccountsSelected.value;
+  return (cfg.accounts || []).filter((a: any) => {
+    const id = String(a.id || "").trim();
+    const name = String(a.name || id).trim();
+    return !sel.length || sel.includes(id) || sel.includes(name);
+  });
+});
+
+/** 参与账号的上游模型列表（与服务页同一份 modelCache）：账号显示名 → 模型名。 */
+export const entryAccountModels = computed<Map<string, string[]>>(() => {
+  const out = new Map<string, string[]>();
+  for (const a of entryParticipantAccounts.value) {
+    const disp = String(a.name || a.id || "").trim();
+    const baseUrl = String(a.openai_url || "").trim();
+    const apiKey = String(a.api_key || "").trim();
+    if (!disp || !baseUrl || !apiKey) continue;
+    const models = modelCache.get(cacheKey(baseUrl, apiKey))?.models || [];
+    if (models.length) out.set(disp, models);
+  }
+  return out;
+});
+
+/** 有没有拉到任何参与账号的模型列表（没拉过时要提醒去 ↻ 刷新）。 */
+export const entryAccountModelsReady = computed(() => entryAccountModels.value.size > 0);
+
+/** 逐参与账号拉上游模型列表（复用服务页的缓存与并发去重）。 */
+export async function fetchEntryAccountModels(): Promise<number> {
+  const jobs = entryParticipantAccounts.value
+    .map((a: any) => [String(a.openai_url || "").trim(), String(a.api_key || "").trim()] as const)
+    .filter(([url, key]) => url && key)
+    .map(([url, key]) => performFetchModels(url, key).catch(() => null));
+  const done = await Promise.all(jobs);
+  return done.filter((x) => x && x.length).length;
+}
+
+/**
+ * 聚合可选模型名：参与账号的上游模型列表 ∪ 服务侧对外名。只出模型名、不出服务名；
+ * 裸名能解析的用裸名，否则写成 `账号名/模型名`（没发布的名字靠 entry.models
+ * 权威声明 + 账号兜底归属转发）。
+ */
+export const entryModelChoices = computed<string[]>(() => {
+  const published = entryPublished.value;
+  const out: string[] = [];
+  const push = (v: string) => {
+    const x = String(v ?? "").trim();
+    if (x && !out.includes(x)) out.push(x);
+  };
+  for (const a of entryParticipantAccounts.value) {
+    const disp = String(a.name || a.id || "").trim();
+    if (!disp) continue;
+    const names = new Set<string>(entryAccountModels.value.get(disp) || []);
+    for (const [n, accts] of published) if (accts.includes(disp)) names.add(n);
+    for (const n of [...names].sort()) {
+      const accts = published.get(n) || [];
+      push(accts.length <= 1 ? n : `${disp}/${n}`);
+    }
+  }
+  return out;
+});
+
+/** 参与聚合的钉选式服务名（只能以服务名调用；启用白名单后会被入口挡住）。 */
+export const entryPinnedServices = computed<string[]>(() => {
+  const members = new Set(entryMembers.value);
+  return (cfg.services || [])
+    .filter((s: any) => isSvcEnabled(s.enabled) && s.override_model)
+    .map((s: any) => String(s.comment || s.id || "").trim())
+    .filter((n: string) => n && (!members.size || members.has(n)));
+});
+
+/**
+ * 入口路由表对外名（与引擎 EntryState.candidates 同口径 = 能当模型名用的名字）：
+ * 模型对外名（同账号多服务同名算一个；跨账号重名展开为 账号名/裸名）
+ * + 钉选式（override_model）服务名。非钉选服务的服务名不列。
+ */
+export const entryNames = computed<string[]>(() => {
+  const list: string[] = [...entryPinnedServices.value];
+  const push = (v: string) => {
+    const x = String(v ?? "").trim();
+    if (x && !list.includes(x)) list.push(x);
+  };
+  for (const [n, accts] of [...entryPublished.value.entries()].sort((a, b) =>
+    a[0] < b[0] ? -1 : 1,
+  )) {
+    if (accts.length > 1) for (const a of accts) push(`${a}/${n}`);
+    else push(n);
   }
   return list;
 });
 
-/** 聚合路由表规模（对外名数量）。 */
-export const entryNameCount = computed(() => entryNames.value.length);
+/** 聚合模型白名单（entry.models；空 = 不限制）。 */
+export const entryWhitelist = computed<string[]>(() => entryCfg.value.models || []);
+
+/** 白名单里无法归属的条目：既不是可选模型名、也不是钉选服务名（账号改名/删除或拼错）。 */
+export const entryStaleWhitelist = computed(() => {
+  const ok = new Set([...entryModelChoices.value, ...entryPinnedServices.value]);
+  return entryWhitelist.value.filter((n) => !ok.has(n));
+});
+
+/** 入口对外名数量：白名单为空 = 路由表全量；非空 = entry.models 条目数（主模型恒放行再 +1）。 */
+export const entryNameCount = computed(() => {
+  const wl = entryWhitelist.value;
+  if (!wl.length) return entryNames.value.length;
+  const m = String(entryCfg.value.model || "").trim();
+  return m && !wl.includes(m) ? wl.length + 1 : wl.length;
+});
 
 // ---------- 聚合调用概览（只统计经入口端口转发的请求，via=entry） ----------
 export const entryOverview = reactive<{ error: string; rows: any[]; total: any }>({

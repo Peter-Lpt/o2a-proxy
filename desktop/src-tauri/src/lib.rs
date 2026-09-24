@@ -1030,10 +1030,11 @@ fn entry_token_or_top(cfg: &serde_json::Value, top_token: &str) -> String {
         .unwrap_or_else(|| top_token.to_string())
 }
 
-/// 聚合成员：全部账号显示名 + 这些账号下 enabled 服务的显示名。聚合单位是账号，
-/// 桌面端把已配置账号整体交给引擎（--entry-accounts），界面只配端口。
+/// 聚合成员：参与账号的显示名 + 这些账号下 enabled 服务的显示名。聚合单位是账号，
+/// 参与哪些账号由聚合页勾选（entry.accounts，空 = 全部）决定，与引擎 --entry-accounts 同口径。
 /// 悬浮窗据此把「聚合」当作可观测目标（记录按真实服务记账）。
 fn entry_membership(cfg: &serde_json::Value) -> (Vec<String>, Vec<String>) {
+    let selected = crate::proxy::entry_selected_accounts(cfg);
     let mut accounts: Vec<String> = Vec::new();
     let mut by_id: HashMap<String, String> = Default::default();
     if let Some(list) = cfg.get("accounts").and_then(|v| v.as_array()) {
@@ -1046,7 +1047,10 @@ fn entry_membership(cfg: &serde_json::Value) -> (Vec<String>, Vec<String>) {
                 .unwrap_or(&id)
                 .to_string();
             if !id.is_empty() {
-                by_id.insert(id, name.clone());
+                by_id.insert(id.clone(), name.clone());
+            }
+            if !crate::proxy::account_in_entry(&selected, &id, &name) {
+                continue; // 未勾选的账号不参与聚合
             }
             if !name.is_empty() && !accounts.contains(&name) {
                 accounts.push(name);
@@ -1056,15 +1060,18 @@ fn entry_membership(cfg: &serde_json::Value) -> (Vec<String>, Vec<String>) {
     let mut members: Vec<String> = Vec::new();
     if let Some(list) = cfg.get("services").and_then(|v| v.as_array()) {
         for svc in list {
-            if !o2a_config::parse_service_enabled(svc.get("enabled")) {
-                continue;
-            }
-            // 只认 accounts[] 里声明过的账号：引擎按 --entry-accounts（账号显示名）过滤，
-            // 引用了未知账号的服务不会被传进去，这里也不列入成员，保持与引擎同一口径。
+            // 只认 accounts[] 里声明过、且参与聚合的账号：引擎按 --entry-accounts 过滤，
+            // 引用了未知/未勾选账号的服务不会被传进去，这里也不列入，保持同一口径。
             let acc = svc.get("account").and_then(|v| v.as_str()).unwrap_or("");
             let Some(acc_name) = by_id.get(acc).cloned() else {
                 continue;
             };
+            if !crate::proxy::account_in_entry(&selected, acc, &acc_name) {
+                continue;
+            }
+            if !o2a_config::parse_service_enabled(svc.get("enabled")) {
+                continue;
+            }
             if !accounts.contains(&acc_name) {
                 accounts.push(acc_name.clone());
             }
@@ -1482,6 +1489,42 @@ mod tests {
             vec!["direct".to_string(), "hermes".to_string(), "Wb".to_string()]
         );
     }
+
+    /// 聚合页只勾了一个账号：未勾选账号既不列入参与账号，也不贡献成员服务。
+    #[test]
+    fn entry_membership_respects_selected_accounts() {
+        let cfg = serde_json::json!({
+            "entry": {"accounts": ["acc-2"]},
+            "accounts": [
+                {"id": "acc-1", "name": "aliyun"},
+                {"id": "acc-2", "name": "beta"}
+            ],
+            "services": [
+                {"comment": "direct", "account": "acc-1"},
+                {"comment": "Wb", "account": "acc-2"}
+            ]
+        });
+        let (accounts, members) = entry_membership(&cfg);
+        assert_eq!(accounts, vec!["beta".to_string()]);
+        assert_eq!(members, vec!["Wb".to_string()]);
+
+        // 显示名同样认（引擎 pick_by_accounts 也是 id / 显示名两路匹配）
+        let cfg = serde_json::json!({
+            "entry": {"accounts": ["aliyun"]},
+            "accounts": [
+                {"id": "acc-1", "name": "aliyun"},
+                {"id": "acc-2", "name": "beta"}
+            ],
+            "services": [
+                {"comment": "direct", "account": "acc-1"},
+                {"comment": "Wb", "account": "acc-2"}
+            ]
+        });
+        let (accounts, members) = entry_membership(&cfg);
+        assert_eq!(accounts, vec!["aliyun".to_string()]);
+        assert_eq!(members, vec!["direct".to_string()]);
+    }
+
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;

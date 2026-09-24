@@ -53,6 +53,17 @@
 //! ## 鉴权
 //! 一份凭证 —— 请求 token 匹配任一服务的 auth_token 即放行；
 //! 全部服务未配置 token 时放行（与独立端口行为一致）。
+//!
+//! ## 参与账号与模型策略（entry.accounts / models / model / override_model）
+//! - `entry.accounts`：参与聚合的账号（id 或显示名），空 = 全部；桌面端写入、引擎在
+//!   启动与 `/_reload` 时按它过滤服务（`--entry-accounts` 仅作回退）。
+//! - `entry.models`：聚合层模型白名单（入口的对外名集合由它说了算）。非空时 `/v1/models`
+//!   原样列出它、模型名路由只认它；白名单按**解析后的目标**判定，故裸名 / `账号名/模型名` /
+//!   `服务名/模型名` 三种写法算同一条目。空 = 不限制（沿用各服务对外名全集）。
+//!   条目不要求某个服务已发布：没发布的名字按**账号归属**落到该账号配置顺序第一个非钉选服务
+//!   （`Route::Passthrough`，转发副本清空服务级 `models` 以免被二次拦截）；多账号都能兜底时
+//!   要求用 `账号名/模型名` 声明（不猜）。
+//!   主模型恒放行，不必重复写进白名单。
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
@@ -64,7 +75,9 @@ use axum::routing::any;
 use axum::Router;
 use serde_json::{json, Value};
 
-use o2a_config::{AccountKind, DispatchMode, OpenaiApi, Service, UpstreamApi, DEFAULT_ENTRY_PORT};
+use o2a_config::{
+    AccountKind, DispatchMode, EntrySettings, OpenaiApi, Service, UpstreamApi, DEFAULT_ENTRY_PORT,
+};
 
 use crate::auth;
 use crate::handlers::json_response;
@@ -107,8 +120,17 @@ pub struct EntryState {
     acct_bare: HashMap<String, Vec<AcctName>>,
     /// 每个账号的对外名集合（账号前缀解析校验用）
     acct_name_sets: Vec<std::collections::HashSet<String>>,
-    /// 可用名字全集（候选提示用，确定性顺序）
+    /// 可用名字全集（候选提示与 /v1/models 用，确定性顺序；白名单非空时即白名单）
     pub candidates: Vec<String>,
+    /// 聚合模型白名单（canonical 对外名）；None = 不限制（entry.models 为空）
+    whitelist: Option<std::collections::HashSet<String>>,
+    /// 每个账号的兜底转发服务下标（该账号配置顺序第一个非钉选服务）；None = 该账号没有
+    /// 可透传的服务。entry.models 声明了、但没有任何服务发布的名字按账号归属落到它。
+    passthrough: Vec<Option<usize>>,
+    /// 聚合主模型（对外名，可空）
+    pub model: String,
+    /// 覆盖客户端模型：true = 忽略客户端模型名，一律按主模型路由
+    pub override_model: bool,
 }
 
 /// 对外名集合（非钉选服务）：白名单 ∪ 别名键 ∪ 主模型，去重保序。
@@ -126,17 +148,21 @@ fn external_names(svc: &Service) -> Vec<String> {
 }
 
 impl EntryState {
-    /// `providers`: entry.providers（对外名 → 账号 id/显示名；兼容旧服务 id/显示名，折算其所属账号），
-    /// 重名提供方指定；`token_override`: entry.auth_token 非空时作为唯一接入凭证。
-    pub fn build(
-        states: Vec<Arc<ServiceState>>,
-        providers: &[(String, String)],
-        token_override: &str,
-    ) -> Self {
+    /// `cfg`：顶层 entry 块（providers 重名指定 / auth_token 凭证覆盖 / models 白名单 /
+    /// model+override_model 主模型策略）。参与账号在服务装载阶段已过滤，不进名字表。
+    pub fn build(states: Vec<Arc<ServiceState>>, cfg: &EntrySettings) -> Self {
+        let providers = &cfg.providers;
+        let token_override = &cfg.auth_token;
+        if cfg.override_model && cfg.model.is_empty() {
+            tracing::warn!(
+                "[ENTRY] entry.override_model=true 但 entry.model 为空：无主模型可钉，仍按客户端模型名路由"
+            );
+        }
         let mut service_names: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut token_set: Vec<String> = Vec::new();
         let mut accounts: Vec<AccountUnit> = Vec::new();
         let mut acct_bare: HashMap<String, Vec<AcctName>> = HashMap::new();
+        let mut svc_owner: Vec<(usize, bool)> = Vec::with_capacity(states.len()); // (账号下标, 钉选)
         for (i, st) in states.iter().enumerate() {
             let svc = st.service.read().unwrap().clone();
             for n in [&svc.id, &svc.name] {
@@ -169,8 +195,16 @@ impl EntryState {
                     }
                 }
             }
+            svc_owner.push((acct_idx, svc.override_model));
             if !svc.auth_token.is_empty() && !token_set.contains(&svc.auth_token) {
                 token_set.push(svc.auth_token.clone());
+            }
+        }
+        // 兜底服务 = 配置顺序第一个非钉选服务（钉选服务会忽略客户端模型名，不能拿来透传）
+        let mut passthrough: Vec<Option<usize>> = vec![None; accounts.len()];
+        for (i, (a, pinned)) in svc_owner.iter().enumerate() {
+            if !pinned && passthrough[*a].is_none() {
+                passthrough[*a] = Some(i);
             }
         }
         let acct_name_sets: Vec<std::collections::HashSet<String>> = {
@@ -207,11 +241,19 @@ impl EntryState {
         if !token_override.is_empty() {
             token_set = vec![token_override.to_string()];
         }
-        // 候选全集：服务名优先，其次每个对外名（歧义裸名展开为 账号名/模型名 形式）；
-        // 内部 id（svc-*）可路由但不作为推荐候选（对用户是噪音）
+        // 候选全集：先钉选服务的服务名（只有钉选式能用服务名调用），再每个对外名
+        // （歧义裸名展开为 账号名/模型名 形式）；内部 id（svc-*）可路由但不作为候选。
+        // 非钉选服务的服务名**不列入**：入口会把它判成「是服务名而不是模型名」，
+        // 列出去等于在 /v1/models 里挂一个调不通的名字。
         let mut candidates: Vec<String> = Vec::new();
-        for (name, _) in &service_names {
-            if !candidates.contains(name) && !name.starts_with("svc-") {
+        for (name, idxs) in &service_names {
+            if name.starts_with("svc-") || candidates.contains(name) {
+                continue;
+            }
+            if idxs
+                .iter()
+                .any(|&i| states[i].service.read().unwrap().override_model)
+            {
                 candidates.push(name.clone());
             }
         }
@@ -231,6 +273,24 @@ impl EntryState {
                 }
             }
         }
+        // 白名单（entry.models）非空 = 入口的对外名集合由它说了算：/v1/models 原样列出它、
+        // 路由只认它。条目不要求某个服务已发布 —— 没发布的名字走账号兜底归属（Route::Passthrough）。
+        let (candidates, whitelist) = if cfg.models.is_empty() {
+            (candidates, None)
+        } else {
+            let mut list: Vec<String> = Vec::new();
+            for name in &cfg.models {
+                if !name.is_empty() && !list.contains(name) {
+                    list.push(name.clone());
+                }
+            }
+            // 主模型恒放行（对齐服务层 apply_model_policy）
+            if !cfg.model.is_empty() && !list.contains(&cfg.model) {
+                list.push(cfg.model.clone());
+            }
+            let wl: std::collections::HashSet<String> = list.iter().cloned().collect();
+            (list, Some(wl))
+        };
         Self {
             states,
             token_set,
@@ -239,6 +299,10 @@ impl EntryState {
             acct_bare,
             acct_name_sets,
             candidates,
+            whitelist,
+            passthrough,
+            model: cfg.model.clone(),
+            override_model: cfg.override_model,
         }
     }
 
@@ -270,6 +334,46 @@ impl EntryState {
     /// 服务当前配置的拷贝（适配时按请求改写副本，不落库）。
     pub fn service(&self, i: usize) -> Service {
         self.states[i].service.read().unwrap().clone()
+    }
+
+    /// 路由目标的规范对外名（白名单口径）：钉选服务 = 服务显示名；唯一裸名 = 裸名；
+    /// 跨账号重名 = `账号显示名/裸名`（与 candidates 的构造口径一致）。
+    fn canonical_name(&self, route: &Route) -> String {
+        match route {
+            Route::Pinned(i) => {
+                let svc = self.service(*i);
+                if svc.name.is_empty() {
+                    svc.id
+                } else {
+                    svc.name
+                }
+            }
+            Route::Named(i, ext) => match self.acct_bare.get(ext) {
+                Some(slots) if slots.len() > 1 => slots
+                    .iter()
+                    .find(|s| s.svc == *i)
+                    .map(|s| format!("{}/{}", self.accounts[s.acct].display, ext))
+                    .unwrap_or_else(|| ext.clone()),
+                _ => ext.clone(),
+            },
+            Route::Passthrough(_, ext) => ext.clone(),
+        }
+    }
+
+    /// 请求串是否在 entry.models 白名单内（白名单未启用恒 false：兜底归属只在白名单模式下生效）
+    fn entry_allows(&self, requested: &str) -> bool {
+        self.whitelist
+            .as_ref()
+            .map(|w| w.contains(requested))
+            .unwrap_or(false)
+    }
+
+    /// 该账号能否兜底转发这个白名单名字（名字没有任何服务发布时按账号归属落到它的兜底服务）
+    fn entry_passthrough(&self, acct: usize, requested: &str) -> Option<usize> {
+        if !self.entry_allows(requested) {
+            return None;
+        }
+        self.passthrough.get(acct).copied().flatten()
     }
 }
 
@@ -420,6 +524,9 @@ pub(crate) enum Route {
     Pinned(usize),
     /// 命名空间或唯一裸名：ext 为该服务的对外名，转发前写回 payload["model"]
     Named(usize, String),
+    /// entry.models 声明放行、但没有任何服务发布该名字：按账号归属落到该账号的兜底服务，
+    /// 转发前清掉副本的服务级白名单（否则会被 `apply_model_policy` 二次拦下）。
+    Passthrough(usize, String),
 }
 
 /// 解析失败（handler 转 HTTP 响应；测试断言用）。
@@ -462,8 +569,36 @@ fn candidates_message(es: &EntryState, m: &str, extra: Option<String>) -> Resolv
     err(StatusCode::BAD_REQUEST, msg)
 }
 
-/// §4.4 名字解析（顺序即契约，见模块文档）。
+/// 名字解析 + 聚合白名单门禁：解析出的目标（canonical 对外名）必须在 entry.models 内。
+///
+/// 按**目标**而非请求字符串判定，所以 `deepseek`、`aliyun/deepseek`、`oc-go/deepseek`
+/// 三种写法算同一条目 —— 勾一次，三种调用方式同时放行 / 同时拒绝。
 pub(crate) fn resolve(es: &EntryState, model: &str) -> Result<Route, ResolveError> {
+    let route = resolve_raw(es, model)?;
+    let Some(wl) = &es.whitelist else {
+        return Ok(route);
+    };
+    // 兜底分支只在请求串已命中白名单时才会产生，无需再按目标名校验
+    if matches!(route, Route::Passthrough(..)) {
+        return Ok(route);
+    }
+    let name = es.canonical_name(&route);
+    // 钉选服务兼容历史写法：白名单里填服务 id 也算命中
+    let pinned_id_ok = matches!(&route, Route::Pinned(i) if wl.contains(&es.service(*i).id));
+    if wl.contains(&name) || pinned_id_ok {
+        return Ok(route);
+    }
+    Err(candidates_message(
+        es,
+        model,
+        Some(format!(
+            "model '{name}' is not in the entry whitelist (entry.models)."
+        )),
+    ))
+}
+
+/// §4.4 名字解析（顺序即契约，见模块文档）。
+pub(crate) fn resolve_raw(es: &EntryState, model: &str) -> Result<Route, ResolveError> {
     let m = model.trim();
     if m.is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "missing model".into()));
@@ -573,6 +708,10 @@ pub(crate) fn resolve(es: &EntryState, model: &str) -> Result<Route, ResolveErro
         }
         let (_, a, rest) = unique[0];
         if !es.acct_name_sets[*a].contains(rest) {
+            // entry.models 声明了该名字但该账号没有任何服务发布它 → 按账号归属落到兜底服务
+            if let Some(svc) = es.entry_passthrough(*a, m) {
+                return Ok(Route::Passthrough(svc, rest.clone()));
+            }
             // 账号前缀也失败：若此前服务前缀已命中但校验失败（账号名==服务名场景），
             // 服务前缀优先，返回那个错误；否则按账号口径报错（不落回裸名，审计 S2）。
             return Err(pending.take().unwrap_or_else(|| {
@@ -611,11 +750,46 @@ pub(crate) fn resolve(es: &EntryState, model: &str) -> Result<Route, ResolveErro
                 ),
             ))
         }
-        // 账号/裸名路径都不命中：若服务前缀曾命中但校验失败，返回那个错误（不猜）
-        None => match pending {
-            Some(e) => Err(e),
-            None => Err(candidates_message(es, m, None)),
-        },
+        // 账号/裸名路径都未命中：先看 entry.models 是否声明了这个裸名（按账号归属兜底），
+        // 再回退到「服务前缀曾命中但校验失败」的原错误（不猜）
+        None => {
+            if es.entry_allows(m) {
+                let owners: Vec<usize> = es
+                    .passthrough
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.is_some())
+                    .map(|(a, _)| a)
+                    .collect();
+                match owners.len() {
+                    1 => {
+                        return Ok(Route::Passthrough(
+                            es.passthrough[owners[0]].unwrap(),
+                            m.to_string(),
+                        ))
+                    }
+                    n if n > 1 => {
+                        let alts: Vec<String> = owners
+                            .iter()
+                            .map(|a| format!("{}/{}", es.acct_display(*a), m))
+                            .collect();
+                        return Err(err(
+                            StatusCode::BAD_REQUEST,
+                            format!(
+                                "model '{m}' is not published by any service; {} accounts can serve it, declare one of these in entry.models and call it by that name: {}",
+                                n,
+                                alts.join(", ")
+                            ),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            match pending {
+                Some(e) => Err(e),
+                None => Err(candidates_message(es, m, None)),
+            }
+        }
     }
 }
 
@@ -703,12 +877,19 @@ impl EntryApp {
             o2a_config::load_config_at(&ctx.engine.config_path),
             None,
         );
-        let services = crate::pick_by_accounts(services, &ctx.accounts);
+        // 参与账号：config 的 entry.accounts 优先（UI 勾选经热重载即时生效），
+        // 为空才回退启动参数 --entry-accounts。
+        let accounts: &[String] = if entry_cfg.accounts.is_empty() {
+            &ctx.accounts
+        } else {
+            &entry_cfg.accounts
+        };
+        let services = crate::pick_by_accounts(services, accounts);
         let mut states = Vec::new();
         for svc in services {
             states.push(ctx.engine.build_service_state(svc));
         }
-        let es = Arc::new(EntryState::build(states, &entry_cfg.providers, &entry_cfg.auth_token));
+        let es = Arc::new(EntryState::build(states, &entry_cfg));
         let n = es.states.len();
         let names = es.candidates.len();
         *self.inner.write().unwrap() = es;
@@ -885,10 +1066,18 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Respons
         ),
     };
     let model = payload.get("model").and_then(Value::as_str).unwrap_or("").to_string();
+    // 主模型策略（对齐单层服务）：override_model 开 = 忽略客户端模型名、一律钉主模型；
+    // 关 = 按名路由，主模型只在客户端没传模型名时兜底。
+    let want = if (es.override_model || model.trim().is_empty()) && !es.model.is_empty() {
+        es.model.clone()
+    } else {
+        model.clone()
+    };
     let proto = proto_of(&path, &payload);
-    let (idx, ext) = match resolve(&es, &model) {
-        Ok(Route::Pinned(i)) => (i, None),
-        Ok(Route::Named(i, ext)) => (i, Some(ext)),
+    let (idx, ext, passthrough) = match resolve(&es, &want) {
+        Ok(Route::Pinned(i)) => (i, None, false),
+        Ok(Route::Named(i, ext)) => (i, Some(ext), false),
+        Ok(Route::Passthrough(i, ext)) => (i, Some(ext), true),
         Err(e) => return entry_error(e),
     };
     let base = es.service(idx);
@@ -898,6 +1087,11 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Respons
     };
     // 入站标记：统计记 via=entry，聚合概览只计入口流量（与独立端口直连区分）
     adapted.via_entry = true;
+    if passthrough {
+        // 该名字靠 entry.models 声明放行、不在服务自己的对外名里：清掉转发副本的 models，
+        // 免得被服务层白名单二次拦下（别名映射与协议适配照旧生效）。
+        adapted.models.clear();
+    }
     let name = adapted.name.clone();
     let body = match &ext {
         Some(ext) => {

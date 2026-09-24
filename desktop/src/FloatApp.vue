@@ -123,7 +123,7 @@ const floatOptions = computed(() => {
   return [
     { value: "", label: "全部" },
     ...(entry
-      ? [{ value: ENTRY_NAME, label: entry.port ? `聚合 :${entry.port}` : "聚合" }]
+      ? [{ value: ENTRY_NAME, label: ENTRY_NAME }]
       : []),
     ...(status.value.services || [])
       .filter((s: any) => !s.isEntry)

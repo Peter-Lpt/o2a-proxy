@@ -241,7 +241,13 @@ async fn serve_entry(
         .unwrap_or(serde_json::json!({}));
     let entry_cfg = o2a_config::resolve_entry_settings(&cfg_raw);
     let port = if port > 0 { port } else { entry_cfg.port };
-    // 聚合单位 = 账号（CLI --entry-accounts；空 = 全部账号）
+    // 聚合单位 = 账号：config 的 entry.accounts 优先（桌面端勾选、热重载即时生效），
+    // 为空才回退启动参数 --entry-accounts（也空 = 全部账号）。
+    let accounts = if entry_cfg.accounts.is_empty() {
+        accounts
+    } else {
+        entry_cfg.accounts.clone()
+    };
     let services = pick_by_accounts(services, &accounts);
     let mut states = Vec::new();
     for svc in services {
@@ -253,11 +259,7 @@ async fn serve_entry(
         );
         states.push(state.build_service_state(svc));
     }
-    let es = Arc::new(entry::EntryState::build(
-        states,
-        &entry_cfg.providers,
-        &entry_cfg.auth_token,
-    ));
+    let es = Arc::new(entry::EntryState::build(states, &entry_cfg));
     // 重名检测提示（启用门禁在桌面端；引擎侧至少把歧义裸名打出来）
     // 重名检测提示（启用门禁在桌面端；引擎侧至少把跨账号重名打出来）
     for (name, accounts) in es.ambiguous_names() {

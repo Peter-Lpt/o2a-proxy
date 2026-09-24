@@ -18,7 +18,8 @@
           <button type="submit" class="btn btn-sm" :class="{ attn: dirty }">保存配置</button>
         </div>
         <div class="model-hint">
-          聚合单位是<b>账号</b>：已配置账号自动全部参与。唯一模型名直接填，跨账号重名用
+          聚合单位是<b>账号</b>：参与哪些账号在下方「聚合账号」里勾选（不勾 = 全部参与）。
+          对外名 = 参与账号的模型名合集，唯一名字直接填，跨账号重名用
           <code>账号名/模型名</code>；未列出的模型名缺省拒绝并给出最接近候选。
         </div>
       </div>
@@ -74,7 +75,7 @@
           </div>
           <div class="ov-row">
             <span class="ov-k">路由表</span><b>{{ entryNameCount }}</b>
-            <span class="ov-sub">对外名 · 重名 {{ entryDupSummary.total }} 处（待指定 {{ entryDupSummary.pending }}）</span>
+            <span class="ov-sub">对外名 · 白名单 {{ entryWhitelist.length || "不限" }} · 重名 {{ entryDupSummary.total }} 处（待指定 {{ entryDupSummary.pending }}）</span>
           </div>
           <div class="ov-row">
             <span class="ov-k">请求</span><b>{{ fmtN(ov.requests) }}</b>
@@ -96,6 +97,27 @@
         <div class="fc-h">聚合账号
           <span class="fc-sub">{{ memberGroups.length }} 个账号 · 记账仍按真实服务</span>
         </div>
+        <label class="inline">
+          <input
+            type="checkbox"
+            :checked="entryAccountAll"
+            @change="setEntryAllAccounts(ck($event))"
+          />
+          <span>全部账号参与<span class="fc-sub">（entry.accounts 留空 = 已配置账号全部交给聚合）</span></span>
+        </label>
+        <div class="acct-pick">
+          <label v-for="a in entryAccountChoices" :key="a.id || a.name" class="inline acct-pick-row">
+            <input
+              type="checkbox"
+              :checked="a.on"
+              :disabled="entryAccountAll"
+              @change="toggleEntryAccount(a.id, ck($event))"
+            />
+            <span>{{ a.name }}<span class="fc-sub"> · {{ a.services }} 个启用服务</span></span>
+          </label>
+          <p v-if="!entryAccountChoices.length" class="hint">尚未配置账号，先到「配置」页添加服务。</p>
+          <p v-else-if="entryAccountAll" class="hint">需只聚合部分账号：先取消上方「全部账号参与」。</p>
+        </div>
         <div v-for="g in memberGroups" :key="g.account" class="acct-group">
           <div class="acct-h">
             <span class="dot" :class="{ on: g.running, busy: g.busy }"></span>{{ g.account }}
@@ -103,6 +125,71 @@
           </div>
         </div>
         <p v-if="!memberGroups.length" class="hint">尚无参与聚合的账号，先到「配置」页添加服务。</p>
+      </div>
+
+      <!-- 模型白名单与主模型（语义对齐单层服务的 models / model / override_model） -->
+      <div class="card form-card">
+        <div class="fc-h">模型白名单
+          <span class="fc-sub">{{ entryWhitelist.length ? `已限制：对外 ${entryNameCount} 个名` : "未启用（路由表全部对外名可见）" }}</span>
+        </div>
+        <div class="model-hint">
+          列表 = 参与账号的<b>上游模型列表</b>（与服务页同源，点 ↻ 拉取）∪ 服务已发布的对外名，
+          只出模型名、不出服务名。勾选后 <code>/v1/models</code> 原样返回这些名字、白名单外
+          一律 400；留空 = 不限制。没被任何服务发布的名字按<b>账号归属</b>透传（所以写成
+          <code>账号名/模型名</code>）；<b>勾选顺序即 /v1/models 返回顺序</b>。
+        </div>
+        <label>可见模型 models
+          <div class="field-row">
+            <MultiSelect
+              v-model="entryCfg.models"
+              :options="entryModelChoices"
+              placeholder="留空 = 不限制（全部对外名）"
+              style="flex: 1"
+            />
+            <button
+              type="button"
+              class="icon-btn"
+              :class="{ spinning: modelRefreshing }"
+              title="从参与账号拉取模型列表"
+              @click="reloadAccountModels"
+            >
+              <Icon name="refresh" :size="12" />
+            </button>
+          </div>
+        </label>
+        <p v-if="!entryAccountModelsReady" class="hint">
+          还没拉到任何参与账号的模型列表：点右侧 ↻ 从上游拉取后再勾（不拉也能从服务对外名里选）。
+        </p>
+        <div class="grid2">
+          <label>主模型 model
+            <SelectBox
+              v-model="entryCfg.model"
+              :options="entryModelChoices"
+              allow-custom
+              placeholder="留空 = 不指定"
+            />
+          </label>
+          <label class="inline">
+            <input v-model="entryCfg.override_model" type="checkbox" />
+            <span>覆盖客户端模型 override_model<span class="fc-sub">（开：一律钉到主模型）</span></span>
+          </label>
+        </div>
+        <p v-if="entryCfg.model && !entryModelChoices.includes(entryCfg.model)" class="model-hint err">
+          主模型 {{ entryCfg.model }} 既不在参与账号的模型列表里、也没有服务发布它，入口调不到。
+        </p>
+        <p v-if="entryStaleWhitelist.length" class="model-hint err">
+          无法归属的条目（账号改名 / 删除或拼错，勾了也调不通）：{{ entryStaleWhitelist.join(" · ") }}
+        </p>
+        <p v-if="entryWhitelist.length && blockedPinned.length" class="model-hint">
+          启用白名单后钉选式服务不能再拿服务名调用：{{ blockedPinned.join(" · ") }}
+        </p>
+        <p v-if="entryCfg.override_model && !entryCfg.model" class="model-hint err">
+          已勾选覆盖客户端模型，但主模型为空：聚合仍按客户端模型名路由。
+        </p>
+        <div class="model-hint">
+          override_model 关闭时主模型只在客户端没传模型名时兜底；主模型恒放行，
+          不必重复勾进白名单。改动保存后走热加载生效（无需重启端口）。
+        </div>
       </div>
 
       <div class="card form-card">
@@ -170,7 +257,7 @@
 </template>
 
 <script setup lang="ts">
-// 聚合页：端口 + 启停（聚合单位 = 账号，已配置账号自动全部参与，页面不选账号）；
+// 聚合页：端口 + 启停 + 参与账号勾选 + 模型白名单/主模型（语义对齐单层服务）；
 // 概览与成员运行数据自动刷新；重名检测支持筛选 / 批量指定 / 分页。
 // 实时调用只在悬浮窗看，这里不放。
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
@@ -179,10 +266,15 @@ import { cfg, dirty, isSvcEnabled, status } from "../stores/config";
 import { rangeLabel } from "../stores/stats";
 import {
   entryAccounts,
+  entryAccountAll,
+  entryAccountChoices,
   entryBusy,
   entryCfg,
   entryDupSummary,
   entryDuplicates,
+  entryAccountModelsReady,
+  entryModelChoices,
+  entryPinnedServices,
   entryListen,
   entryMembers,
   entryNameCount,
@@ -191,13 +283,38 @@ import {
   entryProviderOf,
   entryRunning,
   entryStreams,
+  entryStaleWhitelist,
+  entryWhitelist,
+  fetchEntryAccountModels,
   loadEntryOverview,
+  setEntryAllAccounts,
   setEntryProvider,
+  toggleEntryAccount,
 } from "../stores/services";
 import { showToast } from "../stores/ui";
+import MultiSelect from "../components/MultiSelect.vue";
 import SelectBox from "../components/SelectBox.vue";
+import Icon from "../components/Icon.vue";
+import { modelRefreshing } from "../composables/useModels";
 
 defineEmits<{ (e: "save"): void }>();
+
+/** 启用白名单后会被挡住的钉选式服务（它们只能以服务名调用）。 */
+const blockedPinned = computed(() =>
+  entryPinnedServices.value.filter((n: string) => !entryWhitelist.value.includes(n)),
+);
+
+/** 逐参与账号拉上游模型列表（与服务页共用缓存，10 分钟内直接命中）。 */
+async function reloadAccountModels() {
+  const n = await fetchEntryAccountModels();
+  showToast(
+    n ? `已刷新 ${n} 个账号的模型列表` : "拉取失败：检查参与账号的 OpenAI 端点与 Key",
+    n ? "success" : "error",
+  );
+}
+
+/** checkbox 事件只取 checked（模板里少写一串断言）。 */
+const ck = (e: Event) => (e.target as HTMLInputElement).checked;
 
 const ov = computed(() => entryOverview.total || {});
 
@@ -295,6 +412,7 @@ async function refresh() {
 }
 onMounted(() => {
   refresh();
+  void fetchEntryAccountModels(); // 静默预热：失败不打扰，点 ↻ 才提示
   timer = window.setInterval(refresh, 5000);
 });
 onBeforeUnmount(() => {
@@ -442,6 +560,15 @@ const fmt2 = (v: any) => Number(v || 0).toFixed(2);
 }
 .dot.busy {
   background: var(--amber);
+}
+.acct-pick {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 4px 0 2px 22px;
+}
+.acct-pick-row .fc-sub {
+  margin-left: 4px;
 }
 .acct-group {
   margin-top: 8px;

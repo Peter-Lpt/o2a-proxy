@@ -348,6 +348,28 @@ pub struct EntrySettings {
     pub auth_token: String,
     /// 重名提供方指定：对外名 → 服务 id 或显示名；提供方占用裸名，其余加前缀。
     pub providers: Vec<(String, String)>,
+    /// 参与聚合的账号（账号 id 或显示名）；空 = 全部账号（与引擎 --entry-accounts 同语义）。
+    pub accounts: Vec<String>,
+    /// 聚合模型白名单（对外名）；空 = 不限制。非空时 /v1/models 与模型名路由都只认它。
+    pub models: Vec<String>,
+    /// 聚合主模型（对外名）；override_model 开时所有请求钉到它，关时只兜底空模型名。
+    pub model: String,
+    /// 覆盖客户端模型：true = 忽略客户端模型名、一律按主模型路由（缺省 false = 按名路由）。
+    pub override_model: bool,
+}
+
+/// 字符串数组字段：逐项 trim、丢空、去重保序；缺失或非数组 = 空。
+fn string_list(v: Option<&Value>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(list) = v.and_then(Value::as_array) {
+        for item in list {
+            let s = item.as_str().unwrap_or("").trim().to_string();
+            if !s.is_empty() && !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    out
 }
 
 impl Default for EntrySettings {
@@ -356,6 +378,10 @@ impl Default for EntrySettings {
             port: DEFAULT_ENTRY_PORT,
             auth_token: String::new(),
             providers: Vec::new(),
+            accounts: Vec::new(),
+            models: Vec::new(),
+            model: String::new(),
+            override_model: false,
         }
     }
 }
@@ -393,7 +419,21 @@ pub fn resolve_entry_settings(config: &Value) -> EntrySettings {
             providers.push((name, target));
         }
     }
-    EntrySettings { port, auth_token, providers }
+    EntrySettings {
+        port,
+        auth_token,
+        providers,
+        accounts: string_list(obj.get("accounts")),
+        models: string_list(obj.get("models")),
+        model: obj
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        // 只认 JSON 布尔（不走服务层的 truthy：字符串 "false" 会被当成真）；非布尔 = false
+        override_model: obj.get("override_model").and_then(Value::as_bool).unwrap_or(false),
+    }
 }
 
 /// 解析入口协议声明（对齐 `_OPENAI_API_VALUES` 校验）。
@@ -825,6 +865,10 @@ mod tests {
         assert_eq!(e.port, 11010);
         assert!(e.auth_token.is_empty());
         assert!(e.providers.is_empty());
+        assert!(e.accounts.is_empty());
+        assert!(e.models.is_empty());
+        assert!(e.model.is_empty());
+        assert!(!e.override_model); // 缺省 = 按名路由，不覆盖客户端模型名
 
         let cfg: Value = serde_json::json!({
             "entry": {
@@ -843,6 +887,36 @@ mod tests {
         let e = resolve_entry_settings(&cfg);
         assert_eq!(e.port, 11010);
         assert!(e.providers.is_empty());
+    }
+
+    #[test]
+    fn resolve_entry_settings_accounts_and_model_whitelist() {
+        use super::*;
+        let cfg: Value = serde_json::json!({
+            "entry": {
+                "accounts": [" acc-1 ", "acc-1", "", "aliyun"],
+                "models": ["deepseek-v4.1-flash", "aliyun/qwen3.8-flash", "deepseek-v4.1-flash"],
+                "model": " deepseek-v4.1-flash ",
+                "override_model": true
+            }
+        });
+        let e = resolve_entry_settings(&cfg);
+        // 逐项 trim + 丢空 + 去重保序（白名单顺序 = /v1/models 展示顺序）
+        assert_eq!(e.accounts, vec!["acc-1".to_string(), "aliyun".to_string()]);
+        assert_eq!(
+            e.models,
+            vec!["deepseek-v4.1-flash".to_string(), "aliyun/qwen3.8-flash".to_string()]
+        );
+        assert_eq!(e.model, "deepseek-v4.1-flash");
+        assert!(e.override_model);
+
+        // 写错类型（字符串/对象）= 空，不报错
+        let cfg: Value =
+            serde_json::json!({"entry": {"accounts": "acc-1", "models": {"a": 1}, "override_model": "x"}});
+        let e = resolve_entry_settings(&cfg);
+        assert!(e.accounts.is_empty());
+        assert!(e.models.is_empty());
+        assert!(!e.override_model);
     }
 
     use super::*;

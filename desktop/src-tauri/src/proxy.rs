@@ -549,33 +549,58 @@ fn entry_bool(state: &AppState, key: &str, default: bool) -> bool {
         .unwrap_or(default)
 }
 
-/// 已配置账号列表（显示名，缺名回退 id），逗号分隔 → 引擎 --entry-accounts。
-pub fn entry_account_list(state: &AppState) -> String {
-    crate::read_config_value(state)
-        .ok()
-        .and_then(|c| c.get("accounts").cloned())
-        .and_then(|v| v.as_array().cloned())
+/// 聚合页勾选的参与账号（entry.accounts，值为账号 id 或显示名）；空 = 未做限制。
+pub fn entry_selected_accounts(cfg: &serde_json::Value) -> Vec<String> {
+    cfg.get("entry")
+        .and_then(|e| e.get("accounts"))
+        .and_then(|v| v.as_array())
         .map(|list| {
             list.iter()
-                .map(|a| {
-                    a.get("name")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|n| !n.is_empty())
-                        .map(str::to_string)
-                        .or_else(|| {
-                            a.get("id")
-                                .and_then(|v| v.as_str())
-                                .map(str::to_string)
-                                .filter(|id| !id.trim().is_empty())
-                        })
-                        .unwrap_or_default()
-                })
-                .filter(|n| !n.is_empty())
-                .collect::<Vec<_>>()
-                .join(",")
+                .filter_map(|a| a.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
         })
         .unwrap_or_default()
+}
+
+/// 账号是否参与聚合：未勾选任何账号 = 全部参与；否则按 id 或显示名匹配
+/// （与引擎 pick_by_accounts 同一口径）。
+pub fn account_in_entry(selected: &[String], id: &str, name: &str) -> bool {
+    selected.is_empty() || selected.iter().any(|k| k == id || k == name)
+}
+
+/// 全部已配置账号的显示名（缺名回退 id），保持配置顺序。
+pub fn all_account_names(cfg: &serde_json::Value) -> Vec<String> {
+    cfg.get("accounts")
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|a| {
+                    let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if !name.is_empty() {
+                        return Some(name.to_string());
+                    }
+                    let id = a.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    (!id.is_empty()).then(|| id.to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 传给引擎的 `--entry-accounts`：勾选了就只传勾选的（id 或显示名，引擎两者都认）；
+/// 一个没勾 = 全部已配置账号（显示名，缺名回退 id）。逗号分隔。
+pub fn entry_account_list(state: &AppState) -> String {
+    let Ok(cfg) = crate::read_config_value(state) else {
+        return String::new();
+    };
+    let selected = entry_selected_accounts(&cfg);
+    if !selected.is_empty() {
+        return selected.join(",");
+    }
+    all_account_names(&cfg).join(",")
 }
 
 /// 统一入口引擎是否存活（本桌面端管理的子进程）。
@@ -626,7 +651,7 @@ pub fn start_entry(state: &AppState) -> Result<(), String> {
         .arg(&config_path)
         .arg("--auth")
         .arg(&auth_path);
-    // 聚合单位 = 账号：把已配置的账号自动传给引擎（页面只配端口，不用选账号）。
+    // 聚合单位 = 账号：只把勾选的参与账号传给引擎（一个没勾 = 全部已配置账号）。
     let accounts = entry_account_list(state);
     if !accounts.is_empty() {
         cmd.arg("--entry-accounts").arg(&accounts);
