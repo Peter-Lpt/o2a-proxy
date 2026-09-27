@@ -250,7 +250,13 @@
             </button>
           </div>
         </template>
-        <p v-else class="hint">参与聚合的账号之间没有重名模型，全部裸名直接可用。以后新增账号或服务出现重名时，会列在这里。</p>
+        <p v-else class="hint">
+          参与聚合的账号之间没有重名模型，全部裸名直接可用。以后新增账号、服务或上游模型
+          出现重名时会列在这里。
+          <template v-if="!entryAccountModelsReady">
+            当前还没拉到上游模型列表，只按服务发布名判定：点上方「模型白名单」右上角 ↻ 拉取后再看。
+          </template>
+        </p>
       </div>
     </form>
   </div>

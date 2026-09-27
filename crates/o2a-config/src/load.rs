@@ -437,7 +437,7 @@ pub fn resolve_entry_settings(config: &Value) -> EntrySettings {
 }
 
 /// 解析入口协议声明（对齐 `_OPENAI_API_VALUES` 校验）。
-fn parse_openai_api(s: &str, svc_name: &str) -> Option<OpenaiApi> {
+pub fn parse_openai_api(s: &str, svc_name: &str) -> Option<OpenaiApi> {
     match s {
         "" => None,
         "anthropic-messages" => Some(OpenaiApi::AnthropicMessages),
@@ -452,6 +452,67 @@ fn parse_openai_api(s: &str, svc_name: &str) -> Option<OpenaiApi> {
             None
         }
     }
+}
+
+/// 解析 config 的 `accounts` 数组（保留配置顺序；id/name 缺省回退；api_key 经 auth.json 解析）。
+///
+/// 与 `load_config_at` 的账号解析同一实现：入口聚合按账号装载（账号直达）时走这里。
+pub fn parse_accounts(config: &Value, auth: &HashMap<String, String>) -> Vec<Account> {
+    let Some(raw) = config.get("accounts").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    raw.iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let id = a
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("acc-{}", i + 1));
+            let name = a
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| {
+                    a.get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| format!("账号{}", i + 1))
+                });
+            let embedded = a.get("api_key").and_then(Value::as_str).unwrap_or("");
+            Account {
+                api_key: resolve_api_key(auth, &id, &name, embedded),
+                openai_url: normalize_openai_url(a.get("openai_url").and_then(Value::as_str).unwrap_or("")),
+                anthropic_url: a
+                    .get("anthropic_url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                api: a.get("api").and_then(Value::as_str).unwrap_or("").trim().to_string(),
+                quota_source: a
+                    .get("quota_source")
+                    .and_then(Value::as_str)
+                    .unwrap_or("auto")
+                    .trim()
+                    .to_string(),
+                quota: a.get("quota").and_then(Value::as_object).cloned(),
+                id,
+                name,
+            }
+        })
+        .collect()
+}
+
+/// 读取配置里的账号列表（含 auth.json 密钥解析），按配置顺序返回。
+pub fn load_accounts_at(config_path: &Path) -> Vec<Account> {
+    let raw = fs::read_to_string(config_path).unwrap_or_default();
+    let config: Value = serde_json::from_str(&raw).unwrap_or(Value::Object(Map::new()));
+    let auth = load_auth_from(&resolve_auth_path(config_path));
+    parse_accounts(&config, &auth)
 }
 
 fn parse_thinking_mode(v: Option<&Value>, svc_name: &str) -> ThinkingMode {
@@ -499,11 +560,6 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let accounts_raw = config
-            .get("accounts")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
         let auth = load_auth_from(&resolve_auth_path(config_path));
         let top_auth_token = config
             .get("auth_token")
@@ -512,56 +568,10 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
             .trim()
             .to_string();
 
-        // 账号解析
+        // 账号解析（提取为 parse_accounts，供入口按账号装载复用）
         let mut accounts: HashMap<String, Account> = HashMap::new();
-        for (i, a) in accounts_raw.iter().enumerate() {
-            let id = a
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| format!("acc-{}", i + 1));
-            let name = a
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| {
-                    a.get("id")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| format!("账号{}", i + 1))
-                });
-            let embedded = a.get("api_key").and_then(Value::as_str).unwrap_or("");
-            accounts.insert(
-                id.clone(),
-                Account {
-                    api_key: resolve_api_key(&auth, &id, &name, embedded),
-                    openai_url: normalize_openai_url(a.get("openai_url").and_then(Value::as_str).unwrap_or("")),
-                    anthropic_url: a
-                        .get("anthropic_url")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim()
-                        .to_string(),
-                    api: a
-                        .get("api")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim()
-                        .to_string(),
-                    quota_source: a
-                        .get("quota_source")
-                        .and_then(Value::as_str)
-                        .unwrap_or("auto")
-                        .trim()
-                        .to_string(),
-                    quota: a.get("quota").and_then(Value::as_object).cloned(),
-                    id,
-                    name,
-                },
-            );
+        for acc in parse_accounts(&config, &auth) {
+            accounts.insert(acc.id.clone(), acc);
         }
 
         let mode_to_client = |mode: &str| match mode {

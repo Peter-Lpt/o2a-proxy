@@ -16,9 +16,9 @@ pub mod model;
 pub mod paths;
 
 pub use load::{
-    ensure_service_ids, load_auth_from, load_config, load_config_at, new_service_id,
-    parse_service_enabled, resolve_api_key, resolve_entry_settings, resolve_retry_settings,
-    resolve_stats_settings,
+    ensure_service_ids, load_accounts_at, load_auth_from, load_config, load_config_at,
+    new_service_id, parse_accounts, parse_openai_api, parse_service_enabled, resolve_api_key,
+    resolve_entry_settings, resolve_retry_settings, resolve_stats_settings,
     DEFAULT_ENTRY_PORT, EntrySettings, RetrySettings, StatsSettings,
 };
 pub use model::{

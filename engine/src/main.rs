@@ -171,6 +171,19 @@ pub fn pick_by_accounts(services: Vec<Service>, wanted: &[String]) -> Vec<Servic
     tracing::info!("[聚合] 参与账号 {} 个 → 服务 {} 个", wanted.len(), all.len());
     all
 }
+/// 按参与账号过滤配置账号（id 或显示名匹配）；空 = 全部保留。
+pub fn pick_accounts(
+    accounts: Vec<o2a_config::Account>,
+    wanted: &[String],
+) -> Vec<o2a_config::Account> {
+    if wanted.is_empty() {
+        return accounts;
+    }
+    accounts
+        .into_iter()
+        .filter(|a| wanted.iter().any(|k| k == &a.id || k == &a.name))
+        .collect()
+}
 
 fn main() -> ExitCode {
     let args = parse_args(std::env::args().skip(1).collect());
@@ -185,7 +198,8 @@ fn main() -> ExitCode {
     init_logging();
     let services = load_config();
     let selected = select_services(services, args.service.as_deref());
-    if selected.is_empty() {
+    if selected.is_empty() && !args.entry {
+        // 入口模式允许 0 服务：账号直达也能聚合（服务全空不拦启动）
         tracing::error!("没有可用的服务（请检查 config.json 的 services 与 API key）");
         return ExitCode::from(1);
     }
@@ -249,6 +263,18 @@ async fn serve_entry(
         entry_cfg.accounts.clone()
     };
     let services = pick_by_accounts(services, &accounts);
+    // 参与账号（聚合单位 = 账号）：配置账号按同一口径过滤；没有服务的账号照样参与
+    let all_accounts = pick_accounts(o2a_config::load_accounts_at(&state.config_path), &accounts);
+    let top_token = cfg_raw
+        .get("auth_token")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    // 账号聚合的名字来源：各参与账号的上游 /models（启动即拉，失败回退服务发布名）
+    let upstream = entry::fetch_upstream_names(&all_accounts).await;
+    // 账号直达：没有非钉选服务的账号 → 用它的端点 + 密钥直接转发
+    let directs = entry::account_direct_services(&all_accounts, &services, &top_token);
     let mut states = Vec::new();
     for svc in services {
         tracing::info!(
@@ -259,7 +285,16 @@ async fn serve_entry(
         );
         states.push(state.build_service_state(svc));
     }
-    let es = Arc::new(entry::EntryState::build(states, &entry_cfg));
+    for d in directs {
+        tracing::info!("入口装载(账号直达): {}", d.name);
+        states.push(state.build_service_state(d));
+    }
+    let es = Arc::new(entry::EntryState::build_with(
+        states,
+        all_accounts,
+        upstream,
+        &entry_cfg,
+    ));
     // 重名检测提示（启用门禁在桌面端；引擎侧至少把歧义裸名打出来）
     // 重名检测提示（启用门禁在桌面端；引擎侧至少把跨账号重名打出来）
     for (name, accounts) in es.ambiguous_names() {

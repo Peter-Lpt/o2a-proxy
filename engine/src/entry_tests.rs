@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 use crate::entry::{EntryState, Route};
 use crate::state::ServiceState;
@@ -829,8 +830,8 @@ async fn e2e_models_dual_shape() {
 }
 
 /// POST /_reload：按磁盘上的最新 config.json 重建名字表（端口不变）。
-#[test]
-fn hot_reload_rebuilds_name_table_from_disk() {
+#[tokio::test]
+async fn hot_reload_rebuilds_name_table_from_disk() {
     let dir = tempfile::tempdir().unwrap();
     let cfg_path = dir.path().join("config.json");
     let write = |names: &[&str]| {
@@ -871,11 +872,15 @@ fn hot_reload_rebuilds_name_table_from_disk() {
     assert!(app.state().candidates.contains(&"alpha".to_string()));
 
     write(&["alpha", "beta"]);
-    assert_eq!(app.reload().unwrap(), 2, "热重载应装载新服务");
+    assert_eq!(
+        app.reload().await.unwrap(),
+        3,
+        "热重载装载 alpha/beta + 钉选账号的账号直达服务"
+    );
     let st = app.state();
     assert!(st.candidates.contains(&"beta".to_string()), "{:?}", st.candidates);
-    // 旧表被替换：新表里只有 alpha/beta 两个服务
-    assert_eq!(st.states.len(), 2);
+    // 旧表被替换：alpha/beta 两个服务 + 账号直达（两服务都是钉选，账号无非钉选服务）
+    assert_eq!(st.states.len(), 3);
 }
 
 // ---------------------------------------------------------------------------
@@ -1214,4 +1219,190 @@ fn non_pinned_service_name_is_not_advertised() {
     assert!(es.candidates.contains(&"step".to_string()), "钉选服务名仍可发现");
     let (_, msg) = resolve_err(&es, "oc-go");
     assert!(msg.contains("是服务名而不是模型名"), "{msg}");
+}
+
+// ---------------------------------------------------------------------------
+// 账号直达与上游模型列表（聚合单位 = 账号，服务不再是前提）
+// ---------------------------------------------------------------------------
+
+fn acct_entry(id: &str, name: &str) -> o2a_config::Account {
+    o2a_config::Account {
+        id: id.to_string(),
+        name: name.to_string(),
+        api_key: "sk-test".to_string(),
+        openai_url: "http://127.0.0.1:1/v1/chat/completions".to_string(),
+        anthropic_url: String::new(),
+        api: String::new(),
+        quota_source: "auto".to_string(),
+        quota: None,
+    }
+}
+
+/// 账号没服务也参与：上游模型进名字表；跨账号同名 → 歧义 + 账号前缀；
+/// 前缀按「服务发布 → Named / 仅上游 → Passthrough（直达）」分流。
+#[test]
+fn upstream_models_and_account_direct_join_the_name_table() {
+    let a1 = acct_entry("acc-1", "aliyun");
+    let a2 = acct_entry("acc-2", "wb");
+    let svc_b = acct(
+        svc("svc-b", "b-svc", "b-main", false, vec!["shared"], vec![]),
+        "acc-2",
+        "wb",
+    );
+    let services = vec![svc_b.clone()];
+    let directs =
+        crate::entry::account_direct_services(&[a1.clone(), a2.clone()], &services, "");
+    assert_eq!(directs.len(), 1, "acc-1 无服务 → 补直达；acc-2 有非钉选服务 → 不补");
+    let mut states = vec![Arc::new(ServiceState::new(svc_b, None))];
+    for d in directs {
+        states.push(Arc::new(ServiceState::new(d, None)));
+    }
+    let upstream = HashMap::from([
+        ("acc-1".to_string(), vec!["shared".to_string(), "only-a".to_string()]),
+        ("acc-2".to_string(), vec!["m-b".to_string()]),
+    ]);
+    let es = EntryState::build_with(states, vec![a1, a2], upstream, &EntrySettings::default());
+    // 白名单空 = 上游模型全集进候选
+    assert!(es.candidates.contains(&"only-a".to_string()), "{:?}", es.candidates);
+    // 跨账号同名（一个发布、一个仅上游）→ 歧义 + 账号前缀候选
+    let (status, msg) = resolve_err(&es, "shared");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(msg.contains("aliyun/shared"), "{msg}");
+    assert!(msg.contains("wb/shared"), "{msg}");
+    // 仅上游的账号 → Passthrough 到直达服务（states[1]）；发布的账号 → Named
+    let (i, ext) = resolve_ok(&es, "aliyun/shared");
+    assert_eq!((i, ext.as_deref()), (1, Some("shared")));
+    assert!(is_passthrough(&es, "aliyun/shared"));
+    let (i, ext) = resolve_ok(&es, "wb/shared");
+    assert_eq!((i, ext.as_deref()), (0, Some("shared")));
+    assert!(!is_passthrough(&es, "wb/shared"), "服务发布的名走归属服务");
+    // 唯一裸名（仅上游）→ 直达服务
+    let (i, ext) = resolve_ok(&es, "only-a");
+    assert_eq!((i, ext.as_deref()), (1, Some("only-a")));
+    // 直达服务不进服务名表：账号显示名不是服务名
+    assert!(es.service_names.get("aliyun").is_none());
+    assert!(es.service_names.get("b-svc").is_some());
+}
+
+/// 白名单按目标判定：上游名的前缀写法与裸名算同一条目；白名单外的上游名拒绝。
+#[test]
+fn whitelist_gates_upstream_names_by_target() {
+    let a1 = acct_entry("acc-1", "aliyun");
+    let a2 = acct_entry("acc-2", "wb");
+    let svc_b = acct(
+        svc("svc-b", "b-svc", "b-main", false, vec!["shared"], vec![]),
+        "acc-2",
+        "wb",
+    );
+    let services = vec![svc_b.clone()];
+    let directs =
+        crate::entry::account_direct_services(&[a1.clone(), a2.clone()], &services, "");
+    let mut states = vec![Arc::new(ServiceState::new(svc_b, None))];
+    for d in directs {
+        states.push(Arc::new(ServiceState::new(d, None)));
+    }
+    let upstream =
+        HashMap::from([("acc-1".to_string(), vec!["shared".to_string(), "only-a".to_string()])]);
+    let cfg = EntrySettings { models: vec!["shared".to_string()], ..Default::default() };
+    let es = EntryState::build_with(states, vec![a1, a2], upstream, &cfg);
+    // 裸名条目 + 跨账号重名：两种前缀写法算同一条目（各自落到自己的账号）
+    resolve_ok(&es, "aliyun/shared");
+    resolve_ok(&es, "wb/shared");
+    // 白名单外的上游名 → 400
+    let (status, msg) = resolve_err(&es, "only-a");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(msg.contains("entry whitelist"), "{msg}");
+}
+
+/// providers 收窄后，未被选中的账号仍可按 账号名/模型名 调用（收窄前该路径会 panic）。
+#[test]
+fn provider_narrowed_account_prefix_still_resolves() {
+    let cross = vec![
+        acct(svc("svc-a1", "one", "m", false, vec!["m"], vec![]), "acc-1", "aliyun"),
+        acct(svc("svc-a2", "two", "m", false, vec!["m"], vec![]), "acc-2", "wb"),
+    ];
+    let es = entry_state_with(cross, &[("m".to_string(), "aliyun".to_string())], "");
+    let (i, _) = resolve_ok(&es, "m");
+    assert_eq!(i, 0, "裸名归指定提供方");
+    let (i, ext) = resolve_ok(&es, "wb/m");
+    assert_eq!((i, ext.as_deref()), (1, Some("m")));
+    assert!(is_passthrough(&es, "wb/m"), "收窄后按账号前缀兜底转发");
+}
+
+/// 账号直达服务的计价与协议：额度型 quota_source → 订阅不记价；auto → token 计价。
+#[test]
+fn account_direct_service_pricing_follows_quota_source() {
+    let mut sub = acct_entry("acc-9", "zen");
+    sub.quota_source = "opencode-go".to_string();
+    let s = crate::entry::account_direct_service(&sub, "tk");
+    assert_eq!(s.pricing_mode, o2a_config::PricingMode::Subscription);
+    assert_eq!(s.auth_token, "tk");
+    assert!(s.id.starts_with(crate::entry::ACCOUNT_DIRECT_ID_PREFIX));
+    assert!(s.models.is_empty(), "服务级白名单留空，门禁交给 entry.models");
+    let tok = crate::entry::account_direct_service(&acct_entry("acc-1", "ds"), "");
+    assert_eq!(tok.pricing_mode, o2a_config::PricingMode::Token);
+}
+
+/// 上游 /models 拉取：解析 data[].id 去重排序；失败账号缺席（回退服务发布名）。
+#[tokio::test]
+async fn fetch_upstream_names_parses_list_and_fails_soft() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = br#"{"data":[{"id":"b-model"},{"id":"a-model"},{"id":"a-model"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(body);
+        }
+    });
+    let mut ok = acct_entry("acc-1", "ok");
+    ok.openai_url = format!("http://{addr}/v1");
+    let mut bad = acct_entry("acc-2", "bad");
+    bad.openai_url = "http://127.0.0.1:1/v1".to_string();
+    let out = crate::entry::fetch_upstream_names(&[ok, bad]).await;
+    assert_eq!(
+        out.get("acc-1").cloned().unwrap_or_default(),
+        vec!["a-model".to_string(), "b-model".to_string()]
+    );
+    assert!(out.get("acc-2").is_none(), "拉取失败的账号缺席");
+}
+
+/// 账号直达端到端：无服务账号的上游模型经入口转发到账号端点（Anthropic 入站 → OpenAI 上游）。
+#[tokio::test]
+async fn e2e_account_direct_forwards_to_account_endpoint() {
+    let mock = spawn_mock().await;
+    let mut a1 = acct_entry("acc-1", "solo");
+    a1.openai_url = mock.base.clone();
+    let directs = crate::entry::account_direct_services(&[a1.clone()], &[], "");
+    assert_eq!(directs.len(), 1);
+    let states: Vec<_> = directs
+        .into_iter()
+        .map(|d| Arc::new(ServiceState::new(d, None)))
+        .collect();
+    let upstream = HashMap::from([("acc-1".to_string(), vec!["up-model".to_string()])]);
+    let es = Arc::new(EntryState::build_with(
+        states,
+        vec![a1],
+        upstream,
+        &EntrySettings::default(),
+    ));
+    let router = crate::entry::build_router(crate::entry::EntryApp::stateless(es));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let resp = post_entry(port, "/v1/messages", &anthropic_post("up-model"), None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cap = mock.captured.lock().unwrap();
+    assert_eq!(cap.len(), 1, "账号直达转发到上游一次");
+    assert_eq!(cap[0]["model"], "up-model");
 }

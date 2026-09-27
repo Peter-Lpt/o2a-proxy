@@ -407,30 +407,24 @@ export const entryMembers = computed<string[]>(() => {
 
 /**
 /**
- * 重名检测（对齐引擎 EntryState.acct_bare，聚合单位 = 账号）：参与聚合的账号里，
- * 对外名（模型白名单 ∪ 别名键 ∪ 主模型）被 2 个以上账号提供 → 需要指定提供方。
+/**
+ * 重名检测（对齐引擎 EntryState.acct_bare，聚合单位 = 账号）：参与聚合账号的名字集合
+ * （上游模型 ∪ 服务发布对外名）里，同一名字被 2 个以上账号提供 → 需要指定提供方。
  * 同一账号下的服务模型天然不重：owners 按账号去重，同账号多服务同名不算重名。
+ * 上游列表没拉到的账号（见 entryAccountModelsReady）只剩服务发布名参与判定。
  */
 export const entryDuplicates = computed(() => {
-  const members = new Set(entryMembers.value);
-  const byName = new Map<string, any[]>();
-  for (const s of cfg.services || []) {
-    if (!isSvcEnabled(s.enabled)) continue;
-    if (members.size && !members.has(String(s.comment || ""))) continue;
-    for (const n of svcExternalNames(s)) {
+  const byName = new Map<string, { id: string; comment: string }[]>();
+  for (const [id, u] of entryAccountNames.value) {
+    for (const n of u.names) {
       if (!byName.has(n)) byName.set(n, []);
-      byName.get(n)!.push(s);
+      const owners = byName.get(n)!;
+      if (!owners.some((o) => o.id === id)) owners.push({ id, comment: u.comment });
     }
   }
   return [...byName.entries()]
-    .map(([name, ss]) => {
-      const owners: { id: string; comment: string }[] = [];
-      for (const s of ss) {
-        const a = accountOfService(s);
-        if (a && !owners.some((x) => x.id === a.id)) owners.push(a);
-      }
-      return { name, owners };
-    })
+    .sort((a, b) => (a[0] < b[0] ? -1 : 1))
+    .map(([name, owners]) => ({ name, owners }))
     .filter((d) => d.owners.length > 1);
 });
 
@@ -442,26 +436,35 @@ export const entryDupSummary = computed(() => {
 });
 
 /**
- * 服务侧已发布的对外名：名 → 提供账号显示名（同账号多服务同名只记一次，配置顺序
- * 第一个服务为归属）。钉选式服务不在此列（它只以服务名发布）。
+ * 聚合名字口径（对齐引擎 acct_bare，聚合单位 = 账号）：参与账号 → 名字集合 =
+ * 上游模型列表（modelCache）∪ 该账号服务发布的对外名。重名检测、候选与路由表共用
+ * 这一份 —— 账号没服务也算数，只要上游列表拉到了。钉选式服务只以服务名发布
+ * （由 entryPinnedServices 单列），不进账号名字集合。
  */
-const entryPublished = computed<Map<string, string[]>>(() => {
-  const members = new Set(entryMembers.value);
-  const owners = new Map<string, string[]>();
-  for (const s of cfg.services || []) {
-    if (!isSvcEnabled(s.enabled)) continue;
-    const name = String(s.comment || s.id || "").trim();
-    if (!name || (members.size && !members.has(name))) continue;
-    if (s.override_model) continue;
-    const acct = accountOfService(s)?.comment || name;
-    for (const n of svcExternalNames(s)) {
-      const list = owners.get(n) || [];
-      if (!list.includes(acct)) list.push(acct);
-      owners.set(n, list);
-    }
+const entryAccountNames = computed<Map<string, { comment: string; names: Set<string> }>>(() => {
+  const out = new Map<string, { comment: string; names: Set<string> }>();
+  for (const a of entryParticipantAccounts.value) {
+    const id = String(a.id || "").trim();
+    const comment = String(a.name || id).trim();
+    if (!id || !comment) continue;
+    out.set(id, { comment, names: new Set(entryAccountModels.value.get(comment) || []) });
   }
-  return owners;
+  for (const s of cfg.services || []) {
+    if (!isSvcEnabled(s.enabled) || s.override_model) continue;
+    const acc = accountOfService(s);
+    const slot = acc && out.get(acc.id);
+    if (!slot) continue;
+    for (const n of svcExternalNames(s)) slot.names.add(n);
+  }
+  return out;
 });
+
+/** 名字被几个参与账号提供（>1 = 跨账号重名，需用 账号名/模型名 消歧）。 */
+function ownersOf(name: string, table: Map<string, { names: Set<string> }>): number {
+  let n = 0;
+  for (const u of table.values()) if (u.names.has(name)) n++;
+  return n;
+}
 
 /** 参与聚合的账号对象（与引擎 account_in_entry 同口径：entry.accounts 空 = 全部）。 */
 export const entryParticipantAccounts = computed<any[]>(() => {
@@ -502,24 +505,22 @@ export async function fetchEntryAccountModels(): Promise<number> {
 
 /**
  * 聚合可选模型名：参与账号的上游模型列表 ∪ 服务侧对外名。只出模型名、不出服务名；
- * 裸名能解析的用裸名，否则写成 `账号名/模型名`（没发布的名字靠 entry.models
+ * 裸名恒可选；跨账号重名再补 `账号名/模型名` 前缀写法（没发布的名字靠 entry.models
  * 权威声明 + 账号兜底归属转发）。
  */
 export const entryModelChoices = computed<string[]>(() => {
-  const published = entryPublished.value;
+  const table = entryAccountNames.value;
   const out: string[] = [];
   const push = (v: string) => {
     const x = String(v ?? "").trim();
     if (x && !out.includes(x)) out.push(x);
   };
-  for (const a of entryParticipantAccounts.value) {
-    const disp = String(a.name || a.id || "").trim();
-    if (!disp) continue;
-    const names = new Set<string>(entryAccountModels.value.get(disp) || []);
-    for (const [n, accts] of published) if (accts.includes(disp)) names.add(n);
-    for (const n of [...names].sort()) {
-      const accts = published.get(n) || [];
-      push(accts.length <= 1 ? n : `${disp}/${n}`);
+  for (const u of table.values()) {
+    for (const n of [...u.names].sort()) {
+      // 唯一名出裸名；跨账号重名裸名与前缀都可选（裸名条目 = 全账号放行，
+      // 调用时用 账号名/模型名 消歧，或在重名检测里指定提供方后直接用裸名）
+      push(n);
+      if (ownersOf(n, table) > 1) push(`${u.comment}/${n}`);
     }
   }
   return out;
@@ -545,10 +546,11 @@ export const entryNames = computed<string[]>(() => {
     const x = String(v ?? "").trim();
     if (x && !list.includes(x)) list.push(x);
   };
-  for (const [n, accts] of [...entryPublished.value.entries()].sort((a, b) =>
-    a[0] < b[0] ? -1 : 1,
-  )) {
-    if (accts.length > 1) for (const a of accts) push(`${a}/${n}`);
+  const table = entryAccountNames.value;
+  const bare = [...new Set([...table.values()].flatMap((u) => [...u.names]))].sort();
+  for (const n of bare) {
+    const owners = [...table.values()].filter((u) => u.names.has(n));
+    if (owners.length > 1) for (const u of owners) push(`${u.comment}/${n}`);
     else push(n);
   }
   return list;
@@ -557,9 +559,11 @@ export const entryNames = computed<string[]>(() => {
 /** 聚合模型白名单（entry.models；空 = 不限制）。 */
 export const entryWhitelist = computed<string[]>(() => entryCfg.value.models || []);
 
-/** 白名单里无法归属的条目：既不是可选模型名、也不是钉选服务名（账号改名/删除或拼错）。 */
+/** 白名单里无法归属的条目：既不是可选/裸模型名，也不是钉选服务名（账号改名/删除或拼错）。 */
 export const entryStaleWhitelist = computed(() => {
   const ok = new Set([...entryModelChoices.value, ...entryPinnedServices.value]);
+  // 裸名也是合法条目（重名时靠前缀写法 / 提供方指定调用），不算无法归属
+  for (const u of entryAccountNames.value.values()) for (const n of u.names) ok.add(n);
   return entryWhitelist.value.filter((n) => !ok.has(n));
 });
 
