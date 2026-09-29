@@ -25,11 +25,12 @@
             <button class="svc-tab" :class="{ active: selected === '__all__' }" @click="selectAll">
               <span class="dot" :class="{ on: anyRunning, busy: anyBusy }"></span>全部
             </button>
+            <!-- 聚合标签常驻：「未启用」时也要能点进去勾选启用（否则入口开关藏在全局配置里，
+                 新用户根本找不到聚合页） -->
             <button
-              v-if="entryCfg.enabled"
               class="svc-tab svc-entry-tab"
-              :class="{ active: selected === ENTRY_KEY }"
-              :title="'聚合 · :' + entryPortLive + ' · ' + (entryRunning ? '运行中' : '已停止')"
+              :class="{ active: selected === ENTRY_KEY, 'entry-off': !entryCfg.enabled }"
+              :title="'聚合 · :' + entryPortLive + ' · ' + (!entryCfg.enabled ? '未启用' : entryRunning ? '运行中' : '已停止')"
               @click="selectEntry"
             >
               <span class="dot" :class="{ on: entryRunning, busy: entryBusy }"></span>聚合

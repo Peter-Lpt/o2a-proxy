@@ -1004,10 +1004,33 @@ fn get_status_impl(state: &AppState) -> Result<serde_json::Value, String> {
     entry_row["members"] = serde_json::json!(entry_members);
     // 聚合放在服务列表最前：与真实服务同列展示、同受状态条/悬浮窗驱动
     out.insert(0, entry_row);
+    // 账号 id → 显示名：悬浮窗/预览要把记录的 account（id）显示成账号名，
+    // 统计页拿的是配置快照，悬浮窗只有 status，所以这里带上一份轻量映射。
+    let accounts_map: Vec<serde_json::Value> = cfg
+        .get("accounts")
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|a| {
+                    let id = a.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if id.is_empty() {
+                        return None;
+                    }
+                    let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    Some(serde_json::json!({
+                        "id": id,
+                        "name": if name.is_empty() { id } else { name }
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     Ok(serde_json::json!({
         "root": state.root.to_string_lossy().to_string(),
         "statsDir": stats_dir(state).to_string_lossy().to_string(),
         "services": out,
+        // 账号 id → 显示名（悬浮窗实时调用按账号显示；聚合与全部视图共用）
+        "accounts": accounts_map,
         "entry": {
             "enabled": entry_enabled,
             "port": entry_port,

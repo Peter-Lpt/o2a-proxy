@@ -559,6 +559,51 @@ fn sum_by_service(
     out
 }
 
+/// 按账号聚合（「聚合」视图下展示各账号用量/错误；聚合单位 = 账号，
+/// 同一账号下的多个成员服务合并为一行）。记录自带 account id，
+/// 展示名经 config.json 的 accounts 映射解析；缺失 account 的历史/直连记录
+/// 回退到服务名，避免整行被丢掉但看不出归属。
+fn sum_by_account(
+    records: &[Value],
+    aliases: &BTreeMap<String, String>,
+    primary: &str,
+) -> Vec<Value> {
+    let mut map: BTreeMap<String, Agg> = BTreeMap::new();
+    for rec in records {
+        let acc = rec.get("account").and_then(|v| v.as_str()).unwrap_or("");
+        let svc = rec.get("service").and_then(|v| v.as_str()).unwrap_or("");
+        let key = if !acc.is_empty() {
+            acc.to_string()
+        } else if !svc.is_empty() {
+            svc.to_string()
+        } else {
+            primary.to_string()
+        };
+        map.entry(key).or_default().add_record(rec);
+    }
+    let mut out: Vec<Value> = map
+        .into_iter()
+        .map(|(id, agg)| {
+            let mut v = agg.to_json();
+            v["account"] = json!(id);
+            v["accountName"] = json!(aliases.get(&id).cloned().unwrap_or_else(|| id.clone()));
+            v
+        })
+        .collect();
+    // 请求量降序（用得多的一眼可见），同量按名称升序保证稳定
+    out.sort_by(|a, b| {
+        let ra = a["requests"].as_i64().unwrap_or(0);
+        let rb = b["requests"].as_i64().unwrap_or(0);
+        rb.cmp(&ra).then_with(|| {
+            a["accountName"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["accountName"].as_str().unwrap_or(""))
+        })
+    });
+    out
+}
+
 fn aggregate_minutes(
     records: &[Value],
     service: &str,
@@ -896,6 +941,8 @@ fn get_stats_impl(
 
     let by_model = sum_by_model(&range_records, service, service_id, primary);
     let by_service = sum_by_service(&range_records, service, service_id, primary);
+    // 账号级汇总：聚合视图的“按账号”卡；全部视图不用（那边按服务拆）
+    let by_account = sum_by_account(&range_records, &aliases, primary);
     let range_agg = agg_of_records(&range_records);
     let prev_records = collect_records(&by_date, &prev);
     let prev_agg = agg_of_records(&prev_records);
@@ -948,6 +995,7 @@ fn get_stats_impl(
         "series": series,
         "byModel": by_model,
         "byService": by_service,
+        "byAccount": by_account,
         "rangeAgg": range_agg,
         "prevAgg": prev_agg,
     }))
@@ -1633,6 +1681,65 @@ mod tests {
         // 不相关服务过滤不到
         let other = get_stats(&dir.join("cache_stats"), "zzz", "", "zzz", "today", None, None, "", "").unwrap();
         assert_eq!(other["today"]["requests"], 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn by_account_merges_member_services_and_resolves_names() {
+        // 聚合单位 = 账号：同一账号下的多个成员服务合并为一行，
+        // 展示名取 config.json 的 accounts.name；按请求量降序。
+        let dir = std::env::temp_dir().join(format!("o2a_stats_by_account_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("cache_stats")).unwrap();
+
+        let now = chrono::Local::now();
+        let date = now.format("%Y-%m-%d").to_string();
+        let hour = now.format("%H").to_string();
+        let rec = |svc: &str, acc: &str, minute: &str, out_tokens: i64| {
+            json!({
+                "timestamp": format!("{date}T{hour}:{minute}:00"),
+                "service": svc,
+                "account": acc,
+                "via": "entry",
+                "model": "m1",
+                "input_tokens": 100,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": out_tokens,
+                "cost": 0.01
+            })
+        };
+        fs::write(
+            dir.join("cache_stats").join(format!("{date}.jsonl")),
+            format!(
+                "{}\n{}\n{}\n",
+                serde_json::to_string(&rec("svc-a", "acc-1", "10", 50)).unwrap(),
+                serde_json::to_string(&rec("svc-b", "acc-1", "11", 20)).unwrap(),
+                serde_json::to_string(&rec("svc-c", "acc-2", "12", 30)).unwrap()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("config.json"),
+            json!({"accounts": [
+                {"id": "acc-1", "name": "账号A"},
+                {"id": "acc-2", "name": "账号B"}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+
+        let out = get_stats(&dir.join("cache_stats"), "", "", "", "today", None, None, "", "entry").unwrap();
+        let rows = out["byAccount"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "两个账号各一行: {rows:?}");
+        assert_eq!(rows[0]["accountName"], "账号A", "请求量多的账号在前");
+        assert_eq!(rows[0]["requests"], 2, "同账号的两个服务合并");
+        assert_eq!(rows[0]["output"], 70);
+        assert_eq!(rows[1]["accountName"], "账号B");
+        assert_eq!(rows[1]["requests"], 1);
+        // 按服务拆的信息仍在，互不影响
+        assert_eq!(out["byService"].as_array().unwrap().len(), 3);
 
         let _ = fs::remove_dir_all(&dir);
     }

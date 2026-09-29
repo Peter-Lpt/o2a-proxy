@@ -335,13 +335,49 @@ export function setEntryProvider(name: string, accountId: string) {
   else delete entryCfg.value.providers[name];
 }
 
+/** providers 里已无对应重名的条目：只有跨账号重名才需要指定提供方，这些条目不生效。 */
+export const entryUnusedProviders = computed<string[]>(() => {
+  const dups = new Set(entryDuplicates.value.map((d: any) => d.name));
+  return Object.keys(entryCfg.value.providers || {}).filter((n) => !dups.has(n));
+});
+
+/** 一键清理不生效的重名指定（只删 providers 条目，不碰其它配置）。 */
+export function clearUnusedEntryProviders() {
+  const names = entryUnusedProviders.value;
+  if (!names.length) return;
+  for (const n of names) delete entryCfg.value.providers[n];
+  showToast(`已清理 ${names.length} 条不生效的重名指定`, "success");
+}
+
 // ---------- 聚合成员（聚合单位 = 账号；参与哪些账号由聚合页勾选） ----------
 
 /** 聚合页勾选的参与账号（entry.accounts，账号 id；空 = 全部参与）。 */
 export const entryAccountsSelected = computed<string[]>(() => entryCfg.value.accounts || []);
 
 /** 未做任何勾选限制 = 全部账号参与。 */
+/** 未做任何勾选限制 = 全部账号参与。 */
 export const entryAccountAll = computed(() => entryAccountsSelected.value.length === 0);
+
+/** entry.accounts 里已经对不上任何已配置账号的条目（账号被删/改名/拼错）。
+ *  非空时入口一个账号都不满足（选择集非空），会静默变成空聚合——必须显式提醒。 */
+export const entryStaleAccounts = computed<string[]>(() =>
+  entryAccountsSelected.value.filter(
+    (k) => !(cfg.accounts || []).some((a: any) => String(a.id || "") === k || String(a.name || "") === k)
+  )
+);
+
+/** 清理无效勾选项：清完为空 = 回到「全部账号参与」（entry.accounts 留空）。 */
+export function clearStaleEntryAccounts() {
+  const stale = new Set(entryStaleAccounts.value);
+  if (!stale.size) return;
+  entryCfg.value.accounts = entryAccountsSelected.value.filter((k) => !stale.has(k));
+  showToast(
+    entryCfg.value.accounts.length
+      ? `已移除 ${stale.size} 个无效账号条目`
+      : `已移除 ${stale.size} 个无效条目：未勾选任何账号 = 全部账号参与`,
+    "success"
+  );
+}
 
 /** 账号勾选面板数据源：id / 显示名 / 该账号下 enabled 服务数 / 当前是否参与。 */
 export const entryAccountChoices = computed(() => {
@@ -352,7 +388,9 @@ export const entryAccountChoices = computed(() => {
     const services = (cfg.services || []).filter(
       (s: any) => String(s.account || "") === id && isSvcEnabled(s.enabled),
     ).length;
-    return { id, name, services, on: entryAccountAll.value || sel.includes(id) };
+    // 匹配口径与引擎一致：id 或显示名都算勾选（手写 config 用显示名时不至于界面骗人）
+    const on = entryAccountAll.value || sel.includes(id) || (!!name && sel.includes(name));
+    return { id, name, services, on };
   });
 });
 
@@ -377,6 +415,8 @@ export function toggleEntryAccount(id: string, on: boolean) {
   if (on) next.add(id);
   else next.delete(id);
   e.accounts = [...next];
+  // 取消到空 = 「全部账号参与」：反直觉，明确告知一下（否则看起来像“没选任何账号”）
+  if (!e.accounts.length) showToast("未勾选任何账号 = 全部账号参与（entry.accounts 留空）", "info");
 }
 
 /** 参与聚合的账号显示名（来自桌面端 status，回退配置 + entry.accounts 勾选）。 */
@@ -606,26 +646,76 @@ function mergeAggs(rows: any[]): any {
   };
 }
 
-/** 拉取聚合概览：只取 via=entry 的记录 → 按参与账号的服务分列 → 合并总计。 */
+/** 拉取聚合概览：只取 via=entry 的记录 → 按账号汇总（后端 byAccount）→ 合并总计。
+ *  账号口径能盖住“参与但没有服务”的账号（引擎合成的账号直达流量），
+ *  旧后端不给 byAccount 时回退按参与服务行汇总，保证概览不空白。
+ */
 export async function loadEntryOverview() {
-  const names = new Set(entryMembers.value);
-  if (!names.size) {
-    entryOverview.rows = [];
-    entryOverview.total = {};
-    return;
-  }
   entryOverview.error = "";
   try {
     const st = await api.getStats("", range.value, undefined, undefined, undefined, "entry");
-    const rows = (st?.byService || [])
-      .filter((r: any) => names.has(String(r.service || "")))
-      .sort((a: any, b: any) => Number(b.requests || 0) - Number(a.requests || 0));
+    const byAccount: any[] = Array.isArray(st?.byAccount) ? st.byAccount : [];
+    const rows = byAccount.length
+      ? byAccount
+          .map((r: any) => ({
+            ...r,
+            accountName: String(r.accountName || accountById(String(r.account || ""))?.name || r.account || ""),
+          }))
+          .sort((a: any, b: any) => Number(b.requests || 0) - Number(a.requests || 0))
+      : (st?.byService || [])
+          .filter((r: any) => new Set(entryMembers.value).has(String(r.service || "")))
+          .sort((a: any, b: any) => Number(b.requests || 0) - Number(a.requests || 0));
     entryOverview.rows = rows;
-    entryOverview.total = mergeAggs(rows);
+    entryOverview.total = rows.length ? mergeAggs(rows) : {};
   } catch (e: any) {
+    entryOverview.rows = [];
+    entryOverview.total = {};
     entryOverview.error = String(e);
   }
 }
+
+/**
+ * 聚合账号卡的数据源：参与账号 → 该账号下的 enabled 服务（名/端口/运行态）+ 账号级用量。
+ * 没有 enabled 服务的账号标 `direct`：引擎为它合成账号直达服务（账号端点 + 密钥直转），
+ * 所以它也会有真实流量（以前按服务列会整个看不到）。
+ */
+export const entryAccountGroups = computed(() => {
+  const statOf = new Map<string, any>();
+  for (const r of entryOverview.rows || []) {
+    for (const k of [String(r.account || ""), String(r.accountName || "")]) if (k) statOf.set(k, r);
+  }
+  const statusOf = new Map<string, any>();
+  for (const s of status.services || []) statusOf.set(String(s.name || ""), s);
+  return entryParticipantAccounts.value.map((a: any) => {
+    const id = String(a.id || "").trim();
+    const name = String(a.name || id).trim();
+    const stat = statOf.get(id) || statOf.get(name);
+    const services = (cfg.services || [])
+      .filter((s: any) => String(s.account || "") === id && isSvcEnabled(s.enabled))
+      .map((s: any) => {
+        const n = String(s.comment || s.id || "");
+        const st = statusOf.get(n) || {};
+        return {
+          name: n,
+          port: st.port ?? s.listen_address ?? "?",
+          model: st.model || s.model || "",
+          running: !!st.running,
+          busy: !!st.task?.active,
+        };
+      });
+    return {
+      id,
+      name,
+      services,
+      direct: services.length === 0,
+      requests: Number(stat?.requests || 0),
+      errors: Number(stat?.errors || 0),
+      hitRate: Number(stat?.hitRate || 0),
+      tokens: Number(stat?.input || 0) + Number(stat?.read || 0) + Number(stat?.output || 0),
+      cost: Number(stat?.cost || 0),
+    };
+  });
+});
 
 // ---------- 聚合运行态与顶栏启停 ----------
 export const entryBusy = computed(() => !!status.entry?.task?.active);
@@ -643,7 +733,9 @@ export async function toggleEntryRun() {
     return;
   }
   if (!entryCfg.value.enabled) {
-    showToast("聚合未启用：请到「配置」页全局配置中启用", "error");
+    showToast("聚合未启用：已在聚合配置页勾选启用", "error");
+    // 同时切到聚合页本身（只切 page 会落到当前服务的配置页，看不到入口开关）
+    selected.value = "__entry__";
     page.value = "config";
     return;
   }

@@ -6,7 +6,7 @@
 import { computed, reactive, ref } from "vue";
 import { api } from "../api";
 import { ALL, cfg, selected } from "./config";
-import { activeSvc } from "./services";
+import { activeSvc, entryParticipantAccounts } from "./services";
 
 export const stats = reactive<any>({});
 // 统计查询用显示名（comment）而不是内存里的 id：
@@ -137,13 +137,24 @@ function isSubscriptionSvc(s: any): boolean {
   if (p === "none") return true;
   return !!p && typeof p === "object" && p.mode === "subscription";
 }
+/** 聚合选中时把服务收窄到「参与账号」下的服务（聚合单位 = 账号）；其余视图原样返回。
+ *  否则聚合视图会展示未参与账号的额度，与「聚合只聚参与账号」自相矛盾。 */
+function scopedServices(svcs: any[]): any[] {
+  if (selected.value !== "__entry__") return svcs;
+  const keys = new Set<string>();
+  for (const a of entryParticipantAccounts.value as any[]) {
+    keys.add(String(a.id || ""));
+    keys.add(String(a.name || ""));
+  }
+  return svcs.filter((s) => keys.has(String(s.account || "")));
+}
 export const quotaVisible = computed(() => {
-  const svcs = (cfg.services || []) as any[];
+  const svcs = scopedServices((cfg.services || []) as any[]);
   if (isAllScope(selected.value)) return svcs.some(isSubscriptionSvc);
   return isSubscriptionSvc(activeSvc.value);
 });
 export const quotaSnapshot = ref<any>(null);
-// 全部视图下所有订阅账号的额度快照（“一个位置”集中展示）
+// 全部/聚合视图下所有订阅账号的额度快照（“一个位置”集中展示；聚合视图只看参与账号）
 export const quotaSnapshots = ref<any[]>([]);
 
 function accountName(id: string): string {
@@ -154,7 +165,7 @@ function accountName(id: string): string {
 export async function loadQuota(force = false) {
   if (isAllScope(selected.value)) {
     const accs = Array.from(
-      new Set((cfg.services || [])
+      new Set(scopedServices((cfg.services || []) as any[])
         .filter(isSubscriptionSvc)
         .map((s: any) => s.account)
         .filter(Boolean))

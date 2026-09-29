@@ -40,7 +40,7 @@
         <div v-if="!liveFeed.length" class="empty">等待请求…</div>
         <div v-for="(r, i) in liveFeed" :key="r.key" class="row" :class="{ flash: i === 0, err: r.isErr }">
           <span class="t">{{ r.time }}</span>
-          <span v-if="r.service" class="svc">{{ r.service }}</span>
+          <span v-if="r.label" class="svc">{{ r.label }}</span>
           <span v-if="r.isErr" class="err-lbl" :title="r.err">{{ r.err }}</span>
           <span v-else class="k">↑{{ fmtNum(r.total) }} · 读{{ fmtNum(r.cacheRead) }} · ↓{{ fmtNum(r.output) }}<span v-if="r.speed > 0" class="spd" :title="'输出 ' + r.speed + ' tok/s'">·{{ fmtSpeed(r.speed) }}</span></span>
           <span class="h" :class="r.hitCls">{{ r.hitPct }}%</span>
@@ -117,7 +117,18 @@ watch(selValue, async (v) => {
 });
 // 聚合（统一入口）作为可观测目标：记录按真实服务记账，观测量 = 参与聚合的服务合集
 const ENTRY_NAME = "聚合";
-const entryMembers = computed<string[]>(() => status.value.entry?.members || []);
+// 账号 id → 显示名（status 里带一份轻量映射；id→name → 回退原值）
+const accountMap = computed(() => {
+  const m = new Map<string, string>();
+  for (const a of status.value.accounts || []) m.set(String(a.id || ""), String(a.name || a.id || ""));
+  return m;
+});
+function acctName(id: unknown): string {
+  const k = String(id || "");
+  return k ? accountMap.value.get(k) || k : "";
+}
+/** 行首标签：全部/聚合看账号（聚合单位=账号），单服务视图看服务名。 */
+const labelIsAccount = computed(() => !floatService.value || floatService.value === ENTRY_NAME);
 const floatOptions = computed(() => {
   const entry = (status.value.services || []).find((s: any) => s.isEntry);
   return [
@@ -266,7 +277,7 @@ const liveFeed = computed(() =>
     return {
       key: `${ts}_${r.service}_${r.input_tokens}_${r.cache_read_tokens}_${r.cache_write_tokens}_${r.output_tokens}_${r.duration_ms}_${r.error || ""}`,
       time: ts.slice(11, 19),
-      service: r.service || "",
+      label: labelIsAccount.value ? acctName(r.account) || r.service || "" : r.service || "",
       total:
         Number(r.input_tokens || 0) +
         Number(r.cache_read_tokens || 0) +
@@ -288,10 +299,10 @@ async function refresh() {
   try {
     status.value = await api.getStatus();
     if (floatService.value === ENTRY_NAME) {
-      // 聚合视图：全量最近记录 → 只保留参与聚合的服务
+      // 聚合视图：全量最近记录 → 记录层 via=entry 就是「经入口转发」的权威标志。
+      // （以前按参与服务名过滤，会把「参与但没有服务」的账号直达流量整块漏掉）
       const d = await api.getLive("");
-      const names = new Set(entryMembers.value);
-      records.value = (d?.records || []).filter((r: any) => names.has(String(r.service || "")));
+      records.value = (d?.records || []).filter((r: any) => r.via === "entry");
     } else {
       const d = await api.getLive(floatService.value);
       records.value = d?.records || [];

@@ -4,7 +4,8 @@
       <div class="card form-card">
         <div class="fc-h">聚合
         </div>
-        <div class="model-hint">聚合在「配置 · 全局」中启用；此处设置监听与凭证。</div>
+        <div class="model-hint">聚合单位是<b>账号</b>：启用开关、参与账号、模型白名单都在本页；此处设置监听与凭证。</div>
+        <label class="inline"><input v-model="entryCfg.enabled" type="checkbox" /><span>启用聚合（统一入口）<span class="fc-sub">（关闭后不占用入口端口）</span></span></label>
         <label class="inline"><input v-model="entryCfg.listen" type="checkbox" /><span>随应用自动监听端口（关闭则需手动启动）</span></label>
         <div class="grid2">
           <label>监听端口 port <input v-model.number="entryCfg.port" type="number" min="1" max="65535" /></label>
@@ -13,9 +14,10 @@
           </label>
         </div>
         <div class="field-row card-actions">
-          <button v-if="!entryRunning" type="button" class="btn btn-sm btn-primary" :disabled="!entryCfg.enabled" @click="startEntry">启动监听</button>
+          <button v-if="!entryRunning" type="button" class="btn btn-sm btn-primary" :disabled="!entryCfg.enabled" :title="entryCfg.enabled ? '' : '先勾选上方「启用聚合」'" @click="startEntry">启动监听</button>
           <button v-else type="button" class="btn btn-sm" @click="stopEntry">停止监听</button>
           <button type="submit" class="btn btn-sm" :class="{ attn: dirty }">保存配置</button>
+          <span v-if="!entryCfg.enabled" class="fc-sub">未启用：勾选「启用聚合」后保存，再启动监听（保存会自动热加载）</span>
         </div>
         <div class="model-hint">
           聚合单位是<b>账号</b>：参与哪些账号在下方「聚合账号」里勾选（不勾 = 全部参与）。
@@ -73,9 +75,20 @@
             <span class="ov-k">聚合账号</span><b>{{ entryAccounts.length }}</b>
             <span class="ov-sub">{{ entryAccounts.join(" · ") || "无账号" }} · 服务 {{ entryMembers.length }} 个（运行中 {{ runningMembers }}）</span>
           </div>
+          <div v-if="entryStaleAccounts.length" class="ov-row">
+            <span class="ov-k">无效账号</span><b class="ov-warn">{{ entryStaleAccounts.length }}</b>
+            <span class="ov-sub">{{ entryStaleAccounts.join(" · ") }}——已不在账号列表，只会把聚合卡空
+              <button type="button" class="btn btn-sm" @click="clearStaleEntryAccounts">清理</button>
+            </span>
+          </div>
           <div class="ov-row">
             <span class="ov-k">路由表</span><b>{{ entryNameCount }}</b>
-            <span class="ov-sub">对外名 · 白名单 {{ entryWhitelist.length || "不限" }} · 重名 {{ entryDupSummary.total }} 处（待指定 {{ entryDupSummary.pending }}）</span>
+            <span class="ov-sub">对外名 · 白名单 {{ entryWhitelist.length || "不限" }} · 重名 {{ entryDupSummary.total }} 处（待指定 {{ entryDupSummary.pending }}）
+              <template v-if="!entryAccountModelsReady">
+                <span class="ov-warn">上游模型列表未拉取，数字偏小</span>
+                <button type="button" class="icon-btn" :class="{ spinning: modelRefreshing }" title="从参与账号拉取模型列表" @click="reloadAccountModels"><Icon name="refresh" :size="11" /></button>
+              </template>
+            </span>
           </div>
           <div class="ov-row">
             <span class="ov-k">请求</span><b>{{ fmtN(ov.requests) }}</b>
@@ -95,7 +108,7 @@
 
       <div class="card form-card">
         <div class="fc-h">聚合账号
-          <span class="fc-sub">{{ memberGroups.length }} 个账号 · 记账仍按真实服务</span>
+          <span class="fc-sub">{{ accountGroups.length }} 个账号 · 引擎按账号路由、按真实服务记账</span>
         </div>
         <label class="inline">
           <input
@@ -118,13 +131,18 @@
           <p v-if="!entryAccountChoices.length" class="hint">尚未配置账号，先到「配置」页添加服务。</p>
           <p v-else-if="entryAccountAll" class="hint">需只聚合部分账号：先取消上方「全部账号参与」。</p>
         </div>
-        <div v-for="g in memberGroups" :key="g.account" class="acct-group">
+        <!-- 每个账号一行：账号级用量 + 它名下的服务（没服务 = 引擎合成的账号直达） -->
+        <div v-for="g in accountGroups" :key="g.id || g.name" class="acct-group">
           <div class="acct-h">
-            <span class="dot" :class="{ on: g.running, busy: g.busy }"></span>{{ g.account }}
-            <span class="fc-sub">{{ g.services.length }} 个服务 · {{ fmtN(g.requests) }} 次 · 命中 {{ fmtPct(g.hitRate) }}</span>
+            <span class="dot" :class="{ on: g.services.some((m: any) => m.running), busy: g.services.some((m: any) => m.busy) }"></span>{{ g.name }}
+            <span class="fc-sub">
+              <template v-if="g.direct">账号直达（无独立服务）</template>
+              <template v-else>{{ g.services.map((m: any) => m.name + ":" + m.port).join(" · ") }}</template>
+              · {{ fmtN(g.requests) }} 次 · 命中 {{ fmtPct(g.hitRate) }} · {{ fmtN(g.tokens) }} tok
+            </span>
           </div>
         </div>
-        <p v-if="!memberGroups.length" class="hint">尚无参与聚合的账号，先到「配置」页添加服务。</p>
+        <p v-if="!accountGroups.length" class="hint">尚无参与聚合的账号。</p>
       </div>
 
       <!-- 模型白名单与主模型（语义对齐单层服务的 models / model / override_model） -->
@@ -196,6 +214,12 @@
         <div class="fc-h">重名检测
           <span class="fc-sub">跨账号才会撞名：{{ entryDupSummary.total }} 处 · 已指定 {{ entryDupSummary.fixed }} · 待处理 {{ entryDupSummary.pending }}</span>
         </div>
+        <!-- providers 里已无对应重名的条目：不生效，且此时下面的重名列表可能是空的，
+             所以提示放在 template 外面，否则永远不会显示 -->
+        <p v-if="entryUnusedProviders.length" class="model-hint err">
+          providers 里有 {{ entryUnusedProviders.length }} 条指定已无对应重名（不生效）：{{ entryUnusedProviders.join(" · ") }}
+          <button type="button" class="btn btn-sm" @click="clearUnusedEntryProviders">清理</button>
+        </p>
         <template v-if="entryDuplicates.length">
           <div class="field-row dup-filter">
             <input v-model="dupQuery" type="text" class="dup-search" placeholder="筛选模型名或账号名…" spellcheck="false" />
@@ -268,12 +292,18 @@
 // 实时调用只在悬浮窗看，这里不放。
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { api } from "../api";
-import { cfg, dirty, isSvcEnabled, status } from "../stores/config";
+import { cfg, dirty } from "../stores/config";
 import { rangeLabel } from "../stores/stats";
 import {
   entryAccounts,
   entryAccountAll,
   entryAccountChoices,
+  // 账号级分组（含「没有服务」的账号直达行）与无效勾选清理
+  entryAccountGroups as accountGroups,
+  entryStaleAccounts,
+  clearStaleEntryAccounts,
+  entryUnusedProviders,
+  clearUnusedEntryProviders,
   entryBusy,
   entryCfg,
   entryDupSummary,
@@ -343,68 +373,10 @@ async function copyText(text: string, label: string) {
   }
 }
 
-// ---------- 成员运行态（按账号分组） ----------
-const statusRow = (name: string) =>
-  (status.services || []).find((s: any) => !s.isEntry && String(s.name) === name) || {};
-
-const memberGroups = computed(() => {
-  const byId = new Map<string, string>();
-  for (const a of cfg.accounts || []) {
-    if (a?.id) byId.set(String(a.id), String(a.name || a.id));
-  }
-  const statOf = new Map<string, any>();
-  for (const r of entryOverview.rows || []) statOf.set(String(r.service || ""), r);
-  const accOfService = (svc: any) =>
-    byId.get(String(svc.account || "")) || String(svc.account || "") || "(未归属账号)";
-
-  const groups: { account: string; services: any[] }[] = [];
-  const idx = new Map<string, number>();
-  for (const svc of cfg.services || []) {
-    if (!isSvcEnabled(svc.enabled)) continue;
-    const name = String(svc.comment || svc.id || "");
-    if (!name || !entryMembers.value.includes(name)) continue;
-    const acc = accOfService(svc);
-    if (!idx.has(acc)) {
-      idx.set(acc, groups.length);
-      groups.push({ account: acc, services: [] });
-    }
-    const st = statusRow(name);
-    const stat = statOf.get(name) || {};
-    groups[idx.get(acc)!].services.push({
-      name,
-      port: st.port ?? svc.listen_address ?? "?",
-      model: st.model || svc.model || "",
-      mode: st.mode || "",
-      running: !!st.running,
-      busy: !!st.task?.active,
-      active: Number(st.task?.active_streams || 0),
-      requests: stat.requests || 0,
-      errors: stat.errors || 0,
-      hitRate: stat.hitRate || 0,
-    });
-  }
-  return groups.map((g) => {
-    const sum = g.services.reduce(
-      (a, m) => ({
-        requests: a.requests + Number(m.requests || 0),
-        read: a.read + Number(statOf.get(m.name)?.read || 0),
-        input: a.input + Number(statOf.get(m.name)?.input || 0),
-      }),
-      { requests: 0, read: 0, input: 0 }
-    );
-    return {
-      ...g,
-      running: g.services.some((m) => m.running),
-      busy: g.services.some((m) => m.busy),
-      requests: sum.requests,
-      hitRate: sum.read + sum.input > 0 ? sum.read / (sum.read + sum.input) : 0,
-    };
-  });
-});
+// ---------- 成员运行态（按账号分组，store 里统一算） ----------
 const runningMembers = computed(() =>
-  memberGroups.value.reduce((n, g) => n + g.services.filter((m: any) => m.running).length, 0)
+  accountGroups.value.reduce((n: number, g: any) => n + g.services.filter((m: any) => m.running).length, 0)
 );
-
 // ---------- 页内轮询（打开即刷新，离开即停） ----------
 const loading = ref(false);
 let timer: number | undefined;
@@ -542,6 +514,12 @@ const fmt2 = (v: any) => Number(v || 0).toFixed(2);
   font-size: 11.5px;
   font-weight: 400;
   color: var(--text);
+}
+/* 概览里的警告色（无效账号 / 上游列表未拉取）：不抢眼但不能看不见 */
+.ov-warn {
+  color: var(--amber, #d97706);
+  font-weight: 600;
+  margin: 0 4px;
 }
 .ep-url {
   display: block;

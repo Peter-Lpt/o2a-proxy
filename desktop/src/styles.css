@@ -273,6 +273,11 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   font-size: 11.5px; color: var(--muted); white-space: nowrap;
   transition: all 0.15s;
 }
+/* 未启用的聚合标签：可见可点（点进去才能启用），但视觉上弱化 */
+.svc-tab.entry-off:not(.active) {
+  opacity: 0.55;
+  border-style: dashed;
+}
 .svc-tab:hover { color: var(--text); border-color: var(--border); }
 .svc-tab.active {
   color: var(--text);

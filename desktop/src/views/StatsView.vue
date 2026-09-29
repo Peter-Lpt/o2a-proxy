@@ -178,31 +178,52 @@
           <div class="empty-tip">还没有按模型的统计数据，代理跑起来后这里会展示各模型的用量。</div>
         </div>
 
-        <div v-if="isAllScope(selected) && serviceStats.length" class="card svc-stats-card">
-          <div class="fc-h"><span>{{ rangeLabel }}按服务</span><span class="model-stats-total">共 {{ fmtNum(serviceTotal) }} 次</span></div>
-          <div class="model-stats-list">
-            <div v-if="entryStatRow" class="ms-row entry-row" :title="'聚合端口 · 只统计经入口转发的请求（via=entry）'">
-              <span class="m svc">聚合<span class="svc-port">:{{ entryStatRow.port }}</span></span>
-              <span class="n">{{ fmtNum(entryStatRow.requests) }} 次</span>
-              <span class="n">{{ fmtNum(entryStatRow.errors) }} 错</span>
-              <span class="n">{{ fmtNum(entryStatRow.input + entryStatRow.read + entryStatRow.output) }} tok</span>
-              <span class="n meta-sm">命中 {{ fmtPct(entryStatRow.hitRate) }}</span>
-              <span v-if="entryStatRow.avgDurationMs" class="n meta-sm">{{ fmtMs(entryStatRow.avgDurationMs) }}</span>
-              <span v-if="showCost" class="c">¥{{ fmtCost(entryStatRow.cost) }}</span>
-            </div>
-            <div v-for="s in serviceStats" :key="s.service" class="ms-row">
-              <span class="m svc" :title="s.service">{{ s.service }}<span class="svc-port" :title="'监听端口'">:{{ svcPort(s.service) }}</span></span>
-              <span class="n" :title="`${fmtNum(s.requests)} 次请求`">{{ fmtNum(s.requests) }} 次</span>
-              <span class="n" :title="`错误 ${fmtNum(s.errors)} 次`">{{ fmtNum(s.errors) }} 错</span>
-              <span class="n" :title="`${fmtNum(s.input + s.read + s.output)} tok（输入+缓存读+输出）`">{{ fmtNum(s.input + s.read + s.output) }} tok</span>
-              <span v-if="s.avgDurationMs" class="n meta-sm" :title="`平均耗时 ${fmtMs(s.avgDurationMs)}`">{{ fmtMs(s.avgDurationMs) }}</span>
-              <span v-if="showCost" class="c" :title="`费用 ¥${fmtCost(s.cost)}`">¥{{ fmtCost(s.cost) }}</span>
-            </div>
+        <div v-if="isAllScope(selected) && breakdownRows.length" class="card svc-stats-card">
+          <div class="fc-h">
+            <span>{{ rangeLabel }}{{ accountMode ? "按账号" : "按服务" }}</span>
+            <span class="model-stats-total">共 {{ fmtNum(breakdownTotal) }} 次</span>
           </div>
-          <p class="hint">「全部」视图下按服务拆分用量与错误，便于多服务排查。</p>
+          <div class="model-stats-list">
+            <!-- 聚合视图：聚合单位是账号，同一账号下的多个成员服务合并为一行 -->
+            <template v-if="accountMode">
+              <div v-for="a in accountStats" :key="a.account" class="ms-row">
+                <span class="m svc" :title="a.accountName">{{ a.accountName }}</span>
+                <span class="n" :title="`${fmtNum(a.requests)} 次请求`">{{ fmtNum(a.requests) }} 次</span>
+                <span class="n" :title="`错误 ${fmtNum(a.errors)} 次`">{{ fmtNum(a.errors) }} 错</span>
+                <span class="n" :title="`${fmtNum(a.input + a.read + a.output)} tok（输入+缓存读+输出）`">{{ fmtNum(a.input + a.read + a.output) }} tok</span>
+                <span class="n meta-sm" :title="`命中率 ${fmtPct(a.hitRate)}`">命中 {{ fmtPct(a.hitRate) }}</span>
+                <span v-if="a.avgDurationMs" class="n meta-sm" :title="`平均耗时 ${fmtMs(a.avgDurationMs)}`">{{ fmtMs(a.avgDurationMs) }}</span>
+                <span v-if="showCost" class="c" :title="`费用 ¥${fmtCost(a.cost)}`">¥{{ fmtCost(a.cost) }}</span>
+              </div>
+            </template>
+            <template v-else>
+              <div v-if="entryStatRow" class="ms-row entry-row" :title="'聚合端口 · 只统计经入口转发的请求（via=entry）'">
+                <span class="m svc">聚合<span class="svc-port">:{{ entryStatRow.port }}</span></span>
+                <span class="n">{{ fmtNum(entryStatRow.requests) }} 次</span>
+                <span class="n">{{ fmtNum(entryStatRow.errors) }} 错</span>
+                <span class="n">{{ fmtNum(entryStatRow.input + entryStatRow.read + entryStatRow.output) }} tok</span>
+                <span class="n meta-sm">命中 {{ fmtPct(entryStatRow.hitRate) }}</span>
+                <span v-if="entryStatRow.avgDurationMs" class="n meta-sm">{{ fmtMs(entryStatRow.avgDurationMs) }}</span>
+                <span v-if="showCost" class="c">¥{{ fmtCost(entryStatRow.cost) }}</span>
+              </div>
+              <div v-for="s in serviceStats" :key="s.service" class="ms-row">
+                <!-- 账号直达（参与账号没有独立服务）在 byService 里是一条名字等于账号名的伪服务，
+                     没有监听端口，别显示成 ":?" -->
+                <span class="m svc" :title="s.service">{{ s.service }}<template v-if="svcKnown(s.service)"><span class="svc-port" :title="'监听端口'">:{{ svcPort(s.service) }}</span></template><span v-else class="svc-port" title="账号直达：没有独立监听端口，经聚合入口直转">·账号直达</span></span>
+                <span class="n" :title="`${fmtNum(s.requests)} 次请求`">{{ fmtNum(s.requests) }} 次</span>
+                <span class="n" :title="`错误 ${fmtNum(s.errors)} 次`">{{ fmtNum(s.errors) }} 错</span>
+                <span class="n" :title="`${fmtNum(s.input + s.read + s.output)} tok（输入+缓存读+输出）`">{{ fmtNum(s.input + s.read + s.output) }} tok</span>
+                <span v-if="s.avgDurationMs" class="n meta-sm" :title="`平均耗时 ${fmtMs(s.avgDurationMs)}`">{{ fmtMs(s.avgDurationMs) }}</span>
+                <span v-if="showCost" class="c" :title="`费用 ¥${fmtCost(s.cost)}`">¥{{ fmtCost(s.cost) }}</span>
+              </div>
+            </template>
+          </div>
+          <p class="hint">{{ accountMode ? "「聚合」视图下按账号拆分用量与错误，同一账号的多个服务已合并。" : "「全部」视图下按服务拆分用量与错误，便于多服务排查。" }}</p>
         </div>
 
-        <div v-if="anyRunning" class="card live-card">
+        <!-- 有当天记录就显示（停机后历史仍可看）；在跑但还没请求时显示占位，
+             不依赖 status.services 里那条聚合伪服务行（旧后端可能没有） -->
+        <div v-if="liveFeed.length || anyRunning || entryRunning" class="card live-card">
           <div class="live-head">
             <span class="live-title"><span class="live-dot"></span>实时调用</span>
             <span>{{ liveSum }}</span>
@@ -211,7 +232,7 @@
           <div class="live-feed">
             <div v-for="r in liveFeed" :key="r.key" class="lf-row" :class="{ err: r.isErr }">
               <span class="t">{{ r.time }}</span>
-              <span v-if="r.service" class="svc">{{ r.service }}</span>
+              <span v-if="r.label" class="svc">{{ r.label }}</span>
               <span v-if="r.isErr" class="err-lbl">
                 <Icon name="alert" :size="10" />{{ r.err }}
               </span>
@@ -234,7 +255,7 @@ import { computed, ref } from "vue";
 import { fmtCost, fmtNum, fmtPct } from "../api";
 import { hitTier, todayLiveRecords } from "../format";
 import { cfg, selected } from "../stores/config";
-import { anyRunning, entryPortLive, serviceList } from "../stores/services";
+import { anyRunning, entryRunning, entryPortLive, serviceList } from "../stores/services";
 import { status } from "../stores/config";
 import {
   calOpen,
@@ -396,10 +417,18 @@ const modelStats = computed(() => {
   return (arr as any[]).filter((m: any) => !modelFilter.value || m.model === modelFilter.value);
 });
 
-// 多服务“全部”视图：按服务汇总（后端 byService）
+// 「全部」视图：按服务汇总（后端 byService）；「聚合」视图：聚合单位是账号
+// （后端 byAccount，名称已按 config.json 的 accounts 解析好）。
 const serviceStats = computed(() => stats.byService || []);
-const serviceTotal = computed(() =>
-  (serviceStats.value as any[]).reduce((a: number, s: any) => a + Number(s.requests || 0), 0)
+const accountStats = computed(() => stats.byAccount || []);
+const entryScope = computed(() => selected.value === "__entry__");
+// 账号口径只在后端确实给了 byAccount 时生效：半升级（新前端 + 旧后端）下
+// 退回按服务，不能让整张卡片凭空消失。
+const accountMode = computed(() => entryScope.value && accountStats.value.length > 0);
+// 卡片取哪一份明细：聚合看账号、全部看服务
+const breakdownRows = computed(() => (accountMode.value ? accountStats.value : serviceStats.value));
+const breakdownTotal = computed(() =>
+  (breakdownRows.value as any[]).reduce((a: number, s: any) => a + Number(s.requests || 0), 0)
 );
 
 // 服务名 → 监听端口（配置里的 listen_address；聚合行用 status 的入口端口）
@@ -408,6 +437,22 @@ function svcPort(name: string): number | string {
   if (s) return s.listen_address ?? "?";
   const st = (status.services || []).find((x: any) => String(x.name) === String(name));
   return st?.port ?? "?";
+}
+
+/** 名字是不是真实配置的服务：账号直达流量在 byService 里也是一条「服务」，
+ *  但它没有监听端口（引擎进程内合成，不绑端口）。 */
+function svcKnown(name: string): boolean {
+  const n = String(name || "");
+  if ((serviceList.value as any[]).some((x) => String(x.comment || "") === n)) return true;
+  return (status.services || []).some((x: any) => !x.isEntry && String(x.name || "") === n);
+}
+
+// 账号 id → 显示名（config 里查不到就用 id 兜底；unknown 交给调用方回退服务名）
+function accountLabel(id: unknown): string {
+  const key = String(id || "");
+  if (!key) return "";
+  const acc = (cfg.accounts || []).find((a: any) => String(a.id) === key);
+  return acc?.name || acc?.id || key;
 }
 
 // 聚合行：只统计经入口端口转发的请求（via=entry），与成员服务的直连流量无关；
@@ -498,7 +543,9 @@ const liveFeed = computed(() => {
     return {
       key: `${r.timestamp}_${r.service}_${r.input_tokens}_${r.cache_read_tokens}_${r.cache_write_tokens}_${r.output_tokens}_${r.duration_ms}_${r.error || ""}`,
       time: String(r.timestamp || "").slice(11, 19),
-      service: r.service || "",
+      // 行首标签按账号（全部 / 聚合：记录自带 account id 解析成账号名；
+      // 单服务视图才显示服务名，那里两者一一对应）
+      label: isAllScope(selected.value) ? accountLabel(r.account) || r.service || "" : r.service || "",
       total:
         Number(r.input_tokens || 0) +
         Number(r.cache_read_tokens || 0) +
