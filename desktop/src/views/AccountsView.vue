@@ -52,7 +52,7 @@
       <button type="button" class="btn btn-primary" @click="addAccount"><Icon name="plus" :size="12" /> 新建账号</button>
       <button type="button" class="btn btn-primary" @click="$emit('save')">保存配置</button>
     </div>
-    <p class="hint">账号 = 一个 API Key + 最多两个端点（OpenAI / Anthropic，同 Key）。类型自动推导：双端点即双协议，两端点都能服务对应客户端；只有一个端点则另一类客户端走转换（Claude→OpenAI）。</p>
+    <p class="hint">账号 = 一个 API Key + 最多两个端点；类型自动推导，单端点时另一类客户端走转换。</p>
   </div>
 </template>
 

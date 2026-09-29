@@ -156,7 +156,7 @@
             <button class="chart-reset" title="复位缩放与平移" @click="chartResetKey++"><Icon name="refresh" :size="10" /> 复位</button>
           </div>
           <LineChart :labels="chartLabels" :input="chartInput" :read="chartRead" :output="chartOutput" :hit-rate="chartHit" :theme="theme" :reset-key="chartResetKey" />
-          <div class="chart-note">* 命中率 = 缓存读 / (缓存读 + 输入)，对齐 Anthropic 官方口径；滚轮缩放 · 拖拽平移 · 双击复位</div>
+          <div class="chart-note">命中率 = 缓存读 /（缓存读 + 输入）· 滚轮缩放 · 拖拽平移 · 双击复位</div>
           <div class="updated">{{ stats.updatedAt ? "更新于 " + stats.updatedAt.replace('T', ' ').slice(0, 19) : "—" }}</div>
         </div>
 
@@ -175,7 +175,7 @@
           </div>
         </div>
         <div v-else class="card">
-          <div class="empty-tip">还没有按模型的统计数据，代理跑起来后这里会展示各模型的用量。</div>
+          <div class="empty-tip">还没有按模型数据，服务跑起来后这里展示各模型用量。</div>
         </div>
 
         <div v-if="isAllScope(selected) && breakdownRows.length" class="card svc-stats-card">
@@ -218,7 +218,6 @@
               </div>
             </template>
           </div>
-          <p class="hint">{{ accountMode ? "「聚合」视图下按账号拆分用量与错误，同一账号的多个服务已合并。" : "「全部」视图下按服务拆分用量与错误，便于多服务排查。" }}</p>
         </div>
 
         <!-- 有当天记录就显示（停机后历史仍可看）；在跑但还没请求时显示占位，

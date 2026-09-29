@@ -9,11 +9,11 @@
       <template v-if="selected === ALL">
         <div class="card form-card">
           <div class="fc-h">全局配置 <span class="fc-sub">作用于所有服务</span></div>
-          <label>认证令牌 auth_token <span class="fc-sub" style="font-weight:400">（全局兜底，服务级可覆盖；需重启生效）</span>
+          <label>认证令牌 auth_token <span class="fc-sub" style="font-weight:400" title="全局兜底，服务级可覆盖">（需重启生效）</span>
             <input v-model="cfg.auth_token" type="text" placeholder="留空 = 不校验（本机任意进程可用）" :disabled="anyRunning" />
           </label>
           <label class="inline"><input v-model="cfg.cache_stats_enabled" type="checkbox" :disabled="anyRunning" /><span>启用缓存统计</span></label>
-          <div class="model-hint">聚合（统一入口）的启用开关、参与账号、端口与凭证都在顶部服务栏选中「聚合」后的聚合配置页里（该标签常驻，未启用时弱化显示）。</div>
+          <div class="model-hint">聚合的启用与配置：顶部选中「聚合」后的聚合配置页。</div>
           <div class="grid2">
             <label>保留天数 <input v-model.number="cfg.cache_stats_retention_days" type="number" min="1" max="365" :disabled="anyRunning" /></label>
             <label>统计目录 <input v-model="cfg.cache_stats_dir" type="text" placeholder="留空使用默认" :disabled="anyRunning" /></label>
@@ -28,7 +28,7 @@
             <label>退避基数 base_ms <input v-model.number="retryCfg.base_ms" type="number" min="1" :disabled="anyRunning" /></label>
             <label>等待上限 max_ms <input v-model.number="retryCfg.max_ms" type="number" min="1" :disabled="anyRunning" /></label>
           </div>
-          <div class="model-hint">关闭 = 保持透传（下游 CLI 自带退避）。开启后按上游限流判据退避重放，计费/资源类错误不重试。缺省值：5 次 / 1s 起 / 30s 封顶。</div>
+          <div class="model-hint">关闭 = 透传（下游自带退避）；缺省 5 次 / 1s 起 / 30s 封顶。</div>
         </div>
         <div class="card form-card">
           <div class="fc-h">统一位置 <span class="fc-sub">配置 / 密钥 / 定价 / 套餐 / 统计 / 日志的共同目录</span></div>
@@ -47,7 +47,7 @@
             <button type="button" class="btn btn-sm btn-primary" @click="applyLocation" :disabled="cfgLoc?.envLocked">应用位置</button>
             <button type="button" class="btn btn-sm" @click="resetLocation">恢复默认</button>
           </div>
-          <p class="hint">六类文件（配置 / 密钥 / 定价 / 套餐 / 统计 / 日志）都读写此目录；切换后配置立即重新加载，运行中的服务需重启后按新位置读写，旧位置的文件不会自动迁移。统计目录若在配置里单独写了 <code>cache_stats_dir</code>，以它为准。
+          <p class="hint">六类文件都读写此目录；切换后立即重载，运行中的服务需重启（旧位置文件不自动迁移）。统计目录若单独配了 <code>cache_stats_dir</code> 以它为准。
             <template v-if="cfgLoc?.envLocked">当前由环境变量 <code>O2A_ROOT</code> 整体覆盖，本卡片不可编辑。</template>
             <template v-else-if="cfgLoc?.envOverrides?.length">以下单项被环境变量覆盖：<code>{{ cfgLoc.envOverrides.join(" / ") }}</code>。</template>
           </p>
@@ -59,7 +59,7 @@
             <div class="ov-row"><span class="ov-k">账号</span><b>{{ accountList.length }}</b><span class="ov-sub">{{ dualCount }} 双协议 · {{ oaCount }} OpenAI · {{ anCount }} Anthropic</span></div>
             <div class="ov-row"><span class="ov-k">端口</span><b>{{ portSummary }}</b><span class="ov-sub">每服务独立监听</span></div>
           </div>
-          <p class="hint">服务与账号分开管理：先到「账号」页添加账号（API Key + 端点），再在具体服务标签下绑定。引擎按 client × 账号端点自动选择透传或转换。</p>
+          <p class="hint">先到「账号」页添加账号，再在服务里绑定；引擎按 client × 端点自动选透传或转换。</p>
         </div>
       </template>
       <!-- 单独服务视图：该服务配置 -->
@@ -85,13 +85,13 @@
             <label>客户端类型 client
               <SelectBox v-model="activeSvc.client" :options="clientOptions" :disabled="activeSvcRunning" />
             </label>
-            <label>入口协议 api <span class="fc-sub" style="font-weight:400">（推荐显式声明）</span>
+            <label>入口协议 api
               <SelectBox v-model="activeSvc.api" :options="apiOptions" placeholder="默认（回退 client/自动识别）" allow-custom :disabled="activeSvcRunning" />
             </label>
-            <label v-if="activeSvc.api === 'openai-responses'" class="upstream-api-label">上游协议 upstream_api <span class="fc-sub" style="font-weight:400">（上游原生支持 Responses 时选透传）</span>
+            <label v-if="activeSvc.api === 'openai-responses'" class="upstream-api-label" title="上游原生支持 Responses 时选透传">上游协议 upstream_api
               <SelectBox v-model="activeSvc.upstream_api" :options="upstreamApiOptions" :disabled="activeSvcRunning" />
             </label>
-            <label>思考透传 thinking_mode <span class="fc-sub" style="font-weight:400">（Anthropic thinking / Responses reasoning → 上游）</span>
+            <label title="Anthropic thinking / Responses reasoning → 上游">思考透传 thinking_mode
               <SelectBox v-model="activeSvc.thinking_mode" :options="thinkingOptions" placeholder="auto（默认）" :disabled="activeSvcRunning" />
             </label>
             <div class="proto-row"><span class="proto-lbl">入口协议</span><span class="proto-val">{{ entryProto }}</span></div>
@@ -101,25 +101,24 @@
                 <button type="button" class="icon-btn" :class="{ spinning: modelRefreshing }" title="刷新模型列表" @click="$emit('refresh-models')"><Icon name="refresh" :size="12" /></button>
               </div>
             </label>
-            <label class="inline"><input v-model="activeSvc.override_model" type="checkbox" :disabled="activeSvcRunning" /><span>覆盖客户端模型 override_model <span class="fc-sub" style="font-weight:400">（关：透传客户端请求的模型名）</span></span></label>
-            <label>可见模型 models <span class="fc-sub" style="font-weight:400">（对外白名单，留空不限制；需重启生效）</span>
+            <label class="inline"><input v-model="activeSvc.override_model" type="checkbox" :disabled="activeSvcRunning" /><span title="关：透传客户端请求的模型名">覆盖客户端模型 override_model</span></label>
+            <label>可见模型 models <span class="fc-sub" style="font-weight:400">（留空不限制；需重启生效）</span>
               <MultiSelect v-model="activeSvcModels" :options="fetchedModels" :locked="activeSvc?.model || ''" :disabled="activeSvcRunning" />
             </label>
             <label>白名单外请求 model_policy
               <SelectBox v-model="activeSvc.model_policy" :options="policyOptions" placeholder="clamp（默认）" :disabled="activeSvcRunning" />
             </label>
-            <label>别名映射 models_map <span class="fc-sub" style="font-weight:400">（统计记对外名，实际转发用上游名）</span>
+            <label title="统计记对外名，实际转发用上游名">别名映射 models_map
               <div class="map-editor">
                 <textarea v-model="modelsMapDraft" rows="3" spellcheck="false" :disabled="activeSvcRunning"
                           placeholder="claude-sonnet-4=deepseek-v4-flash" @change="commitModelsMap"></textarea>
-                <div class="map-editor-tip">每行一条：对外名=上游名，例如 claude-sonnet-4=deepseek-v4-flash</div>
               </div>
             </label>
             <div class="grid2">
               <label>监听端口 listen_address <input v-model="activeSvc.listen_address" type="number" min="1" max="65535" :disabled="activeSvcRunning" /></label>
               <label>监听地址 listen_host <input v-model="activeSvc.listen_host" type="text" placeholder="127.0.0.1" :disabled="activeSvcRunning" /></label>
             </div>
-            <label>接入凭证 auth_token <span class="fc-sub" style="font-weight:400">（非空时客户端需带 Authorization: Bearer / x-api-key，需重启生效）</span>
+            <label>接入凭证 auth_token <span class="fc-sub" style="font-weight:400" title="非空时客户端需带 Authorization: Bearer / x-api-key">（需重启生效）</span>
               <input v-model="activeSvc.auth_token" type="text" placeholder="留空 = 不校验（本机任意进程可用）" :disabled="activeSvcRunning" />
             </label>
             <div class="grid2">

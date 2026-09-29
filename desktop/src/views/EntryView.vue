@@ -4,7 +4,7 @@
       <div class="card form-card">
         <div class="fc-h">聚合
         </div>
-        <div class="model-hint">聚合单位是<b>账号</b>：启用开关、参与账号、模型白名单都在本页；此处设置监听与凭证。</div>
+        <div class="model-hint">聚合单位是<b>账号</b>。</div>
         <label class="inline"><input v-model="entryCfg.enabled" type="checkbox" /><span>启用聚合（统一入口）<span class="fc-sub">（关闭后不占用入口端口）</span></span></label>
         <label class="inline"><input v-model="entryCfg.listen" type="checkbox" /><span>随应用自动监听端口（关闭则需手动启动）</span></label>
         <div class="grid2">
@@ -17,12 +17,7 @@
           <button v-if="!entryRunning" type="button" class="btn btn-sm btn-primary" :disabled="!entryCfg.enabled" :title="entryCfg.enabled ? '' : '先勾选上方「启用聚合」'" @click="startEntry">启动监听</button>
           <button v-else type="button" class="btn btn-sm" @click="stopEntry">停止监听</button>
           <button type="submit" class="btn btn-sm" :class="{ attn: dirty }">保存配置</button>
-          <span v-if="!entryCfg.enabled" class="fc-sub">未启用：勾选「启用聚合」后保存，再启动监听（保存会自动热加载）</span>
-        </div>
-        <div class="model-hint">
-          聚合单位是<b>账号</b>：参与哪些账号在下方「聚合账号」里勾选（不勾 = 全部参与）。
-          对外名 = 参与账号的模型名合集，唯一名字直接填，跨账号重名用
-          <code>账号名/模型名</code>；未列出的模型名缺省拒绝并给出最接近候选。
+          <span v-if="!entryCfg.enabled" class="fc-sub">未启用：勾选上方开关并保存</span>
         </div>
       </div>
 
@@ -56,10 +51,6 @@
             </div>
           </div>
 
-          <div class="model-hint">
-            上游协议按账号自动适配；钉选式服务直接填服务名。要接 Claude Code 固定发的模型名，
-            给对应服务 <code>models_map</code> 加一个含 <code>claude</code> 的别名键。
-          </div>
         </div>
 
       <!-- 概览：结构对齐配置页（ov-rows），页内每 5 秒自动刷新 -->
@@ -77,7 +68,7 @@
           </div>
           <div v-if="entryStaleAccounts.length" class="ov-row">
             <span class="ov-k">无效账号</span><b class="ov-warn">{{ entryStaleAccounts.length }}</b>
-            <span class="ov-sub">{{ entryStaleAccounts.join(" · ") }}——已不在账号列表，只会把聚合卡空
+            <span class="ov-sub">{{ entryStaleAccounts.join(" · ") }}——已不存在（会让聚合变空）
               <button type="button" class="btn btn-sm" @click="clearStaleEntryAccounts">清理</button>
             </span>
           </div>
@@ -85,7 +76,7 @@
             <span class="ov-k">路由表</span><b>{{ entryNameCount }}</b>
             <span class="ov-sub">对外名 · 白名单 {{ entryWhitelist.length || "不限" }} · 重名 {{ entryDupSummary.total }} 处（待指定 {{ entryDupSummary.pending }}）
               <template v-if="!entryAccountModelsReady">
-                <span class="ov-warn">上游模型列表未拉取，数字偏小</span>
+                <span class="ov-warn">上游列表未拉取（数字偏小）</span>
                 <button type="button" class="icon-btn" :class="{ spinning: modelRefreshing }" title="从参与账号拉取模型列表" @click="reloadAccountModels"><Icon name="refresh" :size="11" /></button>
               </template>
             </span>
@@ -108,7 +99,7 @@
 
       <div class="card form-card">
         <div class="fc-h">聚合账号
-          <span class="fc-sub">{{ accountGroups.length }} 个账号 · 引擎按账号路由、按真实服务记账</span>
+          <span class="fc-sub">{{ accountGroups.length }} 个账号</span>
         </div>
         <label class="inline">
           <input
@@ -116,7 +107,7 @@
             :checked="entryAccountAll"
             @change="setEntryAllAccounts(ck($event))"
           />
-          <span>全部账号参与<span class="fc-sub">（entry.accounts 留空 = 已配置账号全部交给聚合）</span></span>
+          <span title="entry.accounts 留空 = 已配置账号全部参与">全部账号参与</span>
         </label>
         <div class="acct-pick">
           <label v-for="a in entryAccountChoices" :key="a.id || a.name" class="inline acct-pick-row">
@@ -128,8 +119,8 @@
             />
             <span>{{ a.name }}<span class="fc-sub"> · {{ a.services }} 个启用服务</span></span>
           </label>
-          <p v-if="!entryAccountChoices.length" class="hint">尚未配置账号，先到「配置」页添加服务。</p>
-          <p v-else-if="entryAccountAll" class="hint">需只聚合部分账号：先取消上方「全部账号参与」。</p>
+          <p v-if="!entryAccountChoices.length" class="hint">尚未配置账号（去「账号」页添加）。</p>
+          <p v-else-if="entryAccountAll" class="hint">先取消上方「全部账号参与」。</p>
         </div>
         <!-- 每个账号一行：账号级用量 + 它名下的服务（没服务 = 引擎合成的账号直达） -->
         <div v-for="g in accountGroups" :key="g.id || g.name" class="acct-group">
@@ -150,12 +141,7 @@
         <div class="fc-h">模型白名单
           <span class="fc-sub">{{ entryWhitelist.length ? `已限制：对外 ${entryNameCount} 个名` : "未启用（路由表全部对外名可见）" }}</span>
         </div>
-        <div class="model-hint">
-          列表 = 参与账号的<b>上游模型列表</b>（与服务页同源，点 ↻ 拉取）∪ 服务已发布的对外名，
-          只出模型名、不出服务名。勾选后 <code>/v1/models</code> 原样返回这些名字、白名单外
-          一律 400；留空 = 不限制。没被任何服务发布的名字按<b>账号归属</b>透传（所以写成
-          <code>账号名/模型名</code>）；<b>勾选顺序即 /v1/models 返回顺序</b>。
-        </div>
+        <div class="model-hint">非空 = 对外名只看这份清单（勾选顺序即 <code>/v1/models</code> 顺序）；留空 = 不限制。</div>
         <label>可见模型 models
           <div class="field-row">
             <MultiSelect
@@ -175,9 +161,7 @@
             </button>
           </div>
         </label>
-        <p v-if="!entryAccountModelsReady" class="hint">
-          还没拉到任何参与账号的模型列表：点右侧 ↻ 从上游拉取后再勾（不拉也能从服务对外名里选）。
-        </p>
+        <p v-if="!entryAccountModelsReady" class="hint">点 ↻ 拉取参与账号的模型列表（也可直接选服务对外名）。</p>
         <div class="grid2">
           <label>主模型 model
             <SelectBox
@@ -193,20 +177,19 @@
           </label>
         </div>
         <p v-if="entryCfg.model && !entryModelChoices.includes(entryCfg.model)" class="model-hint err">
-          主模型 {{ entryCfg.model }} 既不在参与账号的模型列表里、也没有服务发布它，入口调不到。
+          主模型 {{ entryCfg.model }} 没有任何提供方，入口调不到。
         </p>
         <p v-if="entryStaleWhitelist.length" class="model-hint err">
-          无法归属的条目（账号改名 / 删除或拼错，勾了也调不通）：{{ entryStaleWhitelist.join(" · ") }}
+          无法归属的条目（勾了也调不通）：{{ entryStaleWhitelist.join(" · ") }}
         </p>
         <p v-if="entryWhitelist.length && blockedPinned.length" class="model-hint">
-          启用白名单后钉选式服务不能再拿服务名调用：{{ blockedPinned.join(" · ") }}
+          白名单下钉选式服务不能再用服务名调用：{{ blockedPinned.join(" · ") }}
         </p>
         <p v-if="entryCfg.override_model && !entryCfg.model" class="model-hint err">
-          已勾选覆盖客户端模型，但主模型为空：聚合仍按客户端模型名路由。
+          覆盖客户端模型已开但主模型为空：仍按客户端模型名路由。
         </p>
         <div class="model-hint">
-          override_model 关闭时主模型只在客户端没传模型名时兜底；主模型恒放行，
-          不必重复勾进白名单。改动保存后走热加载生效（无需重启端口）。
+          主模型恒放行；关闭覆盖时只在客户端未传模型名时兜底。保存即热加载。
         </div>
       </div>
 
@@ -242,7 +225,7 @@
             <button type="button" class="btn btn-sm" @click="dupSelected = []">完成</button>
           </div>
 
-          <div class="model-hint">指定提供方后裸名归它，其余账号用 <code>账号名/模型名</code>；不指定则都加前缀。用不到的重名可不处理。</div>
+          <div class="model-hint">指定后裸名归该账号，其余账号用 <code>账号名/模型名</code>；不指定则都加前缀。</div>
           <div class="dup-list">
             <div v-for="d in dupVisible" :key="d.name" class="dup-row">
               <input
@@ -275,10 +258,9 @@
           </div>
         </template>
         <p v-else class="hint">
-          参与聚合的账号之间没有重名模型，全部裸名直接可用。以后新增账号、服务或上游模型
-          出现重名时会列在这里。
+          没有跨账号重名，裸名直接可用。
           <template v-if="!entryAccountModelsReady">
-            当前还没拉到上游模型列表，只按服务发布名判定：点上方「模型白名单」右上角 ↻ 拉取后再看。
+            上游列表未拉取，当前只按服务发布名判定。
           </template>
         </p>
       </div>
