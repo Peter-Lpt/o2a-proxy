@@ -1,7 +1,7 @@
 //! local 适配器：从本地 JSONL 聚合日/周/月窗口用量（兜底，任何 provider 都能用）。
 
-use serde_json::{Value};
 use o2a_config::Account;
+use serde_json::Value;
 
 use crate::base::{empty_window, make_snapshot, truthy, window_start, QuotaContext, QuotaError};
 use crate::registry::QuotaAdapter;

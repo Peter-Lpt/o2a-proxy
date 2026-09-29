@@ -73,21 +73,23 @@ async fn spawn_mock(
     };
 
     let app = axum::Router::new()
-        .route(
-            "/v1/chat/completions",
-            axum::routing::post(handler.clone()),
-        )
+        .route("/v1/chat/completions", axum::routing::post(handler.clone()))
         .route("/v1/responses", axum::routing::post(handler.clone()))
         .route("/v1/messages", axum::routing::post(handler.clone()))
         .route("/v1/messages/count_tokens", axum::routing::post(handler))
         .with_state(());
 
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    MockUpstream { addr: format!("http://{addr}"), captured }
+    MockUpstream {
+        addr: format!("http://{addr}"),
+        captured,
+    }
 }
 
 fn service(
@@ -135,7 +137,9 @@ fn service(
 }
 
 async fn spawn_service(mut svc: o2a_config::Service) -> (u16, Arc<ServiceState>) {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
     let port = listener.local_addr().unwrap().port();
     svc.host = "127.0.0.1".into();
     svc.port = port as i64;
@@ -179,7 +183,9 @@ async fn spawn_service_with_sink(
     mut svc: o2a_config::Service,
     sink: Arc<dyn crate::proxy::StatsSink>,
 ) -> (u16, Arc<ServiceState>) {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
     let port = listener.local_addr().unwrap().port();
     svc.host = "127.0.0.1".into();
     svc.port = port as i64;
@@ -248,9 +254,9 @@ async fn codex_responses_to_chat_stream_event_sequence() {
         types,
         vec![
             "response.created",
-            "response.output_item.added",     // message item
+            "response.output_item.added", // message item
             "response.content_part.added",
-            "response.output_text.delta",     // "Hi"
+            "response.output_text.delta", // "Hi"
             // finish_reason：done 事件（不发射 completed）
             "response.output_text.done",
             "response.content_part.done",
@@ -259,7 +265,10 @@ async fn codex_responses_to_chat_stream_event_sequence() {
             "response.completed",
         ]
     );
-    let completed = events.iter().find(|(t, _)| t == "response.completed").unwrap();
+    let completed = events
+        .iter()
+        .find(|(t, _)| t == "response.completed")
+        .unwrap();
     assert_eq!(completed.1["response"]["status"], "completed");
     assert_eq!(completed.1["response"]["usage"]["input_tokens"], 10);
     assert_eq!(completed.1["response"]["usage"]["output_tokens"], 5);
@@ -276,7 +285,9 @@ async fn codex_responses_to_chat_stream_event_sequence() {
 async fn codex_chat_input_stream_passthrough_raw() {
     let lines = vec![
         "event: ping\n\n".to_string(), // 非 data 行原样透传
-        data_line(&json!({"id": "c1", "choices": [{"delta": {"content": "hey"}, "finish_reason": null}]})),
+        data_line(
+            &json!({"id": "c1", "choices": [{"delta": {"content": "hey"}, "finish_reason": null}]}),
+        ),
         "data: [DONE]\n\n".to_string(),
     ];
     let mock = spawn_mock(200, lines, None, Duration::from_millis(5)).await;
@@ -292,7 +303,9 @@ async fn codex_chat_input_stream_passthrough_raw() {
 
     let resp = reqwest::Client::new()
         .post(format!("http://127.0.0.1:{port}/chat/completions"))
-        .json(&json!({"model": "x", "messages": [{"role": "user", "content": "yo"}], "stream": true}))
+        .json(
+            &json!({"model": "x", "messages": [{"role": "user", "content": "yo"}], "stream": true}),
+        )
         .send()
         .await
         .unwrap();
@@ -312,7 +325,13 @@ async fn codex_chat_input_stream_passthrough_raw() {
 
 #[tokio::test]
 async fn passthrough_upstream_500_body_wrapped() {
-    let mock = spawn_mock(500, vec![], Some(b"{\"e\":1}".to_vec()), Duration::from_millis(1)).await;
+    let mock = spawn_mock(
+        500,
+        vec![],
+        Some(b"{\"e\":1}".to_vec()),
+        Duration::from_millis(1),
+    )
+    .await;
     let svc = service(
         "svc-pt",
         ClientKind::Openai,
@@ -337,7 +356,13 @@ async fn passthrough_upstream_500_body_wrapped() {
 
 #[tokio::test]
 async fn codex_chat_passthrough_normalizes_developer_role() {
-    let mock = spawn_mock(200, vec!["data: [DONE]\n\n".to_string()], Some(b"{}".to_vec()), Duration::from_millis(1)).await;
+    let mock = spawn_mock(
+        200,
+        vec!["data: [DONE]\n\n".to_string()],
+        Some(b"{}".to_vec()),
+        Duration::from_millis(1),
+    )
+    .await;
     let svc = service(
         "svc-nr",
         ClientKind::Openai,
@@ -424,10 +449,16 @@ fn path_suffix_join_rules() {
     // 半截匹配（/v1/mess + ages）拒绝
     assert_eq!(path_suffix_join("http://h/v1/mess", "/v1/messages"), None);
     // 不同源路径 → 不拼
-    assert_eq!(path_suffix_join("http://h/api/v1/messages", "/v1/messages"), None);
+    assert_eq!(
+        path_suffix_join("http://h/api/v1/messages", "/v1/messages"),
+        None
+    );
     // 空路径 / 基址带 query → 不拼
     assert_eq!(path_suffix_join("http://h/v1/messages", ""), None);
-    assert_eq!(path_suffix_join("http://h/v1/messages?a=1", "/v1/messages/x"), None);
+    assert_eq!(
+        path_suffix_join("http://h/v1/messages?a=1", "/v1/messages/x"),
+        None
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -463,8 +494,10 @@ async fn direct_stream_passthrough_and_usage_capture() {
     let resp = reqwest::Client::new()
         .post(format!("http://127.0.0.1:{port}/v1/messages"))
         .header("anthropic-beta", "prompt-caching-2024-07-31")
-        .json(&json!({"model": "claude-x", "max_tokens": 64, "stream": true,
-                      "messages": [{"role": "user", "content": "hi"}]}))
+        .json(
+            &json!({"model": "claude-x", "max_tokens": 64, "stream": true,
+                      "messages": [{"role": "user", "content": "hi"}]}),
+        )
         .send()
         .await
         .unwrap();
@@ -473,7 +506,10 @@ async fn direct_stream_passthrough_and_usage_capture() {
     // 事件原样透传（类型齐全、顺序一致）
     assert!(text.contains("\"type\":\"message_start\""));
     assert!(!text.contains("prompt-caching-2024-07-31")); // beta 头只进上游头，不进 body
-    assert!(text.contains("\"stop_reason\":\"end_turn\"") || text.contains("\"stop_reason\": \"end_turn\""));
+    assert!(
+        text.contains("\"stop_reason\":\"end_turn\"")
+            || text.contains("\"stop_reason\": \"end_turn\"")
+    );
     assert!(text.contains("\"type\":\"message_stop\""));
     // 请求体：override=false 不改 model；max_tokens 已有则保留
     {
@@ -525,8 +561,10 @@ async fn stats_sink_alias_and_upstream_model() {
 
     let resp = reqwest::Client::new()
         .post(format!("http://127.0.0.1:{port}/v1/messages"))
-        .json(&json!({"model": "my-alias", "max_tokens": 10, "stream": true,
-                      "messages": [{"role": "user", "content": "hi"}]}))
+        .json(
+            &json!({"model": "my-alias", "max_tokens": 10, "stream": true,
+                      "messages": [{"role": "user", "content": "hi"}]}),
+        )
         .send()
         .await
         .unwrap();
@@ -577,7 +615,11 @@ fn o2a_stats_sink_writes_alias_and_upstream_model() {
         &json!({"input_tokens": 7, "output_tokens": 3,
                 "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}),
         None,
-        StatsMeta { duration_ms: Some(12.0), first_token_ms: Some(5.0), output_tokens_per_sec: None },
+        StatsMeta {
+            duration_ms: Some(12.0),
+            first_token_ms: Some(5.0),
+            output_tokens_per_sec: None,
+        },
     );
     // usage/error 皆空 → 短路（不写文件）
     sink.record(&svc, "m-main", &json!({}), None, StatsMeta::default());
@@ -607,7 +649,10 @@ fn o2a_stats_sink_writes_alias_and_upstream_model() {
 // ---------------------------------------------------------------------------
 
 /// mock 上游：/v1/chat/completions 前 `fail_count` 次返 `error_body` 的 429，之后返 200。
-async fn spawn_retry_mock(fail_count: usize, error_body: &'static str) -> (String, Arc<Mutex<Vec<Value>>>) {
+async fn spawn_retry_mock(
+    fail_count: usize,
+    error_body: &'static str,
+) -> (String, Arc<Mutex<Vec<Value>>>) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let count = Arc::new(AtomicUsize::new(0));
@@ -642,7 +687,9 @@ async fn spawn_retry_mock(fail_count: usize, error_body: &'static str) -> (Strin
             }),
         )
         .with_state(());
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
@@ -655,7 +702,9 @@ async fn spawn_service_with_retry(
     mut svc: o2a_config::Service,
     retry: o2a_config::RetrySettings,
 ) -> u16 {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
     let port = listener.local_addr().unwrap().port();
     svc.host = "127.0.0.1".into();
     svc.port = port as i64;
@@ -690,7 +739,12 @@ async fn retry_enabled_429_ratequota_then_success() {
     );
     let port = spawn_service_with_retry(
         svc,
-        o2a_config::RetrySettings { enabled: true, max_attempts: 3, base_ms: 10, max_ms: 50 },
+        o2a_config::RetrySettings {
+            enabled: true,
+            max_attempts: 3,
+            base_ms: 10,
+            max_ms: 50,
+        },
     )
     .await;
 
@@ -720,7 +774,12 @@ async fn retry_budget_exhausted_passthrough() {
     );
     let port = spawn_service_with_retry(
         svc,
-        o2a_config::RetrySettings { enabled: true, max_attempts: 3, base_ms: 10, max_ms: 50 },
+        o2a_config::RetrySettings {
+            enabled: true,
+            max_attempts: 3,
+            base_ms: 10,
+            max_ms: 50,
+        },
     )
     .await;
 
@@ -731,7 +790,11 @@ async fn retry_budget_exhausted_passthrough() {
         .await
         .unwrap();
     assert_eq!(resp.status().as_u16(), 429, "预算耗尽应透传最终 429");
-    assert_eq!(captured.lock().unwrap().len(), 4, "应重放 3 次后透传（1+3）");
+    assert_eq!(
+        captured.lock().unwrap().len(),
+        4,
+        "应重放 3 次后透传（1+3）"
+    );
 }
 
 /// 计费类 429（CommodityNotPurchased）：判据表判定不可重试，一次请求即透传。
@@ -747,7 +810,12 @@ async fn retry_enabled_billing_error_no_retry() {
     );
     let port = spawn_service_with_retry(
         svc,
-        o2a_config::RetrySettings { enabled: true, max_attempts: 3, base_ms: 10, max_ms: 50 },
+        o2a_config::RetrySettings {
+            enabled: true,
+            max_attempts: 3,
+            base_ms: 10,
+            max_ms: 50,
+        },
     )
     .await;
 
@@ -774,7 +842,12 @@ async fn retry_enabled_free_quota_no_retry() {
     );
     let port = spawn_service_with_retry(
         svc,
-        o2a_config::RetrySettings { enabled: true, max_attempts: 3, base_ms: 10, max_ms: 50 },
+        o2a_config::RetrySettings {
+            enabled: true,
+            max_attempts: 3,
+            base_ms: 10,
+            max_ms: 50,
+        },
     )
     .await;
 

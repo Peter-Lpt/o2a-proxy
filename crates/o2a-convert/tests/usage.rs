@@ -141,7 +141,9 @@ fn reasoning_tokens_or_chain_penetrates_zero() {
 #[test]
 fn string_coercion_best_effort() {
     // Python int("42") 可解析；int("42.5") 抛异常 → 0
-    let out = convert_usage(Some(&json!({"prompt_tokens": "42", "completion_tokens": "7"})));
+    let out = convert_usage(Some(
+        &json!({"prompt_tokens": "42", "completion_tokens": "7"}),
+    ));
     assert_eq!(out["prompt_total"], json!(42));
     assert_eq!(out["output_tokens"], json!(7));
 

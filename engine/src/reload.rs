@@ -1,5 +1,4 @@
-//! 热重载（对齐 Python engine.py `diff_services` / `_do_reload` / `_reload_services`）。
-//!
+//! 热重载。
 //! - 并发去重：RELOADING 标记已置位时直接返回
 //! - 失败回滚：先起新（任一失败 → 清掉本次启动的、抛错回滚，旧 runner 未动）
 //! - 提交：停旧（删除/换端口）→ 换新映射 → 原地替换 Service 对象
@@ -46,7 +45,16 @@ async fn reload_services(state: &Arc<EngineState>) -> anyhow::Result<()> {
         .read()
         .unwrap()
         .iter()
-        .map(|(k, r)| (k.clone(), r.state.service.read().unwrap().clone()))
+        .map(|(k, r)| {
+            (
+                k.clone(),
+                r.state
+                    .service
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+            )
+        })
         .collect();
 
     let (start_ids, stop_ids, swap_ids) = diff_services(&old, &new);
@@ -74,7 +82,7 @@ async fn reload_services(state: &Arc<EngineState>) -> anyhow::Result<()> {
 
     // 提交：停旧（删除/换端口）→ 换新映射 → 原地替换 service 对象
     {
-        let mut runners = state.runners.write().unwrap();
+        let mut runners = state.runners.write().unwrap_or_else(|e| e.into_inner());
         for sid in &stop_ids {
             if let Some(h) = runners.remove(sid) {
                 // 异步清理：不持锁跨 await（与 Python 的同步 cleanup 等价，仅时序差异）
@@ -86,10 +94,17 @@ async fn reload_services(state: &Arc<EngineState>) -> anyhow::Result<()> {
         }
         for sid in &swap_ids {
             if let Some(h) = runners.get(sid) {
-                *h.state.service.write().unwrap() = new[sid].clone();
+                *h.state.service.write().unwrap_or_else(|e| e.into_inner()) = new[sid].clone();
             }
         }
     }
-    tracing::info!("[reload] 完成：运行 {} 个服务", state.runners.read().unwrap().len());
+    tracing::info!(
+        "[reload] 完成：运行 {} 个服务",
+        state
+            .runners
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    );
     Ok(())
 }

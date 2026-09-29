@@ -23,7 +23,6 @@ fn base_cfg() -> Value {
     })
 }
 
-
 /// base config + services 合并（json! 不支持 `..` 展开语法）
 fn cfg_with_services(services: Value) -> Value {
     let mut cfg = base_cfg();
@@ -123,7 +122,7 @@ fn test_v0_legacy_config_loads() {
     assert_eq!(services[0].name, "legacy");
     assert!(services[0].enabled); // 缺省启用
     assert!(!services[0].autostart); // 缺省不自启
-    // mode=claude → client=anthropic；账号只有 openai 端点 → mode=claude（转换）
+                                     // mode=claude → client=anthropic；账号只有 openai 端点 → mode=claude（转换）
     assert_eq!(services[0].mode(), o2a_config::DispatchMode::Claude);
     assert_eq!(services[0].account.id, "acc-1");
     assert_eq!(services[0].account.api_key, "sk-x");
@@ -172,7 +171,10 @@ fn test_pricing_string_none_maps_to_subscription() {
     svc["pricing"] = json!("none");
     let p = write_cfg(tmp.path(), &cfg_with_services(json!([svc])));
     let s = &load_config_at(&p)[0];
-    assert!(matches!(s.pricing_mode, o2a_config::PricingMode::Subscription));
+    assert!(matches!(
+        s.pricing_mode,
+        o2a_config::PricingMode::Subscription
+    ));
     assert_eq!(s.pricing_raw, json!("none")); // 兼容别名原样保留
 }
 
@@ -184,8 +186,14 @@ fn test_pricing_object_subscription() {
     svc["pricing"] = obj.clone();
     let p = write_cfg(tmp.path(), &cfg_with_services(json!([svc])));
     let s = &load_config_at(&p)[0];
-    assert!(matches!(s.pricing_mode, o2a_config::PricingMode::Subscription));
-    assert_eq!(s.pricing_extra.as_ref().unwrap().get("plan").unwrap(), "max-5h");
+    assert!(matches!(
+        s.pricing_mode,
+        o2a_config::PricingMode::Subscription
+    ));
+    assert_eq!(
+        s.pricing_extra.as_ref().unwrap().get("plan").unwrap(),
+        "max-5h"
+    );
     // 对象形式原样保留（保存不丢字段）：id 已存在 → 不写回，文件字节不变
     let cfg: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
     assert_eq!(cfg["services"][0]["pricing"], obj);
@@ -240,15 +248,17 @@ fn test_write_back_format_and_backup() {
     assert!(written.contains("中文服务名")); // ensure_ascii=False 语义：非 ASCII 不转义
     assert!(written.contains("\n  \"services\"")); // 2 空格缩进
     let cfg: Value = serde_json::from_str(&written).unwrap();
-    assert!(cfg["services"][0]["id"].as_str().unwrap().starts_with("svc-"));
+    assert!(cfg["services"][0]["id"]
+        .as_str()
+        .unwrap()
+        .starts_with("svc-"));
 }
 
 // ---------- round-trip：主 worktree config.example.json 字段完整 ----------
 
 #[test]
 fn test_roundtrip_example_config() {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/config.example.json");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config.example.json");
     let tmp = tempfile::tempdir().unwrap();
     // 拷贝到临时目录：example 有无 id 的服务，加载会触发写回
     let p = tmp.path().join("config.json");
@@ -258,7 +268,7 @@ fn test_roundtrip_example_config() {
         tmp.path().join("auth.json"),
         json!({"acc-1": {"type": "api_key", "key": "sk-example"},
                 "acc-2": "sk-anthropic"})
-            .to_string(),
+        .to_string(),
     )
     .unwrap();
 
@@ -297,7 +307,10 @@ fn test_roundtrip_example_config() {
     let s4 = by_name("Claude Code 直连");
     assert_eq!(s4.id, "svc-e8d54f2a");
     assert_eq!(s4.mode(), o2a_config::DispatchMode::Direct);
-    assert!(matches!(s4.pricing_mode, o2a_config::PricingMode::Subscription));
+    assert!(matches!(
+        s4.pricing_mode,
+        o2a_config::PricingMode::Subscription
+    ));
     assert_eq!(s4.account.api_key, "sk-anthropic"); // auth.json 字符串形态
     assert_eq!(s4.target_url(), "https://api.anthropic.com/v1/messages");
 

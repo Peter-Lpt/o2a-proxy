@@ -4,7 +4,10 @@
 use o2a_config::{Service, ThinkingMode};
 use serde_json::{json, Map, Value};
 
-use crate::common::{budget_to_effort, extract_text, infer_thinking_style, key, obj_or_empty, tool_choice_any, truthy};
+use crate::common::{
+    budget_to_effort, extract_text, infer_thinking_style, key, obj_or_empty, tool_choice_any,
+    truthy,
+};
 
 /// Anthropic Messages → OpenAI chat completions（对齐 `convert_request`）。
 pub fn convert_request(req: &Value, service: &Service) -> Value {
@@ -34,9 +37,9 @@ pub fn convert_request(req: &Value, service: &Service) -> Value {
         let content = m.get("content").unwrap_or(&empty_content);
 
         if let Some(blocks) = content.as_array() {
-            let has_tool_results = blocks.iter().any(|b| {
-                b.get("type").and_then(|t| t.as_str()) == Some("tool_result")
-            });
+            let has_tool_results = blocks
+                .iter()
+                .any(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_result"));
             if has_tool_results {
                 // tool_result 块转 role=tool 消息；交错的 text 块按出现顺序冲刷为 user 消息
                 let mut orphan_text_parts: Vec<String> = Vec::new();
@@ -56,10 +59,7 @@ pub fn convert_request(req: &Value, service: &Service) -> Value {
                         // tool_use_id 缺失时回退 block.id（键存在语义）；两者皆无才跳过
                         let tool_id = match b.get("tool_use_id") {
                             Some(v) => value_as_str_or_empty(v),
-                            None => b
-                                .get("id")
-                                .map(value_as_str_or_empty)
-                                .unwrap_or_default(),
+                            None => b.get("id").map(value_as_str_or_empty).unwrap_or_default(),
                         };
                         if tool_id.is_empty() {
                             // 缺 tool_use_id 无法形成合法 tool 消息（上游会 400）：跳过
@@ -86,9 +86,9 @@ pub fn convert_request(req: &Value, service: &Service) -> Value {
                 continue;
             }
             if role.as_str() == Some("assistant") {
-                let has_tool_uses = blocks.iter().any(|b| {
-                    b.get("type").and_then(|t| t.as_str()) == Some("tool_use")
-                });
+                let has_tool_uses = blocks
+                    .iter()
+                    .any(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_use"));
                 if has_tool_uses {
                     let mut text_parts: Vec<String> = Vec::new();
                     let mut tool_calls: Vec<Value> = Vec::new();
@@ -129,7 +129,14 @@ pub fn convert_request(req: &Value, service: &Service) -> Value {
         // 普通文本消息 - 转为纯文本（DashScope 不支持 content blocks 格式）
         let text = extract_text(content);
         if text.is_empty() {
-            // 纯 thinking 块等空 content 消息，跳过（部分上游拒绝空 content）
+            // 纯 thinking 等空 content 消息直接跳过（部分上游拒绝空 content）；
+            // 但「有块却转不出文本」（如图片专发一轮）必须留痕。
+            if content.as_array().is_some_and(|blocks| !blocks.is_empty()) {
+                tracing::warn!(
+                    "[convert] role={} 的消息只含无法转为文本的块（图片/文档等），整条消息未转发",
+                    role
+                );
+            }
             continue;
         }
         messages.push(json!({"role": role, "content": text}));
@@ -212,7 +219,10 @@ pub fn convert_request(req: &Value, service: &Service) -> Value {
         if truthy(tc) {
             match tc {
                 Value::String(s) => match s.as_str() {
-                    "any" => openai_req["tool_choice"] = tool_choice_any(openai_req.get("tools").unwrap_or(&Value::Null)),
+                    "any" => {
+                        openai_req["tool_choice"] =
+                            tool_choice_any(openai_req.get("tools").unwrap_or(&Value::Null))
+                    }
                     "auto" | "none" => openai_req["tool_choice"] = tc.clone(),
                     _ => {}
                 },
@@ -224,7 +234,10 @@ pub fn convert_request(req: &Value, service: &Service) -> Value {
                                 "function": {"name": obj.get("name").cloned().unwrap_or(Value::Null)},
                             });
                         }
-                        "any" => openai_req["tool_choice"] = tool_choice_any(openai_req.get("tools").unwrap_or(&Value::Null)),
+                        "any" => {
+                            openai_req["tool_choice"] =
+                                tool_choice_any(openai_req.get("tools").unwrap_or(&Value::Null))
+                        }
                         "auto" | "none" => openai_req["tool_choice"] = tc.clone(),
                         _ => {}
                     }

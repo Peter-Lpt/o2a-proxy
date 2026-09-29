@@ -1,5 +1,4 @@
 //! CacheStats：记录（JSONL）、小时聚合、费用、清理。
-//!
 //! 行为基准：Python o2a/stats.py（逐字段/逐分支对齐，差异见各处注释与
 //! docs/rust-rewrite.md §8）。
 
@@ -141,21 +140,32 @@ impl CacheStats {
             dirs.push(root);
         }
         let mut seen = Vec::new();
-        dirs.into_iter().filter(|d| {
-            if seen.contains(d) {
-                false
-            } else {
-                seen.push(d.clone());
-                true
-            }
-        }).collect()
+        dirs.into_iter()
+            .filter(|d| {
+                if seen.contains(d) {
+                    false
+                } else {
+                    seen.push(d.clone());
+                    true
+                }
+            })
+            .collect()
     }
 
     /// 启动时清理超过保留天数的文件（含 summary 子目录）。
+    /// `retention_days <= 0` 表示不清理（保留全部历史）：此前的 `max(0)` 让 0 退化成
+    /// "cutoff = 现在"，启动一次就把所有历史删干净。
     fn cleanup_old_files(&self) {
+        if self.cfg.retention_days <= 0 {
+            tracing::info!("[CACHE] retention_days<=0 已禁用清理，保留全部历史");
+            return;
+        }
         let cutoff = std::time::SystemTime::now()
-            - std::time::Duration::from_secs((self.cfg.retention_days.max(0) as u64) * 86400);
-        let mut dirs = vec![self.cfg.stats_dir.clone(), self.cfg.stats_dir.join("summary")];
+            - std::time::Duration::from_secs((self.cfg.retention_days as u64) * 86400);
+        let mut dirs = vec![
+            self.cfg.stats_dir.clone(),
+            self.cfg.stats_dir.join("summary"),
+        ];
         if let Ok(entries) = fs::read_dir(self.cfg.stats_dir.join("summary")) {
             for e in entries.flatten() {
                 if e.path().is_dir() {
@@ -164,10 +174,15 @@ impl CacheStats {
             }
         }
         for dir in dirs {
-            let Ok(entries) = fs::read_dir(&dir) else { continue };
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
             for e in entries.flatten() {
                 let p = e.path();
-                let keep = matches!(p.extension().and_then(|x| x.to_str()), Some("jsonl" | "json"));
+                let keep = matches!(
+                    p.extension().and_then(|x| x.to_str()),
+                    Some("jsonl" | "json")
+                );
                 if !keep {
                     continue;
                 }
@@ -185,9 +200,10 @@ impl CacheStats {
     pub fn load_pricing(&self) -> Value {
         let path = pricing_path_resolve(self.cfg.pricing_path.as_deref());
         let sig = fs::metadata(&path).ok().and_then(|m| {
-            m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| {
-                PricingSig(d.as_nanos(), m.len())
-            })
+            m.modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| PricingSig(d.as_nanos(), m.len()))
         });
         let mut cache = self.pricing_cache.lock().unwrap();
         if let (Some(s), Some((cached_sig, value))) = (sig, cache.as_ref()) {
@@ -216,8 +232,16 @@ impl CacheStats {
     /// 本月早于 before_ts 的该账号 tokens 总和（(月, 文件签名) 缓存；free_quota /
     /// cumulative_tier 冲抵口径：input+cache_read+cache_write+output，ts 严格早于）。
     pub fn month_cumulative_tokens(&self, before_ts: &str) -> i64 {
-        let now = if before_ts.len() >= 10 { &before_ts[..10] } else { "" };
-        let month = if now.len() >= 7 { now[..7].to_string() } else { fmt_ts(now_local())[..7].to_string() };
+        let now = if before_ts.len() >= 10 {
+            &before_ts[..10]
+        } else {
+            ""
+        };
+        let month = if now.len() >= 7 {
+            now[..7].to_string()
+        } else {
+            fmt_ts(now_local())[..7].to_string()
+        };
         // 文件集合 + 签名
         let mut files: Vec<PathBuf> = Vec::new();
         if let Ok(entries) = fs::read_dir(&self.cfg.stats_dir) {
@@ -253,13 +277,17 @@ impl CacheStats {
         }
         let mut total = 0i64;
         for f in &files {
-            let Ok(content) = fs::read_to_string(f) else { continue };
+            let Ok(content) = fs::read_to_string(f) else {
+                continue;
+            };
             for line in content.lines() {
                 let line = line.trim();
                 if line.is_empty() {
                     continue;
                 }
-                let Ok(rec) = serde_json::from_str::<Value>(line) else { continue };
+                let Ok(rec) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
                 let rts = rec.get("timestamp").and_then(|v| v.as_str()).unwrap_or("");
                 if rts >= before_ts {
                     continue; // 字典序 = 时间序（严格早于才计入）
@@ -274,16 +302,27 @@ impl CacheStats {
                     + get("output_tokens");
             }
         }
-        *self.month_cum_cache.lock().unwrap() = Some(MonthCumCache { key: (month, sig), value: total });
+        *self.month_cum_cache.lock().unwrap() = Some(MonthCumCache {
+            key: (month, sig),
+            value: total,
+        });
         total
     }
 
     /// 计算缓存命中率和覆盖率。
     pub fn compute_rates(input_tokens: i64, cache_read: i64, cache_write: i64) -> (f64, f64) {
         let denom_hit = cache_read + input_tokens;
-        let cache_hit_rate = if denom_hit > 0 { cache_read as f64 / denom_hit as f64 } else { 0.0 };
+        let cache_hit_rate = if denom_hit > 0 {
+            cache_read as f64 / denom_hit as f64
+        } else {
+            0.0
+        };
         let denom_cov = cache_read + input_tokens + cache_write;
-        let cache_coverage = if denom_cov > 0 { cache_read as f64 / denom_cov as f64 } else { 0.0 };
+        let cache_coverage = if denom_cov > 0 {
+            cache_read as f64 / denom_cov as f64
+        } else {
+            0.0
+        };
         (cache_hit_rate, cache_coverage)
     }
 
@@ -304,7 +343,11 @@ impl CacheStats {
         let mut meta = Map::new();
         meta.insert(
             "context_tokens".into(),
-            json!(usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens),
+            json!(
+                usage.input_tokens
+                    + usage.cache_read_input_tokens
+                    + usage.cache_creation_input_tokens
+            ),
         );
         if batch {
             meta.insert("batch".into(), json!(true));
@@ -344,10 +387,8 @@ impl CacheStats {
             usage.cache_creation_input_tokens,
         );
         let ts = fmt_ts(now_local());
-        // 计价模型：upstream_model 优先（对齐 Python _calc_cost(upstream_model or model)）
-        let cost_model = upstream_model
-            .filter(|m| !m.is_empty())
-            .unwrap_or(model);
+        // 计价模型：upstream_model 优先
+        let cost_model = upstream_model.filter(|m| !m.is_empty()).unwrap_or(model);
         let cost = if self.cfg.no_cost {
             0.0
         } else {
@@ -358,10 +399,19 @@ impl CacheStats {
         rec.insert("service".into(), json!(self.cfg.service));
         rec.insert("account".into(), json!(self.cfg.account));
         rec.insert("model".into(), json!(model));
-        rec.insert("status".into(), json!(if error.is_some() { "error" } else { "ok" }));
+        rec.insert(
+            "status".into(),
+            json!(if error.is_some() { "error" } else { "ok" }),
+        );
         rec.insert("input_tokens".into(), json!(usage.input_tokens));
-        rec.insert("cache_read_tokens".into(), json!(usage.cache_read_input_tokens));
-        rec.insert("cache_write_tokens".into(), json!(usage.cache_creation_input_tokens));
+        rec.insert(
+            "cache_read_tokens".into(),
+            json!(usage.cache_read_input_tokens),
+        );
+        rec.insert(
+            "cache_write_tokens".into(),
+            json!(usage.cache_creation_input_tokens),
+        );
         rec.insert("output_tokens".into(), json!(usage.output_tokens));
         rec.insert("cache_hit_rate".into(), json!(py_round(hit_rate, 4)));
         rec.insert("cache_coverage".into(), json!(py_round(coverage, 4)));
@@ -387,7 +437,11 @@ impl CacheStats {
                 }
             }
             // 入口入站标记（统一入口转发 vs 独立端口直连），透传字符串型 meta
-            if let Some(via) = meta.get("via").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+            if let Some(via) = meta
+                .get("via")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+            {
                 rec.insert("via".into(), json!(via));
             }
         }
@@ -429,7 +483,11 @@ impl CacheStats {
         // 单进程模型且记录行 < 4KB，主流平台 O_APPEND 小写入具备原子性；
         // 桌面端对 JSONL 只读，无并发写方，差异已确认可接受）
         let filepath = self.cfg.stats_dir.join(format!("{}.jsonl", &ts[..10]));
-        match fs::OpenOptions::new().create(true).append(true).open(&filepath) {
+        match fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&filepath)
+        {
             Ok(mut f) => {
                 if let Err(e) = writeln!(f, "{rec}") {
                     tracing::warn!("[CACHE] Failed to write record: {e}");
@@ -504,7 +562,10 @@ impl CacheStats {
                 tracing::warn!("[CACHE] Failed to write summary: {e}");
             }
         } else {
-            tracing::warn!("[CACHE] Failed to write summary: {}", summary_path.display());
+            tracing::warn!(
+                "[CACHE] Failed to write summary: {}",
+                summary_path.display()
+            );
         }
     }
 
@@ -525,7 +586,9 @@ impl CacheStats {
             }
         }
         let Some(summary) = summary else { return };
-        let Some(h) = summary.get("hours").and_then(|hs| hs.get(hour)) else { return };
+        let Some(h) = summary.get("hours").and_then(|hs| hs.get(hour)) else {
+            return;
+        };
         let req = h["requests"].as_i64().unwrap_or(0);
         if req > 0 {
             let avg_hit = h["_hit_rate_sum"].as_f64().unwrap_or(0.0) / req as f64 * 100.0;
@@ -607,7 +670,11 @@ impl CacheStats {
         let mut meta = Map::new();
         meta.insert(
             "context_tokens".into(),
-            json!(usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens),
+            json!(
+                usage.input_tokens
+                    + usage.cache_read_input_tokens
+                    + usage.cache_creation_input_tokens
+            ),
         );
         if batch {
             meta.insert("batch".into(), json!(true));
@@ -644,8 +711,12 @@ impl CacheStats {
             if line.is_empty() {
                 continue;
             }
-            let Ok(rec) = serde_json::from_str::<Value>(line) else { continue };
-            if rec.get("status").and_then(|v| v.as_str()) == Some("error") || !self.matches_record(&rec) {
+            let Ok(rec) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if rec.get("status").and_then(|v| v.as_str()) == Some("error")
+                || !self.matches_record(&rec)
+            {
                 continue;
             }
             records.push(rec);
@@ -729,7 +800,11 @@ impl CacheStats {
 
         let mut hours_list: Vec<Value> = Vec::new();
         let mut daily = [0f64; 6]; // req, in, read, write, out, cost
-        let hours = summary.get("hours").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+        let hours = summary
+            .get("hours")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
         let mut keys: Vec<&String> = hours.keys().collect();
         keys.sort();
         for hour in keys {
@@ -780,7 +855,11 @@ impl CacheStats {
         let Some(day_data) = self.load_day_summary(&date_str) else {
             return json!({ "period": "hour", "hour": format!("{date_str}T{hour_str}"), "requests": 0 });
         };
-        for h in day_data["hours"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
+        for h in day_data["hours"]
+            .as_array()
+            .map(|a| a.as_slice())
+            .unwrap_or(&[])
+        {
             let hour_label = h["hour"].as_str().unwrap_or("");
             if hour_label.len() >= 13 && hour_label[11..13] == *hour_str {
                 let mut out = Map::new();
@@ -818,12 +897,17 @@ impl CacheStats {
         // 日期并集：id 目录与名字目录的 *.json 文件名（去重保序后排序）
         let mut dates: Vec<String> = Vec::new();
         for d in self.summary_read_dirs() {
-            let Ok(entries) = fs::read_dir(&d) else { continue };
+            let Ok(entries) = fs::read_dir(&d) else {
+                continue;
+            };
             let mut names: Vec<String> = entries
                 .flatten()
                 .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json"))
                 .filter_map(|e| {
-                    e.file_name().into_string().ok().map(|n| n.trim_end_matches(".json").to_string())
+                    e.file_name()
+                        .into_string()
+                        .ok()
+                        .map(|n| n.trim_end_matches(".json").to_string())
                 })
                 .collect();
             names.sort();
@@ -873,7 +957,6 @@ impl CacheStats {
         *self.month_cum_cache.lock().unwrap() = None;
     }
 }
-
 
 #[cfg(test)]
 mod via_tests {

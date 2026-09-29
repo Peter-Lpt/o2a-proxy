@@ -1,7 +1,5 @@
 //! POST 代理分发主链路（对齐 Python engine.py `handle_request` 的 POST 段 +
 //! `_apply_model_policy` / `record_stats` 占位 / `build_target` / 上游请求头）。
-//!
-//! M3 范围：claude 模式全量实现（convert_request → 流式/非流式 handler）；
 //! codex / direct 分支保持 501 占位（M4 填充），但分发顺序、JSON 解析错误风格、
 //! 模式解析与模型策略已完全对齐 Python。
 
@@ -27,10 +25,8 @@ use crate::state::{ServiceState, MAX_BODY_SIZE};
 pub use crate::state::STREAM_TIMEOUT;
 
 // ---------------------------------------------------------------------------
-// 统计挂点（M4 由 o2a-stats 实现；本任务 no-op）
-// ---------------------------------------------------------------------------
 
-/// 请求级统计元信息（对齐 `record_stats` 的 meta 字段）。
+/// 请求级统计元信息。
 #[derive(Debug, Default, Clone)]
 pub struct StatsMeta {
     pub duration_ms: Option<f64>,
@@ -46,8 +42,7 @@ pub fn stats_meta(
     output_tokens: i64,
 ) -> StatsMeta {
     let duration_ms = Some(req_start.elapsed().as_secs_f64() * 1000.0);
-    let first_token_ms = first_chunk_ts
-        .map(|t| (t - req_start).as_secs_f64() * 1000.0);
+    let first_token_ms = first_chunk_ts.map(|t| (t - req_start).as_secs_f64() * 1000.0);
     // 对齐 record_stats：有首 chunk 时间 → 输出速度 = output / 生成秒数；
     // 否则回退总耗时
     let output_tokens_per_sec = match first_chunk_ts {
@@ -60,25 +55,44 @@ pub fn stats_meta(
             (output_tokens > 0 && total > 0.0).then(|| output_tokens as f64 / total)
         }
     };
-    StatsMeta { duration_ms, first_token_ms, output_tokens_per_sec }
+    StatsMeta {
+        duration_ms,
+        first_token_ms,
+        output_tokens_per_sec,
+    }
 }
 
-/// 统计接收端（对齐 `record_stats`；同步签名，实现内部自行 offload）。
 ///
+/// 统计接收端。
 /// `model` 是调用点看到的原始模型名（上游名）：对外名/upstream_model 的别名
-/// 反查由实现内部完成（对齐 Python record_stats 单一入口）。
+/// 反查由实现内部完成。
 pub trait StatsSink: Send + Sync {
-    fn record(&self, svc: &Service, model: &str, usage: &Value, error: Option<&str>, meta: StatsMeta);
+    fn record(
+        &self,
+        svc: &Service,
+        model: &str,
+        usage: &Value,
+        error: Option<&str>,
+        meta: StatsMeta,
+    );
 }
 
 /// no-op 实现（测试注入用；生产路径见 `stats_sink::O2aStatsSink`）。
 pub struct NoopSink;
 
 impl StatsSink for NoopSink {
-    fn record(&self, _svc: &Service, _model: &str, _usage: &Value, _error: Option<&str>, _meta: StatsMeta) {}
+    fn record(
+        &self,
+        _svc: &Service,
+        _model: &str,
+        _usage: &Value,
+        _error: Option<&str>,
+        _meta: StatsMeta,
+    ) {
+    }
 }
 
-/// 统计用的模型别名反查（对齐 `record_stats` 里 `service.reverse_models_map.get`）：
+/// 统计用的模型别名反查：
 /// 上游名 → 对外名（用户认知名）；未命中保持原样。
 pub fn display_model(service: &Service, model: &str) -> String {
     for (alias, upstream) in &service.models_map.0 {
@@ -115,7 +129,13 @@ pub fn display_model(service: &Service, model: &str) -> String {
 pub fn url_host(u: &str) -> Option<&str> {
     let after = u.split_once("://").map(|(_, r)| r).unwrap_or(u);
     let authority = after.split('/').next().unwrap_or("");
-    let host = authority.rsplit('@').next().unwrap_or("").split(':').next().unwrap_or("");
+    let host = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
     (!host.is_empty()).then_some(host)
 }
 
@@ -214,11 +234,22 @@ pub(crate) fn opencode_session_headers(
     //   持久映射（sticky provider 亲和，命中不了时按 hash(stickyId) 散到池子）。
     //   服务级共享一个 id 会退化成"全服务钉死一个上游账号"，指纹按会话打散。
     if let Some(fp) = conversation_fingerprint(payload) {
-        let stable = if svc.id.is_empty() { &svc.name } else { &svc.id };
-        return vec![("x-opencode-session".to_string(), format!("o2a-{stable}-{fp}"))];
+        let stable = if svc.id.is_empty() {
+            &svc.name
+        } else {
+            &svc.id
+        };
+        return vec![(
+            "x-opencode-session".to_string(),
+            format!("o2a-{stable}-{fp}"),
+        )];
     }
     // ⑤ 最后兜底：服务级稳定 id（连对话内容都没有的极端请求）
-    let stable = if svc.id.is_empty() { &svc.name } else { &svc.id };
+    let stable = if svc.id.is_empty() {
+        &svc.name
+    } else {
+        &svc.id
+    };
     vec![("x-opencode-session".to_string(), format!("o2a-{stable}"))]
 }
 
@@ -260,7 +291,11 @@ fn conversation_fingerprint(payload: &Value) -> Option<String> {
         }
         h.update([0u8; 1]);
     }
-    h.update(serde_json::to_string(first_user).unwrap_or_default().as_bytes());
+    h.update(
+        serde_json::to_string(first_user)
+            .unwrap_or_default()
+            .as_bytes(),
+    );
     let digest = h.finalize();
     let fp: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
     (!fp.is_empty()).then_some(fp)
@@ -361,7 +396,10 @@ pub(crate) fn payload_summary(openai_request: &Value, body_len: usize) -> String
         .unwrap_or(0);
     format!(
         "model={} messages={msgs} tools={tools} has_thinking={} bytes={body_len}",
-        openai_request.get("model").and_then(|v| v.as_str()).unwrap_or(""),
+        openai_request
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
         openai_request.get("thinking").is_some(),
     )
 }
@@ -392,12 +430,7 @@ pub fn apply_model_policy(service: &Service, payload: &mut Value) -> Option<Resp
 
     // 别名命中（Python 先于白名单判断）
     if !req.is_empty() {
-        if let Some((_, upstream)) = service
-            .models_map
-            .0
-            .iter()
-            .find(|(k, _)| k == req)
-        {
+        if let Some((_, upstream)) = service.models_map.0.iter().find(|(k, _)| k == req) {
             if !has_whitelist || allowed.iter().any(|a| a == req) {
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert("model".into(), Value::String(upstream.clone()));
@@ -442,6 +475,10 @@ pub fn apply_model_policy(service: &Service, payload: &mut Value) -> Option<Resp
 // ---------------------------------------------------------------------------
 // POST 分发主链路
 // ---------------------------------------------------------------------------
+/// 是否为 Anthropic 的 token 计数端点（带尾斜杠的写法同样命中）。
+fn is_count_tokens(path: &str) -> bool {
+    path.trim_end_matches('/').ends_with("/count_tokens")
+}
 
 pub async fn handle_proxy(st: Arc<ServiceState>, req: Request) -> Response {
     let path = req.uri().path().to_string();
@@ -474,7 +511,7 @@ pub async fn dispatch_request_as(
     let payload: Value = match serde_json::from_slice(&body) {
         Ok(p) => p,
         Err(_) => {
-            let mode = st.service.read().unwrap().mode();
+            let mode = st.service.read().unwrap_or_else(|e| e.into_inner()).mode();
             return if mode == DispatchMode::Codex {
                 openai_error_response(StatusCode::BAD_REQUEST, "invalid json")
             } else {
@@ -485,7 +522,7 @@ pub async fn dispatch_request_as(
 
     // 分派模式（api 显式时直接采用推导，不再按请求体识别）
     let locked = service_override
-        .unwrap_or_else(|| st.service.read().unwrap().clone());
+        .unwrap_or_else(|| st.service.read().unwrap_or_else(|e| e.into_inner()).clone());
     let mode = match resolve_mode(&locked, path, Some(&payload)) {
         Some(m) => m,
         None => {
@@ -515,9 +552,21 @@ pub async fn dispatch_request_as(
         return resp;
     }
 
+    // `/v1/messages/count_tokens` 是上下文预算查询，不是生成请求：上游是 OpenAI chat 时
+    // 没有对应端点，若按普通对话转发，客户端会白花一次付费调用、并把这次用量写进账单。
+    // 改为本地估算直接回答；上游本身就是 Anthropic 原生（Direct）时照旧透传。
+    if is_count_tokens(path) && mode != DispatchMode::Direct {
+        let input_tokens = o2a_convert::estimate_input_tokens(&payload);
+        tracing::info!("[count_tokens] 本地估算 input_tokens={input_tokens}");
+        return json_response(&json!({ "input_tokens": input_tokens }), StatusCode::OK);
+    }
+
     match mode {
         DispatchMode::Claude => {
-            let stream = payload.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+            let stream = payload
+                .get("stream")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             tracing::info!(
                 "[REQ] received model={} stream={stream} bytes={} messages={} tools={} has_thinking={} elapsed={:.3}s",
                 payload.get("model").and_then(|v| v.as_str()).unwrap_or(""),
@@ -529,9 +578,9 @@ pub async fn dispatch_request_as(
             );
             let openai_req = strip_cache_control(&convert_request(&payload, &svc));
             if stream {
-                claude::handle_stream(st, &svc, &openai_req, query.as_deref(), req_start).await
+                claude::handle_stream(st, &svc, &openai_req, query, req_start).await
             } else {
-                claude::handle_non_stream(st, &svc, &openai_req, query.as_deref(), req_start).await
+                claude::handle_non_stream(st, &svc, &openai_req, query, req_start).await
             }
         }
         // M4：codex / direct 分支（分发顺序与上游错误语义对齐 Python engine.py handle_request）
@@ -543,7 +592,10 @@ pub async fn dispatch_request_as(
                      请为该账号配置 openai_url，或改用 Claude Code / Anthropic 客户端。",
                 );
             }
-            let stream = payload.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+            let stream = payload
+                .get("stream")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let req_model = payload
                 .get("model")
                 .and_then(|v| v.as_str())
@@ -570,7 +622,8 @@ pub async fn dispatch_request_as(
                 } else {
                     body
                 };
-                return codex::passthrough(st, &svc, body, stream, req_start, None, false, query.as_deref()).await;
+                return codex::passthrough(st, &svc, body, stream, req_start, None, false, query)
+                    .await;
             }
             // api=openai-responses + upstream=responses：Responses 整包透传（如 DeepSeek 官方）
             if svc.api == Some(OpenaiApi::OpenaiResponses)
@@ -583,19 +636,32 @@ pub async fn dispatch_request_as(
                 } else {
                     body
                 };
-                return codex::passthrough(st, &svc, body, stream, req_start, Some(target), true, None).await;
+                return codex::passthrough(
+                    st,
+                    &svc,
+                    body,
+                    stream,
+                    req_start,
+                    Some(target),
+                    true,
+                    None,
+                )
+                .await;
             }
             // 其余：Responses → Chat 转换（含 Chat 入直通分支）
             let chat = responses_to_chat(&payload, &svc);
             let chat_body = serde_json::to_vec(&chat).unwrap_or_default();
             if stream {
-                codex::openai_stream(st, &svc, &payload, chat_body, query.as_deref(), req_start).await
+                codex::openai_stream(st, &svc, &payload, chat_body, query, req_start).await
             } else {
-                codex::openai_non_stream(st, &svc, &payload, chat_body, query.as_deref(), req_start).await
+                codex::openai_non_stream(st, &svc, &payload, chat_body, query, req_start).await
             }
         }
         DispatchMode::Direct => {
-            let stream = payload.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+            let stream = payload
+                .get("stream")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             tracing::info!(
                 "[REQ][direct] model={} stream={stream} bytes={} elapsed={:.3}s",
                 payload.get("model").and_then(|v| v.as_str()).unwrap_or(""),
@@ -629,10 +695,9 @@ pub async fn dispatch_request_as(
                 body
             };
             if stream {
-                direct::direct_stream(st, &svc, &path, body, query.as_deref(), req_start, &client_headers)
-                    .await
+                direct::direct_stream(st, &svc, path, body, query, req_start, &client_headers).await
             } else {
-                direct::direct_non_stream(st, &svc, &path, body, query.as_deref(), req_start, &client_headers)
+                direct::direct_non_stream(st, &svc, path, body, query, req_start, &client_headers)
                     .await
             }
         }

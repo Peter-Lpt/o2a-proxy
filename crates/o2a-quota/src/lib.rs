@@ -1,4 +1,4 @@
-//! o2a-quota：订阅额度适配器（对齐 Python `o2a/quota/`，契约见 docs/rust-rewrite.md §9）。
+//! o2a-quota：订阅额度适配器（契约见 docs/rust-rewrite.md §9）。
 //!
 //! 隔离原则（与 Python 版一致）：
 //! 1. 目录隔离：base + registry + 每适配器一文件；新增供应商 = 新文件 + 注册一行

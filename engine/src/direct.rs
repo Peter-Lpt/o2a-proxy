@@ -1,6 +1,5 @@
 //! direct 模式 handler（对齐 Python engine.py `handle_direct_stream` /
 //! `handle_direct_non_stream` / `upstream_direct_headers`）。
-//!
 //! Anthropic 原生透传：请求体除 model/max_tokens 契约注入外原样转发，
 //! 响应原样返回，旁路抓 usage 记统计（message_start / message_delta 的
 //! Anthropic usage、其余事件的 OpenAI usage、prompt_tokens 存在则转换）。
@@ -18,14 +17,19 @@ use o2a_convert::convert_usage;
 
 use crate::handlers::error_response;
 use crate::proxy::{build_target_with_path, merge_request_attribution, stats_meta};
-use crate::sse_pump::{next_chunk, raw_line, send_stream_error, sse_response, split_line};
+use crate::sse_pump::{raw_line, send_stream_error, split_line, sse_response};
+use crate::state::STREAM_TIMEOUT;
 use crate::state::{classify, ServiceState};
+use crate::upstream::{clip, next_chunk_bounded, read_body_timed, send_timed};
 
 /// 上游请求头（对齐 `upstream_direct_headers`）：
 /// Bearer + x-api-key + anthropic-version + 转发客户端 anthropic-beta + 归因头。
 pub fn upstream_direct_headers(svc: &Service, client: Option<&axum::http::HeaderMap>) -> HeaderMap {
     let mut headers = HeaderMap::new();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
     if let Ok(v) = HeaderValue::from_str(&format!("Bearer {}", svc.api_key())) {
         headers.insert(header::AUTHORIZATION, v);
     }
@@ -39,7 +43,10 @@ pub fn upstream_direct_headers(svc: &Service, client: Option<&axum::http::Header
     // 转发客户端 anthropic-beta（prompt caching / web search 等门控特性）
     if let Some(h) = client {
         if let Some(beta) = h.get("anthropic-beta") {
-            headers.insert(header::HeaderName::from_static("anthropic-beta"), beta.clone());
+            headers.insert(
+                header::HeaderName::from_static("anthropic-beta"),
+                beta.clone(),
+            );
         }
     }
     // opencode.ai 会话归因等每请求头（handle_proxy 已在原始 payload 上派生；
@@ -72,31 +79,29 @@ pub async fn direct_stream(
     client_headers: &axum::http::HeaderMap,
 ) -> Response {
     let target = build_target_with_path(svc, path, query);
-    tracing::info!("[FWD][direct] forwarding stream url={target} bytes={}", body.len());
+    tracing::info!(
+        "[FWD][direct] forwarding stream url={target} bytes={}",
+        body.len()
+    );
 
-    let up = st
+    let rb = st
         .client
         .post(&target)
         .headers(upstream_direct_headers(svc, Some(client_headers)))
-        .body(body.clone())
-        .send()
-        .await;
-    let up = match up {
+        .body(body.clone());
+    let up = match send_timed(rb).await {
         Ok(r) => r,
-        Err(e) => {
-            let err = e.to_string();
-            tracing::error!("[direct] upstream failed: {}", &err[..err.len().min(500)]);
+        Err(fail) => {
+            let msg = fail.message();
+            tracing::error!("[direct] {msg}");
             st.stats.record(
                 svc,
                 &svc.model,
                 &json!({}),
-                Some("upstream request failed"),
+                Some(&msg),
                 stats_meta(req_start, None, 0),
             );
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("upstream error: {}", &err[..err.len().min(300)]),
-            );
+            return error_response(fail.status(), &format!("upstream error: {msg}"));
         }
     };
     // 引擎侧自动重试（st.retry.enabled 时）：可重试错误按退避重放；成功则继续正常处理，失败走透传
@@ -107,11 +112,12 @@ pub async fn direct_stream(
         let settings = st.retry.clone();
         let outcome = if settings.enabled {
             o2a_retry::retry_upstream(&settings, o2a_retry::classify, up, || {
-                st.client
+                let rb = st
+                    .client
                     .post(&target)
                     .headers(upstream_direct_headers(svc, Some(client_headers)))
-                    .body(body.clone())
-                    .send()
+                    .body(body.clone());
+                async move { send_timed(rb).await.map_err(|e| e.message()) }
             })
             .await
         } else {
@@ -122,7 +128,7 @@ pub async fn direct_stream(
             Err(ex) => {
                 let status = ex.status;
                 let err = ex.body;
-                tracing::error!("[direct] upstream error {status}: {err}");
+                tracing::error!("[direct] upstream HTTP {status}: {}", clip(&err, 500));
                 o2a_retry::record_retry_decision(status, &err, o2a_retry::classify);
                 let mut resp = error_response(
                     StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
@@ -160,23 +166,41 @@ pub async fn direct_stream(
         let mut first_chunk_ts: Option<Instant> = None;
 
         let mut line_buf: Vec<u8> = Vec::new();
+        let mut first_seen = false;
+        let mut forwarded = false;
+        let mut pump_error: Option<String> = None;
         'pump: loop {
-            let chunk = match next_chunk(&mut up).await {
+            let chunk = match next_chunk_bounded(&mut up, first_seen, STREAM_TIMEOUT).await {
                 Ok(Some(bytes)) => bytes,
-                Ok(None) => break 'pump,
-                Err(msg) => {
-                    tracing::error!("[direct] stream error: {msg}");
+                Ok(None) => {
+                    if !forwarded {
+                        // 200 + 零事件：上游没产出任何东西，不能当成功
+                        let msg = "upstream returned 200 with empty stream".to_string();
+                        tracing::error!("[direct] {msg}");
+                        send_stream_error(&tx, &msg).await;
+                        pump_error = Some(msg);
+                    }
+                    break 'pump;
+                }
+                Err(fail) => {
+                    let msg = fail.message();
+                    tracing::error!("[direct] upstream failed: {msg}");
                     send_stream_error(&tx, &msg).await;
+                    pump_error = Some(msg);
                     break 'pump;
                 }
             };
+            first_seen = true;
             line_buf.extend_from_slice(&chunk);
             while let Some(line) = split_line(&mut line_buf) {
-                // 原样透传（对齐 Python stream_write(resp, line)）
+                // 原样透传
+                forwarded = true;
                 if !raw_line(&tx, &line).await {
                     break 'pump; // ClientGone：静默
                 }
-                let Ok(line) = std::str::from_utf8(&line) else { continue };
+                let Ok(line) = std::str::from_utf8(&line) else {
+                    continue;
+                };
                 let line = line.trim();
                 if !line.starts_with("data:") {
                     continue;
@@ -188,7 +212,9 @@ pub async fn direct_stream(
                 if data == "[DONE]" {
                     break 'pump;
                 }
-                let Ok(ev) = serde_json::from_str::<Value>(data) else { continue };
+                let Ok(ev) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
                 // Anthropic 全量 usage 在 message_start / message_delta
                 match ev.get("type").and_then(|v| v.as_str()) {
                     Some("message_start") => {
@@ -229,9 +255,11 @@ pub async fn direct_stream(
             }
         }
 
-        // finally：usage 兼容两种格式（prompt_tokens 存在 → 转换）；None → 不记
+        // usage 兼容两种格式（prompt_tokens 存在 → 转换）；失败路径即使无 usage 也记一条
+        let error = pump_error.as_deref();
         if let Some(mut u) = latest_usage {
-            let is_openai_style = u.get("prompt_tokens").is_some() || u.get("completion_tokens").is_some();
+            let is_openai_style =
+                u.get("prompt_tokens").is_some() || u.get("completion_tokens").is_some();
             if is_openai_style {
                 u = convert_usage(Some(&u));
             }
@@ -240,8 +268,17 @@ pub async fn direct_stream(
                 &svc_c,
                 &svc_c.model,
                 &u,
-                None,
+                error,
                 stats_meta(req_start, first_chunk_ts, out_tokens),
+            );
+        } else if error.is_some() {
+            // 无 usage 的失败也留一条：否则请求在统计里完全不存在
+            stats.record(
+                &svc_c,
+                &svc_c.model,
+                &json!({}),
+                error,
+                stats_meta(req_start, first_chunk_ts, 0),
             );
         }
         {
@@ -269,29 +306,24 @@ pub async fn direct_non_stream(
         req_start.elapsed().as_secs_f64()
     );
 
-    let up = st
+    let rb = st
         .client
         .post(&target)
         .headers(upstream_direct_headers(svc, Some(client_headers)))
-        .body(body.clone())
-        .send()
-        .await;
-    let up = match up {
+        .body(body.clone());
+    let up = match send_timed(rb).await {
         Ok(r) => r,
-        Err(e) => {
-            let err = e.to_string();
-            tracing::error!("[direct] upstream failed: {}", &err[..err.len().min(500)]);
+        Err(fail) => {
+            let msg = fail.message();
+            tracing::error!("[direct] {msg}");
             st.stats.record(
                 svc,
                 &svc.model,
                 &json!({}),
-                Some("upstream request failed"),
+                Some(&msg),
                 stats_meta(req_start, None, 0),
             );
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("upstream error: {}", &err[..err.len().min(300)]),
-            );
+            return error_response(fail.status(), &format!("upstream error: {msg}"));
         }
     };
     // 引擎侧自动重试（st.retry.enabled 时）：可重试错误按退避重放；成功则继续正常处理，失败走透传
@@ -302,11 +334,12 @@ pub async fn direct_non_stream(
         let settings = st.retry.clone();
         let outcome = if settings.enabled {
             o2a_retry::retry_upstream(&settings, o2a_retry::classify, up, || {
-                st.client
+                let rb = st
+                    .client
                     .post(&target)
                     .headers(upstream_direct_headers(svc, Some(client_headers)))
-                    .body(body.clone())
-                    .send()
+                    .body(body.clone());
+                async move { send_timed(rb).await.map_err(|e| e.message()) }
             })
             .await
         } else {
@@ -340,8 +373,21 @@ pub async fn direct_non_stream(
             }
         }
     };
-    let raw = up.bytes().await.unwrap_or_default();
-
+    let raw = match read_body_timed(up).await {
+        Ok(b) => b,
+        Err(fail) => {
+            let msg = fail.message();
+            tracing::error!("[direct] {msg}");
+            st.stats.record(
+                svc,
+                &svc.model,
+                &json!({}),
+                Some(&msg),
+                stats_meta(req_start, None, 0),
+            );
+            return error_response(fail.status(), &format!("upstream error: {msg}"));
+        }
+    };
     // 旁路提取 usage / 任务状态（解析失败不影响原样返回）
     if let Ok(data) = serde_json::from_slice::<Value>(&raw) {
         let model = data
@@ -367,7 +413,8 @@ pub async fn direct_non_stream(
                 .unwrap_or(0)
                 > 0;
         if has_tokens {
-            st.stats.record(svc, &model, &usage, None, stats_meta(req_start, None, 0));
+            st.stats
+                .record(svc, &model, &usage, None, stats_meta(req_start, None, 0));
         }
         // 任务状态：Anthropic stop_reason == end_turn 视为最终答复
         let stop_reason = data.get("stop_reason").and_then(|v| v.as_str());
@@ -377,7 +424,10 @@ pub async fn direct_non_stream(
     tracing::info!("[direct][nonstream] completed bytes={}", raw.len());
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
         raw,
     )
         .into_response()

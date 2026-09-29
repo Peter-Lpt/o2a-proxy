@@ -1,4 +1,4 @@
-//! 额度适配器注册表 + auto 域名嗅探（对齐 Python `o2a/quota/registry.py`）。
+//! 额度适配器注册表 + auto 域名嗅探。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -8,7 +8,11 @@ use o2a_config::Account;
 use serde_json::Value;
 use url::Url;
 
-use crate::adapters::{self, codex::OpenAICodexAdapter, declarative::DeclarativeQuotaAdapter, local::LocalQuotaAdapter, local_rolling_5h::LocalRolling5hAdapter, manual::ManualQuotaAdapter, opencode_go::OpenCodeGoAdapter, openrouter::OpenRouterAdapter, zai::ZaiAdapter};
+use crate::adapters::{
+    self, codex::OpenAICodexAdapter, declarative::DeclarativeQuotaAdapter,
+    local::LocalQuotaAdapter, local_rolling_5h::LocalRolling5hAdapter, manual::ManualQuotaAdapter,
+    opencode_go::OpenCodeGoAdapter, openrouter::OpenRouterAdapter, zai::ZaiAdapter,
+};
 use crate::base::{make_snapshot, QuotaContext, TTLCache, UPSTREAM_TIMEOUT_S};
 
 /// 适配器协议：fetch(ctx) -> snapshot | None。
@@ -30,7 +34,7 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// 全部 8 个内置适配器（对齐 Python 模块级 register 调用）。
+    /// 全部 8 个内置适配器。
     pub fn standard() -> Self {
         let mut r = Registry {
             adapters: HashMap::new(),
@@ -140,7 +144,7 @@ pub fn resolve_adapter_name(registry: &Registry, account: &Account) -> String {
 /// 取额度快照：优先缓存 → 注册表适配器（1.5s 超时）→ 失败降级 local（标 stale）→
 /// local 也失败 → 最小空窗口快照（标 stale）。适配器异常/超时绝不外泄。
 ///
-/// degrade=false（对齐 Python `degrade` 参数）：不降级、不缓存，直接返回 None。
+/// degrade=false：不降级、不缓存，直接返回 None。
 pub async fn get_snapshot_async(
     registry: &Registry,
     account: &Account,

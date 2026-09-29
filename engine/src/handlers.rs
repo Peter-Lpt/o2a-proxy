@@ -1,7 +1,5 @@
 //! 路由与 GET 端点（对齐 Python engine.py `handle_request` 前半段 + `handle_get` +
 //! `_model_entries` / `_model_entry`）。
-//!
-//! M2 范围：鉴权 → /_reload / /pricing-reload → 503 reloading → GET 端点；
 //! POST 代理分发（claude/codex/direct）为 501 占位，M3/M4 填充。
 
 use std::sync::Arc;
@@ -44,14 +42,17 @@ pub fn error_response(status: StatusCode, message: &str) -> Response {
 
 /// OpenAI 风格错误体（对齐 `openai_error_response`）。
 pub fn openai_error_response(status: StatusCode, message: &str) -> Response {
-    json_response(&json!({"error": {"message": message, "type": "api_error"}}), status)
+    json_response(
+        &json!({"error": {"message": message, "type": "api_error"}}),
+        status,
+    )
 }
 
 async fn handle_any(State(st): State<Arc<ServiceState>>, req: Request) -> Response {
     let path = req.uri().path().to_string();
     let method = req.method().clone();
 
-    // 1) 鉴权（对齐 Python 顺序：鉴权先于 /_reload / 503）
+    // 1) 鉴权
     if !auth::check(&st, req.headers(), &path) {
         return auth::error_response();
     }
@@ -73,7 +74,7 @@ async fn handle_any(State(st): State<Arc<ServiceState>>, req: Request) -> Respon
         return json_response(&json!({"status": "pricing reloaded"}), StatusCode::OK);
     }
     // 4) 重载期间请求明确 503 + Retry-After（/health 保持探活）。
-    //    引擎级标记（对齐 Python 进程级 `_O2A_RELOADING`；测试直连 Router 无引擎时视为未重载）。
+    //    引擎级标记。
     let engine_reloading = st
         .engine
         .as_ref()
@@ -111,11 +112,11 @@ fn client_str(c: o2a_config::ClientKind) -> &'static str {
     }
 }
 
-/// GET 端点分发（对齐 `handle_get`）。
 ///
+/// GET 端点分发。
 /// /quota 与 /pricing-meta 属 M5；未知 GET 路径回退根摘要（对齐 Python）。
 fn handle_get(st: &ServiceState, path: &str, query: Option<&str>) -> Response {
-    let svc = st.service.read().unwrap();
+    let svc = st.service.read().unwrap_or_else(|e| e.into_inner());
     match path {
         "/models" | "/v1/models" => json_response(
             &json!({"object": "list", "data": model_entries(&svc)}),
@@ -139,10 +140,7 @@ fn handle_get(st: &ServiceState, path: &str, query: Option<&str>) -> Response {
         "/stats" => {
             // 对齐 Python：统计禁用时明确报错（不 501）
             if !o2a_stats::is_cache_stats_enabled() {
-                return json_response(
-                    &json!({"error": "cache stats is disabled"}),
-                    StatusCode::OK,
-                );
+                return json_response(&json!({"error": "cache stats is disabled"}), StatusCode::OK);
             }
             let Some(registry) = &st.stats_registry else {
                 return openai_error_response(
@@ -152,7 +150,7 @@ fn handle_get(st: &ServiceState, path: &str, query: Option<&str>) -> Response {
             };
             let qp = query_params(query);
             let period = qp.get("period").map(String::as_str).unwrap_or("day");
-            let svc = st.service.read().unwrap();
+            let svc = st.service.read().unwrap_or_else(|e| e.into_inner());
             match qp.get("account") {
                 // 账号级聚合：归并该账号下所有服务的 summary（load_config 反查，对齐 Python）
                 Some(account_id) => {

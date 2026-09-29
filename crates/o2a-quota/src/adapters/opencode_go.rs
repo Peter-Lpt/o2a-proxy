@@ -10,7 +10,7 @@
 
 use std::time::Duration;
 
-use chrono::{NaiveDateTime};
+use chrono::NaiveDateTime;
 use serde_json::Value;
 
 use crate::adapters::openrouter::or_first;
@@ -24,7 +24,11 @@ pub struct OpenCodeGoAdapter;
 
 /// 优先 quota.url；否则由账号 openai_url 去掉 /chat/completions 推导；缺省 opencode.ai。
 fn resolve_base(ctx: &QuotaContext, cfg: &serde_json::Map<String, Value>) -> String {
-    if let Some(u) = cfg.get("url").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(u) = cfg
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         return u.trim_end_matches('/').to_string();
     }
     let oa = ctx.account.openai_url.trim().to_string();
@@ -43,7 +47,9 @@ async fn get_text(
     url: &str,
     headers: &[(&str, String)],
 ) -> Result<String, QuotaError> {
-    let mut req = session.get(url).timeout(Duration::from_secs_f64(UPSTREAM_TIMEOUT_S));
+    let mut req = session
+        .get(url)
+        .timeout(Duration::from_secs_f64(UPSTREAM_TIMEOUT_S));
     for (k, v) in headers {
         req = req.header(*k, v);
     }
@@ -85,8 +91,15 @@ fn extract_v2(data: &Value, now: &NaiveDateTime) -> Vec<Value> {
             w.get("resetsAt").cloned().unwrap_or(Value::Null),
             w.get("reset_at").cloned().unwrap_or(Value::Null),
         ]);
-        let reset_at = parse_resets_at(&reset_raw).map(|dt| dt.format("%Y-%m-%dT%H:%M:%S").to_string());
-        windows.push(empty_window(kind, "percent", percent, Some(100.0), reset_at));
+        let reset_at =
+            parse_resets_at(&reset_raw).map(|dt| dt.format("%Y-%m-%dT%H:%M:%S").to_string());
+        windows.push(empty_window(
+            kind,
+            "percent",
+            percent,
+            Some(100.0),
+            reset_at,
+        ));
     }
     let _ = now;
     windows
@@ -124,7 +137,10 @@ fn extract(data: &Value) -> (Value, Value) {
 
 /// 工作区 id 仅做安全转义（对齐 Python `_quote`，避免引入额外依赖）。
 fn quote(value: &str) -> String {
-    value.replace('/', "%2F").replace('?', "%3F").replace('#', "%23")
+    value
+        .replace('/', "%2F")
+        .replace('?', "%3F")
+        .replace('#', "%23")
 }
 
 fn label_to_kind(label: &str) -> Option<&'static str> {
@@ -178,9 +194,11 @@ fn ctx_iso(dt: &NaiveDateTime) -> String {
 /// 解析工作区 SSR HTML 中的用量窗口（unit="percent"，0-100 整数）。
 pub fn parse_ssr_windows(html: &str, now: &NaiveDateTime) -> Vec<Value> {
     let item_re = regex::Regex::new(r#"<div[^>]*data-slot="usage-item""#).expect("static regex");
-    let label_re = regex::Regex::new(r#"data-slot="usage-label"[^>]*>([^<]+)<"#).expect("static regex");
-    let value_re = regex::Regex::new(r#"data-slot="usage-value"[\s\S]*?<!--\$-->\s*(\d+)\s*<!--/-->"#)
-        .expect("static regex");
+    let label_re =
+        regex::Regex::new(r#"data-slot="usage-label"[^>]*>([^<]+)<"#).expect("static regex");
+    let value_re =
+        regex::Regex::new(r#"data-slot="usage-value"[\s\S]*?<!--\$-->\s*(\d+)\s*<!--/-->"#)
+            .expect("static regex");
     let reset_re = regex::Regex::new(
         r#"data-slot="reset-time"[\s\S]*?(?:Resets in|重置于)(?:<!--/-->\s*)?([\s\S]*?)(?:<!--/-->|</span>|</div>)"#,
     )
@@ -190,17 +208,15 @@ pub fn parse_ssr_windows(html: &str, now: &NaiveDateTime) -> Vec<Value> {
     for (i, &start) in starts.iter().enumerate() {
         let end = starts.get(i + 1).copied().unwrap_or(html.len());
         let block = &html[start..end];
-        let (Some(label_cap), Some(value_cap)) = (label_re.captures(block), value_re.captures(block))
+        let (Some(label_cap), Some(value_cap)) =
+            (label_re.captures(block), value_re.captures(block))
         else {
             continue;
         };
         let Some(kind) = label_to_kind(label_cap[1].trim()) else {
             continue;
         };
-        let percent = value_cap[1]
-            .parse::<f64>()
-            .unwrap_or(0.0)
-            .clamp(0.0, 100.0);
+        let percent = value_cap[1].parse::<f64>().unwrap_or(0.0).clamp(0.0, 100.0);
         let reset_sec = reset_re
             .captures(block)
             .map(|c| parse_duration_to_sec(c[1].as_ref()))
@@ -211,7 +227,13 @@ pub fn parse_ssr_windows(html: &str, now: &NaiveDateTime) -> Vec<Value> {
         } else {
             None
         };
-        windows.push(empty_window(kind, "percent", percent, Some(100.0), reset_at));
+        windows.push(empty_window(
+            kind,
+            "percent",
+            percent,
+            Some(100.0),
+            reset_at,
+        ));
     }
     windows
 }
@@ -279,8 +301,7 @@ impl QuotaAdapter for OpenCodeGoAdapter {
                 };
                 let v2 = extract_v2(&data, &now);
                 if !v2.is_empty() {
-                    let snap =
-                        make_snapshot(self.name(), v2, self.source(), None, false, &now);
+                    let snap = make_snapshot(self.name(), v2, self.source(), None, false, &now);
                     return Ok(Some(snap));
                 }
                 let (usage, limit) = extract(&data);
@@ -296,14 +317,9 @@ impl QuotaAdapter for OpenCodeGoAdapter {
                 } else {
                     0.0
                 };
-                let limit_f = if truthy(&limit) {
-                    limit.as_f64()
-                } else {
-                    None
-                };
+                let limit_f = if truthy(&limit) { limit.as_f64() } else { None };
                 let windows = vec![empty_window("month", "usd", used, limit_f, None)];
-                let snap =
-                    make_snapshot(self.name(), windows, self.source(), None, false, &now);
+                let snap = make_snapshot(self.name(), windows, self.source(), None, false, &now);
                 return Ok(Some(snap));
             }
         }
@@ -398,14 +414,9 @@ impl QuotaAdapter for OpenCodeGoAdapter {
                 } else {
                     0.0
                 };
-                let limit_f = if truthy(&limit) {
-                    limit.as_f64()
-                } else {
-                    None
-                };
+                let limit_f = if truthy(&limit) { limit.as_f64() } else { None };
                 let windows = vec![empty_window("month", "usd", used, limit_f, None)];
-                let snap =
-                    make_snapshot(self.name(), windows, self.source(), None, false, &now);
+                let snap = make_snapshot(self.name(), windows, self.source(), None, false, &now);
                 return Ok(Some(snap));
             }
         }

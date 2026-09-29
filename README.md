@@ -545,6 +545,13 @@ cd desktop/src-tauri && cargo test   # 桌面端 Rust 单测（进程管理 / �
 - **不要提交 `config.json`**：包含 API Key，已加入 `.gitignore`
 - **建议启用 `auth_token`**：生产环境保护代理接口
 - **限制访问**：默认只监听 `127.0.0.1`，不要暴露到公网
+- **非回环监听必须有凭证**：服务级 `listen_host` 写成 `0.0.0.0` 等非回环地址、同时未设 `auth_token` 时，
+  引擎**拒绝启动该服务**（否则同网段任何人都能用这个账号的额度）。要对外提供服务就填一个 `auth_token`，
+  或把它拴在反向代理后面。
+- **`/v1/messages/count_tokens` 本地回答**：该端点是上下文预算查询，不是生成请求。上游为 OpenAI chat 时
+  没有对应端点，引擎按请求体本地估算后直接返回 `{"input_tokens": N}`（ASCII 约 4 字符/token、CJK 约
+  1 字符/token，计入 system 与 tools schema）；上游为 Anthropic 原生（`api: anthropic-messages`）时照旧
+  透传，由上游给出准确值。
 
 ## 许可证
 

@@ -1,10 +1,9 @@
-//! claude 模式 handler（对齐 Python engine.py `handle_claude_stream` /
-//! `handle_claude_non_stream`）。
-//!
+//! claude 模式 handler：Anthropic Messages 入站 → OpenAI Chat 上游。
 //! 流式：上游 Chat SSE 按行切分 → [`o2a_convert::ChunkTranslator`] 翻译 →
-//! 客户端 SSE 逐事件写出。多路收尾（[DONE] / EOF / 总超时）全部幂等。
-//! 客户端断连：axum body 接收端被 drop → channel send 失败 → pump 退出并
-//! drop 上游响应 → 上游连接取消（对齐 Python ClientGone / CancelledError）。
+//! 客户端 SSE 逐事件写出。收尾路径（[DONE] / EOF / 总超时 / 读错误 / 客户端断连）
+//! 全部幂等，且**每一路都把终态写进统计**（失败不得静默）。
+//! 客户端断连：body 接收端被 drop → channel send 失败 → 泵退出并 drop 上游响应
+//! → 上游连接取消。
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -19,13 +18,10 @@ use o2a_convert::{anthropic_stop_reason, ChunkTranslator};
 
 use crate::handlers::error_response;
 use crate::proxy::{build_target, upstream_headers, StatsMeta, STREAM_TIMEOUT};
-use crate::sse_pump::{
-    next_chunk, send_stream_error, sse_response, sse_send, split_line, PumpOutcome, SseTx,
-};
+use crate::sse_pump::{split_line, sse_response, sse_send, PumpOutcome, SseTx};
 use crate::state::{classify, ServiceState};
-
-/// 请求截止：总超时按"距请求开始的耗时"判定（对齐 Python `req_elapsed > STREAM_TIMEOUT`），
-/// 读间隔另有同值超时兜底（对齐 aiohttp sock_read=STREAM_TIMEOUT）。
+use crate::upstream::{clip, next_chunk_bounded, read_body_timed, send_timed};
+/// 请求截止：总超时按"距请求开始的耗时"判定。
 struct Clock {
     req_start: Instant,
     first_chunk_ts: Option<Instant>,
@@ -33,7 +29,10 @@ struct Clock {
 
 impl Clock {
     fn new(req_start: Instant) -> Self {
-        Self { req_start, first_chunk_ts: None }
+        Self {
+            req_start,
+            first_chunk_ts: None,
+        }
     }
 
     fn note_first_chunk(&mut self) {
@@ -63,36 +62,37 @@ pub async fn handle_stream(
     let body = serde_json::to_vec(openai_req).unwrap_or_default();
     let body_len = body.len();
     tracing::info!(
-        "[FWD] forwarding stream model={} url={target} timeout=120s payload_bytes={body_len} elapsed_since_req={:.3}s",
+        "[FWD] forwarding stream model={} url={target} payload_bytes={body_len} elapsed_since_req={:.3}s",
         openai_req.get("model").and_then(|v| v.as_str()).unwrap_or(""),
         req_start.elapsed().as_secs_f64()
     );
 
-    let up = st
+    let rb = st
         .client
         .post(&target)
         .headers(upstream_headers(svc))
-        .body(body.clone())
-        .send()
-        .await;
-
-    let up = match up {
+        .body(body.clone());
+    let up = match send_timed(rb).await {
         Ok(r) => r,
-        Err(e) => {
-            let err = e.to_string();
-            tracing::error!("[FWD] Upstream request failed: {}", &err[..err.len().min(500)]);
-            tracing::error!("Sent request: {}", crate::proxy::payload_summary(openai_req, body_len));
-            st.stats.record(svc,
-                openai_req.get("model").and_then(|v| v.as_str()).unwrap_or(&svc.model),
+        Err(fail) => {
+            let msg = fail.message();
+            tracing::error!("[FWD] {msg}");
+            tracing::error!(
+                "Sent request: {}",
+                crate::proxy::payload_summary(openai_req, body_len)
+            );
+            st.stats.record(
+                svc,
+                openai_req
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&svc.model),
                 &json!({}),
-                Some("upstream request failed"),
+                Some(&msg),
                 crate::proxy::stats_meta(req_start, None, 0),
             );
-            // 响应头未发出，可正常回 502
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("upstream error: {}", &err[..err.len().min(300)]),
-            );
+            // 响应头尚未发出，按失败分类回 502
+            return error_response(fail.status(), &format!("upstream error: {msg}"));
         }
     };
 
@@ -103,11 +103,12 @@ pub async fn handle_stream(
         let settings = st.retry.clone();
         let outcome = if settings.enabled {
             o2a_retry::retry_upstream(&settings, o2a_retry::qianwen::classify, up, || {
-                st.client
+                let rb = st
+                    .client
                     .post(&target)
                     .headers(upstream_headers(svc))
-                    .body(body.clone())
-                    .send()
+                    .body(body.clone());
+                async move { send_timed(rb).await.map_err(|e| e.message()) }
             })
             .await
         } else {
@@ -118,8 +119,7 @@ pub async fn handle_stream(
             Err(ex) => {
                 let status = ex.status;
                 let err_body = ex.body;
-                tracing::error!("Upstream error {status}: {err_body}");
-                tracing::error!("Sent request: {}", crate::proxy::payload_summary(openai_req, body_len));
+                tracing::error!("Upstream error {status}: {}", clip(&err_body, 500));
                 o2a_retry::record_retry_decision(status, &err_body, o2a_retry::qianwen::classify);
                 let mut resp = error_response(
                     StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
@@ -131,8 +131,12 @@ pub async fn handle_stream(
                     resp.headers_mut(),
                     o2a_retry::qianwen::classify,
                 );
-                st.stats.record(svc,
-                    openai_req.get("model").and_then(|v| v.as_str()).unwrap_or(&svc.model),
+                st.stats.record(
+                    svc,
+                    openai_req
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&svc.model),
                     &json!({}),
                     Some(&format!("upstream HTTP {status}")),
                     crate::proxy::stats_meta(req_start, None, 0),
@@ -141,7 +145,10 @@ pub async fn handle_stream(
             }
         }
     };
-    tracing::info!("[FWD] upstream connected status=200 connect_time={:.2}s", req_start.elapsed().as_secs_f64());
+    tracing::info!(
+        "[FWD] upstream connected status=200 connect_time={:.2}s",
+        req_start.elapsed().as_secs_f64()
+    );
 
     // 客户端 SSE 响应通道：接收端被 drop（客户端断连）时 send 失败 → pump 退出
     let (tx, rx) = mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(32);
@@ -166,16 +173,48 @@ pub async fn handle_stream(
         }
         match end {
             PumpOutcome::Completed => {
-                stats.record(&svc_for_stats, tr.model(), tr.usage(), None, clock.meta(
-                    tr.usage().get("output_tokens").and_then(|v| v.as_i64()).unwrap_or(0),
-                ));
+                stats.record(
+                    &svc_for_stats,
+                    tr.model(),
+                    tr.usage(),
+                    None,
+                    clock.meta(
+                        tr.usage()
+                            .get("output_tokens")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0),
+                    ),
+                );
             }
             PumpOutcome::Error(msg) => {
-                stats.record(&svc_for_stats, tr.model(), tr.usage(), Some(&msg), clock.meta(
-                    tr.usage().get("output_tokens").and_then(|v| v.as_i64()).unwrap_or(0),
-                ));
+                stats.record(
+                    &svc_for_stats,
+                    tr.model(),
+                    tr.usage(),
+                    Some(&msg),
+                    clock.meta(
+                        tr.usage()
+                            .get("output_tokens")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0),
+                    ),
+                );
             }
-            PumpOutcome::ClientGone => {}
+            PumpOutcome::ClientGone => {
+                // 客户端自己断了：不是上游故障，但仍必须留一条记录
+                stats.record(
+                    &svc_for_stats,
+                    tr.model(),
+                    tr.usage(),
+                    Some("client disconnected"),
+                    clock.meta(
+                        tr.usage()
+                            .get("output_tokens")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0),
+                    ),
+                );
+            }
         }
         tracing::info!(
             "[STREAM] ended finished={} total_elapsed={:.2}s",
@@ -187,7 +226,8 @@ pub async fn handle_stream(
     sse_response(rx)
 }
 
-/// SSE 行缓冲 + chunk 消费循环（协议差异面：ChunkTranslator 翻译 + Clock 总超时）。
+/// SSE 行缓冲 + chunk 消费循环：翻译上游 chunk；收尾路径（[DONE]/EOF/超时/读错误）
+/// 在这里统一判定，每一路都返回明确的 [`PumpOutcome`]。
 async fn pump_loop(
     mut up: reqwest::Response,
     tx: SseTx,
@@ -195,10 +235,22 @@ async fn pump_loop(
     clock: &mut Clock,
 ) -> PumpOutcome {
     let mut line_buf: Vec<u8> = Vec::new();
+    let mut first_seen = false;
     loop {
-        let chunk = match next_chunk(&mut up).await {
+        let chunk = match next_chunk_bounded(&mut up, first_seen, STREAM_TIMEOUT).await {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
+                if !tr.is_started() {
+                    // 200 + 零事件不是「空回复」，是协议违规：不能上报成功
+                    let msg = "upstream returned 200 with empty stream".to_string();
+                    tracing::error!("[STREAM] {msg}");
+                    for ev in tr.on_error(&msg) {
+                        if !sse_send(&tx, &ev).await {
+                            return PumpOutcome::ClientGone;
+                        }
+                    }
+                    return PumpOutcome::Error(msg);
+                }
                 // 上游 EOF 未收 [DONE]：补发终止事件，避免客户端挂起
                 for ev in tr.on_eof() {
                     if !sse_send(&tx, &ev).await {
@@ -207,19 +259,23 @@ async fn pump_loop(
                 }
                 return PumpOutcome::Completed;
             }
-            Err(msg) => {
-                // 读间隔超时 / 上游读错误（对齐 Python 循环内 except → 流内 error 事件）
-                tracing::error!("Stream error: {msg}");
-                if tr.is_started() && !send_stream_error(&tx, &msg).await {
-                    return PumpOutcome::ClientGone;
+            Err(fail) => {
+                let msg = fail.message();
+                tracing::error!("[STREAM] upstream failed: {msg}");
+                // 无论是否已开块都要发终止帧：未 started 时先补 message_start，
+                // 否则客户端会收到一个没有起始事件的流。
+                for ev in tr.on_error(&msg) {
+                    if !sse_send(&tx, &ev).await {
+                        return PumpOutcome::ClientGone;
+                    }
                 }
                 return PumpOutcome::Error(msg);
             }
         };
+        first_seen = true;
         clock.note_first_chunk();
 
-        // 总超时：关全部开块 → 已开始则 max_tokens 停止 + message_stop（对齐
-        // Python 循环顶部的 req_elapsed 判定，graceful 而非 error）
+        // 总超时：关全部开块 → 已开始则 max_tokens 停止 + message_stop（graceful 而非 error）
         if clock.total_elapsed_exceeded() {
             tracing::warn!(
                 "[STREAM] timeout after {:.1}s (limit={}s)",
@@ -236,7 +292,9 @@ async fn pump_loop(
 
         line_buf.extend_from_slice(&chunk);
         while let Some(line) = split_line(&mut line_buf) {
-            let Ok(line) = std::str::from_utf8(&line) else { continue };
+            let Ok(line) = std::str::from_utf8(&line) else {
+                continue;
+            };
             let line = line.trim();
             if !line.starts_with("data:") {
                 continue;
@@ -253,7 +311,9 @@ async fn pump_loop(
             if data.is_empty() {
                 continue;
             }
-            let Ok(chunk) = serde_json::from_str::<Value>(data) else { continue };
+            let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
             for ev in tr.on_chunk(&chunk) {
                 if !sse_send(&tx, &ev).await {
                     return PumpOutcome::ClientGone;
@@ -263,9 +323,7 @@ async fn pump_loop(
     }
 }
 
-// ---------------------------------------------------------------------------
-// 非流式（对齐 handle_claude_non_stream）
-// ---------------------------------------------------------------------------
+// ---- 非流式 ----
 
 pub async fn handle_non_stream(
     st: Arc<ServiceState>,
@@ -278,36 +336,36 @@ pub async fn handle_non_stream(
     let body = serde_json::to_vec(openai_req).unwrap_or_default();
     let body_len = body.len();
     tracing::info!(
-        "[FWD] forwarding(non-stream) model={} url={target} timeout=120s payload_bytes={body_len} elapsed_since_req={:.3}s",
+        "[FWD] forwarding(non-stream) model={} url={target} payload_bytes={body_len} elapsed_since_req={:.3}s",
         openai_req.get("model").and_then(|v| v.as_str()).unwrap_or(""),
         req_start.elapsed().as_secs_f64()
     );
 
-    let up = st
+    let rb = st
         .client
         .post(&target)
         .headers(upstream_headers(svc))
-        .body(body.clone())
-        .send()
-        .await;
-
-    let up = match up {
+        .body(body.clone());
+    let up = match send_timed(rb).await {
         Ok(r) => r,
-        Err(e) => {
-            let err = e.to_string();
-            tracing::error!("[FWD] Upstream request failed: {}", &err[..err.len().min(500)]);
-            tracing::error!("Sent request: {}", crate::proxy::payload_summary(openai_req, body_len));
+        Err(fail) => {
+            let msg = fail.message();
+            tracing::error!("[FWD] {msg}");
+            tracing::error!(
+                "Sent request: {}",
+                crate::proxy::payload_summary(openai_req, body_len)
+            );
             st.stats.record(
                 svc,
-                openai_req.get("model").and_then(|v| v.as_str()).unwrap_or(&svc.model),
+                openai_req
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&svc.model),
                 &json!({}),
-                Some("upstream request failed"),
+                Some(&msg),
                 crate::proxy::stats_meta(req_start, None, 0),
             );
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("upstream error: {}", &err[..err.len().min(300)]),
-            );
+            return error_response(fail.status(), &format!("upstream error: {msg}"));
         }
     };
 
@@ -318,11 +376,12 @@ pub async fn handle_non_stream(
         let settings = st.retry.clone();
         let outcome = if settings.enabled {
             o2a_retry::retry_upstream(&settings, o2a_retry::qianwen::classify, up, || {
-                st.client
+                let rb = st
+                    .client
                     .post(&target)
                     .headers(upstream_headers(svc))
-                    .body(body.clone())
-                    .send()
+                    .body(body.clone());
+                async move { send_timed(rb).await.map_err(|e| e.message()) }
             })
             .await
         } else {
@@ -334,7 +393,10 @@ pub async fn handle_non_stream(
                 let status = ex.status;
                 let err_body = ex.body;
                 tracing::error!("Upstream error {status}: {err_body}");
-                tracing::error!("Sent request: {}", crate::proxy::payload_summary(openai_req, body_len));
+                tracing::error!(
+                    "Sent request: {}",
+                    crate::proxy::payload_summary(openai_req, body_len)
+                );
                 o2a_retry::record_retry_decision(status, &err_body, o2a_retry::qianwen::classify);
                 let mut resp = error_response(
                     StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
@@ -348,7 +410,10 @@ pub async fn handle_non_stream(
                 );
                 st.stats.record(
                     svc,
-                    openai_req.get("model").and_then(|v| v.as_str()).unwrap_or(&svc.model),
+                    openai_req
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&svc.model),
                     &json!({}),
                     Some(&format!("upstream HTTP {status}")),
                     crate::proxy::stats_meta(req_start, None, 0),
@@ -357,8 +422,37 @@ pub async fn handle_non_stream(
             }
         }
     };
-    let raw_text = up.text().await.unwrap_or_default();
+    // 读失败必须显式失败：上游返回 200 但连接中断时，绝不能回一个空的 200
+    let raw_text = match read_body_timed(up).await {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(fail) => {
+            let msg = fail.message();
+            tracing::error!("[NONSTREAM] {msg}");
+            st.stats.record(
+                svc,
+                openai_req
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&svc.model),
+                &json!({}),
+                Some(&msg),
+                crate::proxy::stats_meta(req_start, None, 0),
+            );
+            return error_response(fail.status(), &format!("upstream error: {msg}"));
+        }
+    };
     let Ok(raw) = serde_json::from_str::<Value>(&raw_text) else {
+        tracing::error!("[NONSTREAM] upstream 200 but body is not json");
+        st.stats.record(
+            svc,
+            openai_req
+                .get("model")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&svc.model),
+            &json!({}),
+            Some("upstream 200 with non-json body"),
+            crate::proxy::stats_meta(req_start, None, 0),
+        );
         return error_response(StatusCode::BAD_GATEWAY, "upstream error: invalid json body");
     };
 
@@ -373,7 +467,11 @@ pub async fn handle_non_stream(
     let mut finish_reason = "stop";
     let mut tool_calls: Vec<Value> = Vec::new();
     let mut reasoning_content = String::new();
-    if let Some(choice) = raw.get("choices").and_then(|v| v.as_array()).and_then(|a| a.first()) {
+    if let Some(choice) = raw
+        .get("choices")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+    {
         let message = choice.get("message").cloned().unwrap_or(json!({}));
         if let Some(c) = message.get("content").and_then(|v| v.as_str()) {
             content = c.to_string();
@@ -452,13 +550,19 @@ pub async fn handle_non_stream(
         crate::proxy::stats_meta(
             req_start,
             None,
-            converted.get("output_tokens").and_then(|v| v.as_i64()).unwrap_or(0),
+            converted
+                .get("output_tokens")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0),
         ),
     );
 
     (
         StatusCode::OK,
-        [(axum::http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+        [(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
         serde_json::to_vec(&json!({
             "id": raw.get("id").and_then(|v| v.as_str()).unwrap_or("proxy-msg"),
             "type": "message",

@@ -248,7 +248,17 @@ fn recalc_cost(
             "cumulative": {"tokens": cum}
         }))
     };
-    crate::pricing::resolve_cost(pricing, model, input, read, write, output, &keys, service_id, ctx.as_ref())
+    crate::pricing::resolve_cost(
+        pricing,
+        model,
+        input,
+        read,
+        write,
+        output,
+        &keys,
+        service_id,
+        ctx.as_ref(),
+    )
 }
 
 /// 读取 config.json 的服务列表，返回（服务总数, 订阅制 pricing=none 服务名集合）。
@@ -342,19 +352,42 @@ fn build_month_cum(dir: &Path, month_prefix: &str) -> MonthCum {
         if !(name.starts_with(&format!("{month_prefix}-")) && name.ends_with(".jsonl")) {
             continue;
         }
-        let Ok(s) = std::fs::read_to_string(entry.path()) else { continue };
+        let Ok(s) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
         for line in s.lines() {
-            let Ok(rec) = serde_json::from_str::<Value>(line.trim()) else { continue };
-            let ts = rec.get("timestamp").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let Ok(rec) = serde_json::from_str::<Value>(line.trim()) else {
+                continue;
+            };
+            let ts = rec
+                .get("timestamp")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             if ts.is_empty() {
                 continue;
             }
-            let acc = rec.get("account").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let tokens = (rec.get("input_tokens").and_then(|v| v.as_i64()).unwrap_or(0)
-                + rec.get("cache_read_tokens").and_then(|v| v.as_i64()).unwrap_or(0)
-                + rec.get("cache_write_tokens").and_then(|v| v.as_i64()).unwrap_or(0)
-                + rec.get("output_tokens").and_then(|v| v.as_i64()).unwrap_or(0))
-                as f64;
+            let acc = rec
+                .get("account")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let tokens = (rec
+                .get("input_tokens")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                + rec
+                    .get("cache_read_tokens")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0)
+                + rec
+                    .get("cache_write_tokens")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0)
+                + rec
+                    .get("output_tokens")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0)) as f64;
             per_acc.entry(acc).or_default().push((ts, tokens));
         }
     }
@@ -370,7 +403,10 @@ fn build_month_cum(dir: &Path, month_prefix: &str) -> MonthCum {
         }
         entries.insert(acc, (tss, pref));
     }
-    MonthCum { month: month_prefix.to_string(), entries }
+    MonthCum {
+        month: month_prefix.to_string(),
+        entries,
+    }
 }
 
 /// 读取某天原始记录，并统一按当前定价重算 cost 字段。
@@ -420,14 +456,22 @@ fn read_records(
                 .filter(|m| date_str.len() >= 7 && &date_str[..7] == &m.month)
                 .map(|m| m.entries_before(&account, &ts))
                 .unwrap_or(0.0);
-            let sid = rec
-                .get("service_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let sid = rec.get("service_id").and_then(|v| v.as_str()).unwrap_or("");
             let batch = rec.get("batch").and_then(|v| v.as_bool()).unwrap_or(false);
             rec["cost"] = json!(recalc_cost(
-                &price_model, input, read, write, output, pricing, &account, aliases, no_cost,
-                &ts, cum, sid, batch,
+                &price_model,
+                input,
+                read,
+                write,
+                output,
+                pricing,
+                &account,
+                aliases,
+                no_cost,
+                &ts,
+                cum,
+                sid,
+                batch,
             ));
             rec
         })
@@ -525,12 +569,7 @@ fn sum_by_model(records: &[Value], service: &str, service_id: &str, primary: &st
 
 /// 按服务聚合（“全部”视图下展示各服务用量/错误，多服务 UI 支持）。
 /// 具体服务视图仍返回该服务的单条聚合。
-fn sum_by_service(
-    records: &[Value],
-    service: &str,
-    service_id: &str,
-    primary: &str,
-) -> Vec<Value> {
+fn sum_by_service(records: &[Value], service: &str, service_id: &str, primary: &str) -> Vec<Value> {
     let mut map: BTreeMap<String, Agg> = BTreeMap::new();
     for rec in records {
         let svc = match rec.get("service").and_then(|v| v.as_str()) {
@@ -636,7 +675,8 @@ fn agg_from_json(v: &Value) -> Agg {
         write: v["write"].as_i64().unwrap_or(0),
         output: v["output"].as_i64().unwrap_or(0),
         cost: v["cost"].as_f64().unwrap_or(0.0),
-        total_duration_ms: v["avgDurationMs"].as_f64().unwrap_or(0.0) * v["requests"].as_f64().unwrap_or(0.0),
+        total_duration_ms: v["avgDurationMs"].as_f64().unwrap_or(0.0)
+            * v["requests"].as_f64().unwrap_or(0.0),
         first_token_samples: v["firstTokenSamples"].as_i64().unwrap_or(0),
         total_first_token_ms: v["totalFirstTokenMs"].as_f64().unwrap_or(0.0),
         token_speed_samples: v["tokenSpeedSamples"].as_i64().unwrap_or(0),
@@ -712,7 +752,11 @@ struct SlotCache {
 
 impl SlotCache {
     fn new(ttl_ms: u64, max: usize) -> Self {
-        Self { ttl: Duration::from_millis(ttl_ms), max, map: Default::default() }
+        Self {
+            ttl: Duration::from_millis(ttl_ms),
+            max,
+            map: Default::default(),
+        }
     }
 
     fn get(&self, key: &str) -> Option<Value> {
@@ -764,7 +808,6 @@ pub fn get_stats(
         end.unwrap_or(""),
         model,
         via
-    
     );
     if let Some(cache) = &*STATS_CACHE.lock().unwrap() {
         if let Some(mut v) = cache.get(&key) {
@@ -773,7 +816,9 @@ pub fn get_stats(
             return Ok(v);
         }
     }
-    let out = get_stats_impl(dir, service, service_id, primary, range, start, end, model, via)?;
+    let out = get_stats_impl(
+        dir, service, service_id, primary, range, start, end, model, via,
+    )?;
     STATS_CACHE
         .lock()
         .unwrap()
@@ -803,7 +848,11 @@ fn get_stats_impl(
     let cur_hour = now.format("%H").to_string();
 
     // 自定义区间：range="custom" 且 start/end 均可解析、start<=end 时生效
-    let rng = if RANGE_KEYS.contains(&range) { range } else { "today" };
+    let rng = if RANGE_KEYS.contains(&range) {
+        range
+    } else {
+        "today"
+    };
     let mut is_custom = false;
     let (cur, prev) = if rng == "custom" {
         let parse = |s: Option<&str>| s.and_then(|v| NaiveDate::parse_from_str(v, "%Y-%m-%d").ok());
@@ -883,14 +932,11 @@ fn get_stats_impl(
         .unwrap_or_else(|| {
             json!({"hour": cur_hour, "requests":0,"errors":0,"input":0,"read":0,"write":0,"output":0,"cost":0,"hitRate":0,"coverage":0,"avgDurationMs":0,"avgFirstTokenMs":0,"avgTokensPerSec":0})
         });
-    let today_obj = today_day
-        .as_ref()
-        .map(day_to_series)
-        .unwrap_or_else(|| {
-            let mut v = zero_day(&today_str);
-            v["date"] = json!(today_str);
-            v
-        });
+    let today_obj = today_day.as_ref().map(day_to_series).unwrap_or_else(|| {
+        let mut v = zero_day(&today_str);
+        v["date"] = json!(today_str);
+        v
+    });
     let mut month_total = Agg::default();
     let mut month_days = 0usize;
     for (ds, recs) in &by_date {
@@ -933,8 +979,14 @@ fn get_stats_impl(
     };
     let (series_kind, series): (&str, Vec<Value>) = match rng {
         // 单日区间（今日/昨日档、自定义单选某一天）一律按分钟展示，与“今日”粒度一致
-        "today" | "yesterday" => ("minute", minute_series(&range_records, service, service_id, primary)),
-        "custom" if custom_len <= 1 => ("minute", minute_series(&range_records, service, service_id, primary)),
+        "today" | "yesterday" => (
+            "minute",
+            minute_series(&range_records, service, service_id, primary),
+        ),
+        "custom" if custom_len <= 1 => (
+            "minute",
+            minute_series(&range_records, service, service_id, primary),
+        ),
         // 多日区间（本周/近7天/自定义跨天）按日
         _ => ("day", daily_series(&by_date, &cur)),
     };
@@ -961,7 +1013,9 @@ fn get_stats_impl(
 
     // 历史数据可用性：供前端在“今日/当前区间为空”时提示用户查看旧数据
     let available_dates = list_data_dates(dir);
-    let has_older_data = available_dates.iter().any(|d| d.as_str() < today_str.as_str());
+    let has_older_data = available_dates
+        .iter()
+        .any(|d| d.as_str() < today_str.as_str());
     let last_data_date = available_dates.last().cloned().unwrap_or_default();
 
     Ok(json!({
@@ -1002,7 +1056,15 @@ fn get_stats_impl(
 }
 
 /// 支持的区间 key（custom 由 start/end 参数驱动）
-const RANGE_KEYS: [&str; 7] = ["today", "yesterday", "week", "lastweek", "month", "lastmonth", "custom"];
+const RANGE_KEYS: [&str; 7] = [
+    "today",
+    "yesterday",
+    "week",
+    "lastweek",
+    "month",
+    "lastmonth",
+    "custom",
+];
 
 fn range_label(r: &str) -> &str {
     match r {
@@ -1031,7 +1093,10 @@ fn prev_label(r: &str) -> &str {
 fn span_for(range: &str, today: NaiveDate) -> ((NaiveDate, NaiveDate), (NaiveDate, NaiveDate)) {
     let one = chrono::Duration::days(1);
     match range {
-        "yesterday" => ((today - one, today - one), (today - one * 2, today - one * 2)),
+        "yesterday" => (
+            (today - one, today - one),
+            (today - one * 2, today - one * 2),
+        ),
         "week" => {
             let mon = monday_of(today);
             ((mon, today), (mon - one * 7, mon - one))
@@ -1081,7 +1146,10 @@ fn date_range(start: NaiveDate, end: NaiveDate) -> Vec<NaiveDate> {
 }
 
 /// 收集闭区间内的所有记录（记录已按 service 过滤）
-fn collect_records(by_date: &BTreeMap<String, Vec<Value>>, span: &(NaiveDate, NaiveDate)) -> Vec<Value> {
+fn collect_records(
+    by_date: &BTreeMap<String, Vec<Value>>,
+    span: &(NaiveDate, NaiveDate),
+) -> Vec<Value> {
     let mut out = Vec::new();
     for d in date_range(span.0, span.1) {
         let ds = d.format("%Y-%m-%d").to_string();
@@ -1101,12 +1169,7 @@ fn agg_of_records(records: &[Value]) -> Value {
 }
 
 /// 今日逐分钟序列，label 用 "HH:MM"（完整时间戳过长导致横轴标签重叠）
-fn minute_series(
-    records: &[Value],
-    service: &str,
-    service_id: &str,
-    primary: &str,
-) -> Vec<Value> {
+fn minute_series(records: &[Value], service: &str, service_id: &str, primary: &str) -> Vec<Value> {
     aggregate_minutes(records, service, service_id, primary)
         .into_iter()
         .map(|mut v| {
@@ -1118,7 +1181,10 @@ fn minute_series(
 }
 
 // 多日逐日序列（区间内每天零值补齐），label 为 "MM-DD"
-fn daily_series(by_date: &BTreeMap<String, Vec<Value>>, span: &(NaiveDate, NaiveDate)) -> Vec<Value> {
+fn daily_series(
+    by_date: &BTreeMap<String, Vec<Value>>,
+    span: &(NaiveDate, NaiveDate),
+) -> Vec<Value> {
     let mut out = Vec::new();
     for d in date_range(span.0, span.1) {
         let ds = d.format("%Y-%m-%d").to_string();
@@ -1138,7 +1204,12 @@ fn daily_series(by_date: &BTreeMap<String, Vec<Value>>, span: &(NaiveDate, Naive
 /// 高频轮询下避免重复全量读取。
 static LIVE_CACHE: Mutex<Option<SlotCache>> = Mutex::new(None);
 
-pub fn get_live(dir: &Path, service: &str, service_id: &str, primary: &str) -> Result<Value, String> {
+pub fn get_live(
+    dir: &Path,
+    service: &str,
+    service_id: &str,
+    primary: &str,
+) -> Result<Value, String> {
     // 缓存 key 带上日期：跨天时避免命中昨天日期的旧缓存（防御旧记录混入新列表）
     let today_str = chrono::Local::now().format("%Y-%m-%d").to_string();
     let key = format!(
@@ -1163,7 +1234,12 @@ pub fn get_live(dir: &Path, service: &str, service_id: &str, primary: &str) -> R
     Ok(out)
 }
 
-fn get_live_impl(dir: &Path, service: &str, service_id: &str, primary: &str) -> Result<Value, String> {
+fn get_live_impl(
+    dir: &Path,
+    service: &str,
+    service_id: &str,
+    primary: &str,
+) -> Result<Value, String> {
     let pricing = load_pricing(dir);
     let aliases = load_account_aliases(dir);
     let (_svc_total, no_cost_services) = load_services_pricing(dir);
@@ -1173,14 +1249,23 @@ fn get_live_impl(dir: &Path, service: &str, service_id: &str, primary: &str) -> 
     // 不依赖 jsonl 行顺序（写进程时钟抖动/交错时依然严格按时间排序）；
     // 再按 timestamp 的日期段过滤：当天文件里可能残留跨天写入的旧时间戳记录
     // （写进程跨午夜/系统时钟回拨），实时列表只应展示当天。
-    let mut records: Vec<Value> =
-        read_records(&dir, &today_str, &pricing, &aliases, &no_cost_services, Some(&month_cum))
-            .into_iter()
-            .filter(|r| {
-                r["timestamp"].as_str().unwrap_or("").starts_with(&today_str)
-                    && matches_service(r, service, service_id, primary)
-            })
-            .collect();
+    let mut records: Vec<Value> = read_records(
+        &dir,
+        &today_str,
+        &pricing,
+        &aliases,
+        &no_cost_services,
+        Some(&month_cum),
+    )
+    .into_iter()
+    .filter(|r| {
+        r["timestamp"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with(&today_str)
+            && matches_service(r, service, service_id, primary)
+    })
+    .collect();
     records.sort_by(|a, b| {
         let ta = a["timestamp"].as_str().unwrap_or("");
         let tb = b["timestamp"].as_str().unwrap_or("");
@@ -1222,7 +1307,8 @@ pub fn get_daily(
     let pricing = load_pricing(dir);
     let aliases = load_account_aliases(dir);
     let (_svc_total, no_cost_services) = load_services_pricing(dir);
-    let s = NaiveDate::parse_from_str(start, "%Y-%m-%d").unwrap_or_else(|_| chrono::Local::now().date_naive());
+    let s = NaiveDate::parse_from_str(start, "%Y-%m-%d")
+        .unwrap_or_else(|_| chrono::Local::now().date_naive());
     let e = NaiveDate::parse_from_str(end, "%Y-%m-%d").unwrap_or(s);
     let (s, e) = if s <= e { (s, e) } else { (e, s) };
     // 按月懒构建累计（自定义区间可能跨月）
@@ -1233,12 +1319,22 @@ pub fn get_daily(
         let month_cum = cum_by_month
             .entry(ds[..7].to_string())
             .or_insert_with(|| build_month_cum(dir, &ds[..7]));
-        let recs = read_records(dir, &ds, &pricing, &aliases, &no_cost_services, Some(month_cum));
+        let recs = read_records(
+            dir,
+            &ds,
+            &pricing,
+            &aliases,
+            &no_cost_services,
+            Some(month_cum),
+        );
         let mut req = 0usize;
         let mut cost = 0.0f64;
         // token 口径与顶部 KPI 一致：input + cache_read + output（不含 cache_write）
         let mut tokens = 0i64;
-        for r in recs.iter().filter(|r| matches_service(r, service, service_id, primary)) {
+        for r in recs
+            .iter()
+            .filter(|r| matches_service(r, service, service_id, primary))
+        {
             req += 1;
             cost += r["cost"].as_f64().unwrap_or(0.0);
             tokens += r["input_tokens"].as_i64().unwrap_or(0)
@@ -1288,7 +1384,10 @@ mod tests {
             }
         });
         fs::write(
-            dir.join("cache_stats").join("summary").join("svc1").join(format!("{date}.json")),
+            dir.join("cache_stats")
+                .join("summary")
+                .join("svc1")
+                .join(format!("{date}.json")),
             serde_json::to_string(&summary).unwrap(),
         )
         .unwrap();
@@ -1324,7 +1423,18 @@ mod tests {
         )
         .unwrap();
 
-        let out = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "today", None, None, "", "").unwrap();
+        let out = get_stats(
+            &dir.join("cache_stats"),
+            "svc1",
+            "",
+            "svc1",
+            "today",
+            None,
+            None,
+            "",
+            "",
+        )
+        .unwrap();
         assert_eq!(out["current"]["requests"], 3);
         assert_eq!(out["current"]["hitRate"], 0.2857142857142857);
         assert_eq!(out["today"]["requests"], 3);
@@ -1339,29 +1449,75 @@ mod tests {
         assert_eq!(out["prevAgg"]["requests"], 0);
 
         // 昨日：单日与“今日”一致按分钟展示（测试数据只有今天，昨日序列为空）
-        let y = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "yesterday", None, None, "", "").unwrap();
+        let y = get_stats(
+            &dir.join("cache_stats"),
+            "svc1",
+            "",
+            "svc1",
+            "yesterday",
+            None,
+            None,
+            "",
+            "",
+        )
+        .unwrap();
         assert_eq!(y["range"], "yesterday");
         assert_eq!(y["seriesKind"], "minute");
         assert_eq!(y["series"].as_array().unwrap().len(), 0);
         assert_eq!(y["rangeAgg"]["requests"], 0);
 
         // 本月：逐日序列
-        let m = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "month", None, None, "", "").unwrap();
+        let m = get_stats(
+            &dir.join("cache_stats"),
+            "svc1",
+            "",
+            "svc1",
+            "month",
+            None,
+            None,
+            "",
+            "",
+        )
+        .unwrap();
         assert_eq!(m["seriesKind"], "day");
         assert!(m["series"].as_array().unwrap().len() >= 1);
 
         // 上周 / 上月：同样为逐日序列，无数据时请求数为 0
-        let lw = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "lastweek", None, None, "", "").unwrap();
+        let lw = get_stats(
+            &dir.join("cache_stats"),
+            "svc1",
+            "",
+            "svc1",
+            "lastweek",
+            None,
+            None,
+            "",
+            "",
+        )
+        .unwrap();
         assert_eq!(lw["seriesKind"], "day");
         assert_eq!(lw["rangeAgg"]["requests"], 0);
-        let lm = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "lastmonth", None, None, "", "").unwrap();
+        let lm = get_stats(
+            &dir.join("cache_stats"),
+            "svc1",
+            "",
+            "svc1",
+            "lastmonth",
+            None,
+            None,
+            "",
+            "",
+        )
+        .unwrap();
         assert_eq!(lm["seriesKind"], "day");
         assert_eq!(lm["rangeAgg"]["requests"], 0);
 
         // 自定义区间：跨多天 → 逐日；单日 → 逐分钟
         let d = now.date_naive();
         let ds = d.format("%Y-%m-%d").to_string();
-        let prev_ds = (d - chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
+        let prev_ds = (d - chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
         let c = get_stats(
             &dir.join("cache_stats"),
             "svc1",
@@ -1461,7 +1617,18 @@ mod tests {
         .unwrap();
 
         // 不带模型过滤：全量口径
-        let all = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "today", None, None, "", "").unwrap();
+        let all = get_stats(
+            &dir.join("cache_stats"),
+            "svc1",
+            "",
+            "svc1",
+            "today",
+            None,
+            None,
+            "",
+            "",
+        )
+        .unwrap();
         assert_eq!(all["today"]["requests"], 3);
         assert_eq!(all["rangeAgg"]["requests"], 3);
         assert_eq!(all["series"].as_array().unwrap().len(), 3);
@@ -1470,7 +1637,18 @@ mod tests {
         assert_eq!(all["models"].as_array().unwrap().len(), 2);
 
         // 过滤 m1：所有输出只剩 m1 的 2 条；models 全集仍含两个模型
-        let f = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "today", None, None, "m1", "").unwrap();
+        let f = get_stats(
+            &dir.join("cache_stats"),
+            "svc1",
+            "",
+            "svc1",
+            "today",
+            None,
+            None,
+            "m1",
+            "",
+        )
+        .unwrap();
         assert_eq!(f["model"], "m1");
         assert_eq!(f["current"]["requests"], 2);
         assert_eq!(f["today"]["requests"], 2);
@@ -1485,13 +1663,35 @@ mod tests {
         assert_eq!(f["models"].as_array().unwrap().len(), 2);
 
         // 过滤 m2：只剩 1 条
-        let g = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "today", None, None, "m2", "").unwrap();
+        let g = get_stats(
+            &dir.join("cache_stats"),
+            "svc1",
+            "",
+            "svc1",
+            "today",
+            None,
+            None,
+            "m2",
+            "",
+        )
+        .unwrap();
         assert_eq!(g["today"]["requests"], 1);
         assert_eq!(g["rangeAgg"]["requests"], 1);
         assert_eq!(g["models"].as_array().unwrap().len(), 2);
 
         // 不存在的模型：全部归零但不报错
-        let n = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "today", None, None, "nope", "").unwrap();
+        let n = get_stats(
+            &dir.join("cache_stats"),
+            "svc1",
+            "",
+            "svc1",
+            "today",
+            None,
+            None,
+            "nope",
+            "",
+        )
+        .unwrap();
         assert_eq!(n["today"]["requests"], 0);
         assert_eq!(n["rangeAgg"]["requests"], 0);
         assert_eq!(n["models"].as_array().unwrap().len(), 2);
@@ -1509,7 +1709,9 @@ mod tests {
 
         let now = chrono::Local::now();
         let today = now.format("%Y-%m-%d").to_string();
-        let yesterday = (now - chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
+        let yesterday = (now - chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
         let rec = |ts: &str| {
             json!({
                 "timestamp": ts,
@@ -1596,18 +1798,51 @@ mod tests {
         .unwrap();
 
         // 按量服务：有费用、显示费用
-        let paid = get_stats(&dir.join("cache_stats"), "paid", "", "paid", "today", None, None, "", "").unwrap();
+        let paid = get_stats(
+            &dir.join("cache_stats"),
+            "paid",
+            "",
+            "paid",
+            "today",
+            None,
+            None,
+            "",
+            "",
+        )
+        .unwrap();
         assert_eq!(paid["showCost"], true);
         assert_eq!(paid["today"]["cost"], 1.0); // 1M input × 1/百万
 
         // 订阅制服务：费用恒 0、隐藏费用
-        let sub = get_stats(&dir.join("cache_stats"), "sub", "", "sub", "today", None, None, "", "").unwrap();
+        let sub = get_stats(
+            &dir.join("cache_stats"),
+            "sub",
+            "",
+            "sub",
+            "today",
+            None,
+            None,
+            "",
+            "",
+        )
+        .unwrap();
         assert_eq!(sub["showCost"], false);
         assert_eq!(sub["today"]["cost"], 0.0);
         assert_eq!(sub["today"]["cost"], 0.0);
 
         // 全部视图：存在按量服务 → 仍显示费用（订阅制贡献 0）
-        let all = get_stats(&dir.join("cache_stats"), "", "", "", "today", None, None, "", "").unwrap();
+        let all = get_stats(
+            &dir.join("cache_stats"),
+            "",
+            "",
+            "",
+            "today",
+            None,
+            None,
+            "",
+            "",
+        )
+        .unwrap();
         assert_eq!(all["showCost"], true);
         assert_eq!(all["today"]["cost"], 1.0);
 
@@ -1630,7 +1865,18 @@ mod tests {
             ),
         )
         .unwrap();
-        let all_sub = get_stats(&dir.join("cache_stats"), "", "", "", "month", None, None, "", "").unwrap();
+        let all_sub = get_stats(
+            &dir.join("cache_stats"),
+            "",
+            "",
+            "",
+            "month",
+            None,
+            None,
+            "",
+            "",
+        )
+        .unwrap();
         assert_eq!(all_sub["showCost"], false);
         assert_eq!(all_sub["today"]["cost"], 0.0);
 
@@ -1674,12 +1920,40 @@ mod tests {
         )
         .unwrap();
 
-        let out = get_stats(&dir.join("cache_stats"), "new-name", "", "new-name", "today", None, None, "", "").unwrap();
-        assert_eq!(out["today"]["requests"], 1, "改名后历史记录应按 service_id 命中");
-        assert_eq!(out["byService"][0]["service"], "new-name", "byService 应显示当前名");
+        let out = get_stats(
+            &dir.join("cache_stats"),
+            "new-name",
+            "",
+            "new-name",
+            "today",
+            None,
+            None,
+            "",
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            out["today"]["requests"], 1,
+            "改名后历史记录应按 service_id 命中"
+        );
+        assert_eq!(
+            out["byService"][0]["service"], "new-name",
+            "byService 应显示当前名"
+        );
 
         // 不相关服务过滤不到
-        let other = get_stats(&dir.join("cache_stats"), "zzz", "", "zzz", "today", None, None, "", "").unwrap();
+        let other = get_stats(
+            &dir.join("cache_stats"),
+            "zzz",
+            "",
+            "zzz",
+            "today",
+            None,
+            None,
+            "",
+            "",
+        )
+        .unwrap();
         assert_eq!(other["today"]["requests"], 0);
 
         let _ = fs::remove_dir_all(&dir);
@@ -1730,7 +2004,18 @@ mod tests {
         )
         .unwrap();
 
-        let out = get_stats(&dir.join("cache_stats"), "", "", "", "today", None, None, "", "entry").unwrap();
+        let out = get_stats(
+            &dir.join("cache_stats"),
+            "",
+            "",
+            "",
+            "today",
+            None,
+            None,
+            "",
+            "entry",
+        )
+        .unwrap();
         let rows = out["byAccount"].as_array().unwrap();
         assert_eq!(rows.len(), 2, "两个账号各一行: {rows:?}");
         assert_eq!(rows[0]["accountName"], "账号A", "请求量多的账号在前");
@@ -1756,7 +2041,10 @@ mod tests {
             std::fs::write(root.join("pricing.json"), "{\"x\":1}").unwrap();
             std::fs::write(root.join("config.json"), "{\"accounts\":[]}").unwrap();
 
-            assert_eq!(find_up(&stats_dir, "pricing.json"), root.join("pricing.json"));
+            assert_eq!(
+                find_up(&stats_dir, "pricing.json"),
+                root.join("pricing.json")
+            );
             assert_eq!(find_up(&stats_dir, "config.json"), root.join("config.json"));
 
             // 定价/别名正常加载
@@ -1809,10 +2097,32 @@ mod tests {
         .unwrap();
 
         // 不过滤 = 全部 3 条（服务页口径不变）
-        let all = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "today", None, None, "", "").unwrap();
+        let all = get_stats(
+            &dir.join("cache_stats"),
+            "svc1",
+            "",
+            "svc1",
+            "today",
+            None,
+            None,
+            "",
+            "",
+        )
+        .unwrap();
         assert_eq!(all["current"]["requests"], 3);
         // via=entry = 只有 1 条
-        let entry = get_stats(&dir.join("cache_stats"), "svc1", "", "svc1", "today", None, None, "", "entry").unwrap();
+        let entry = get_stats(
+            &dir.join("cache_stats"),
+            "svc1",
+            "",
+            "svc1",
+            "today",
+            None,
+            None,
+            "",
+            "entry",
+        )
+        .unwrap();
         assert_eq!(entry["current"]["requests"], 1);
 
         let _ = fs::remove_dir_all(&dir);

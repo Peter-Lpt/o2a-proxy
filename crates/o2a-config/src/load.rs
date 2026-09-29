@@ -1,4 +1,4 @@
-//! auth.json / config.json 加载、旧结构迁移、service_ids 惰性写回（对齐 Python `o2a/config.py` 加载逻辑）。
+//! auth.json / config.json 加载、旧结构迁移、service_ids 惰性写回。
 
 use std::collections::HashMap;
 use std::fs;
@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 use crate::model::{
-    coerce_int, normalize_pricing_value, truthy, Account, ClientKind, ModelsMap, ModelPolicy,
+    coerce_int, normalize_pricing_value, truthy, Account, ClientKind, ModelPolicy, ModelsMap,
     OpenaiApi, PricingMode, Service, ThinkingMode, UpstreamApi,
 };
 use crate::paths::{normalize_openai_url, resolve_auth_path, resolve_config_path};
@@ -239,7 +239,12 @@ pub struct StatsSettings {
 pub fn resolve_stats_settings(config: &Value) -> StatsSettings {
     let enabled = crate::paths::env_value("CACHE_STATS_ENABLED")
         .map(|v| matches!(v.to_lowercase().as_str(), "true" | "1" | "yes"))
-        .unwrap_or_else(|| config.get("cache_stats_enabled").map(truthy).unwrap_or(true));
+        .unwrap_or_else(|| {
+            config
+                .get("cache_stats_enabled")
+                .map(truthy)
+                .unwrap_or(true)
+        });
     let dir = crate::paths::env_value("CACHE_STATS_DIR")
         .map(PathBuf::from)
         .or_else(|| {
@@ -309,10 +314,13 @@ pub fn resolve_retry_settings(config: &Value) -> RetrySettings {
         None => false,
     };
     let max_attempts = match obj.get("max_attempts") {
-        Some(v) => v.as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or_else(|| {
-            tracing::warn!("[config] retry.max_attempts 非法，回退默认 5");
-            5
-        }),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or_else(|| {
+                tracing::warn!("[config] retry.max_attempts 非法，回退默认 5");
+                5
+            }),
         None => 5,
     };
     let base_ms = match obj.get("base_ms") {
@@ -331,9 +339,19 @@ pub fn resolve_retry_settings(config: &Value) -> RetrySettings {
     };
     if max_ms < base_ms {
         tracing::warn!("[config] retry.max_ms({max_ms}) < base_ms({base_ms})，回退 max_ms=base_ms");
-        RetrySettings { enabled, max_attempts, base_ms, max_ms: base_ms }
+        RetrySettings {
+            enabled,
+            max_attempts,
+            base_ms,
+            max_ms: base_ms,
+        }
     } else {
-        RetrySettings { enabled, max_attempts, base_ms, max_ms }
+        RetrySettings {
+            enabled,
+            max_attempts,
+            base_ms,
+            max_ms,
+        }
     }
 }
 
@@ -432,7 +450,10 @@ pub fn resolve_entry_settings(config: &Value) -> EntrySettings {
             .trim()
             .to_string(),
         // 只认 JSON 布尔（不走服务层的 truthy：字符串 "false" 会被当成真）；非布尔 = false
-        override_model: obj.get("override_model").and_then(Value::as_bool).unwrap_or(false),
+        override_model: obj
+            .get("override_model")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     }
 }
 
@@ -485,14 +506,21 @@ pub fn parse_accounts(config: &Value, auth: &HashMap<String, String>) -> Vec<Acc
             let embedded = a.get("api_key").and_then(Value::as_str).unwrap_or("");
             Account {
                 api_key: resolve_api_key(auth, &id, &name, embedded),
-                openai_url: normalize_openai_url(a.get("openai_url").and_then(Value::as_str).unwrap_or("")),
+                openai_url: normalize_openai_url(
+                    a.get("openai_url").and_then(Value::as_str).unwrap_or(""),
+                ),
                 anthropic_url: a
                     .get("anthropic_url")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim()
                     .to_string(),
-                api: a.get("api").and_then(Value::as_str).unwrap_or("").trim().to_string(),
+                api: a
+                    .get("api")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
                 quota_source: a
                     .get("quota_source")
                     .and_then(Value::as_str)
@@ -522,7 +550,11 @@ fn parse_thinking_mode(v: Option<&Value>, svc_name: &str) -> ThinkingMode {
             other => other.to_string(),
         })
         .unwrap_or_else(|| "auto".to_string());
-    let raw = if raw.is_empty() { "auto".to_string() } else { raw };
+    let raw = if raw.is_empty() {
+        "auto".to_string()
+    } else {
+        raw
+    };
     match raw.as_str() {
         "auto" => ThinkingMode::Auto,
         "passthrough" => ThinkingMode::Passthrough,
@@ -582,7 +614,10 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
 
         for (i, svc_raw) in services_raw.iter().enumerate() {
             // mode 字段：仅作旧结构 client 推导与非法跳过判定
-            let mode_str = svc_raw.get("mode").and_then(Value::as_str).unwrap_or("claude");
+            let mode_str = svc_raw
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("claude");
             if !matches!(mode_str, "claude" | "codex" | "direct" | "auto") {
                 continue; // 未知模式跳过
             }
@@ -614,14 +649,20 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
                     let acc = Account {
                         api_key: resolve_api_key(&auth, &id, &name, embedded),
                         openai_url: normalize_openai_url(
-                            svc.get("openai_base_url").and_then(Value::as_str).unwrap_or(""),
+                            svc.get("openai_base_url")
+                                .and_then(Value::as_str)
+                                .unwrap_or(""),
                         ),
                         anthropic_url: svc
                             .get("anthropic_base_url")
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_string(),
-                        api: svc.get("api").and_then(Value::as_str).unwrap_or("").to_string(),
+                        api: svc
+                            .get("api")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
                         quota_source: "auto".to_string(),
                         quota: None,
                         id: id.clone(),
@@ -641,7 +682,10 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
             };
             let api = parse_openai_api(api_str, &svc_name_for_warn);
 
-            let upstream_api = match svc.get("upstream_api").and_then(Value::as_str).unwrap_or("openai-completions")
+            let upstream_api = match svc
+                .get("upstream_api")
+                .and_then(Value::as_str)
+                .unwrap_or("openai-completions")
             {
                 "openai-responses" => UpstreamApi::OpenaiResponses,
                 "openai-completions" => UpstreamApi::OpenaiCompletions,
@@ -669,7 +713,10 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
             };
 
             // pricing：对象形式校验后原样保留；字符串仅 "" / "none" 合法
-            let pricing_raw = svc.get("pricing").cloned().unwrap_or(Value::String(String::new()));
+            let pricing_raw = svc
+                .get("pricing")
+                .cloned()
+                .unwrap_or(Value::String(String::new()));
             match &pricing_raw {
                 Value::Object(_) => {
                     normalize_pricing_value(&pricing_raw); // 校验（非法 mode 回退 token）
@@ -697,7 +744,11 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| top_auth_token.clone());
 
-            let model_policy = match svc.get("model_policy").and_then(Value::as_str).unwrap_or("clamp") {
+            let model_policy = match svc
+                .get("model_policy")
+                .and_then(Value::as_str)
+                .unwrap_or("clamp")
+            {
                 "reject" => ModelPolicy::Reject,
                 "passthrough" => ModelPolicy::Passthrough,
                 "clamp" => ModelPolicy::Clamp,
@@ -759,7 +810,10 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
                     .trim()
                     .to_string(),
                 enabled: parse_service_enabled(svc.get("enabled")),
-                autostart: svc.get("autostart").map(|v| v == &Value::Bool(true) || v == &Value::String("true".to_string())).unwrap_or(false),
+                autostart: svc
+                    .get("autostart")
+                    .map(|v| v == &Value::Bool(true) || v == &Value::String("true".to_string()))
+                    .unwrap_or(false),
                 models,
                 models_map: ModelsMap(models_map),
                 model_policy,
@@ -803,11 +857,13 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
             let target = crate::paths::env_value("DASHSCOPE_URL").unwrap_or_else(|| {
                 "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions".to_string()
             });
-            let host = crate::paths::env_value("PROXY_HOST").unwrap_or_else(|| "127.0.0.1".to_string());
+            let host =
+                crate::paths::env_value("PROXY_HOST").unwrap_or_else(|| "127.0.0.1".to_string());
             let port = crate::paths::env_value("PROXY_PORT")
                 .and_then(|v| v.parse::<i64>().ok())
                 .unwrap_or(8317);
-            let model = crate::paths::env_value("PROXY_MODEL").unwrap_or_else(|| "qwen-plus".to_string());
+            let model =
+                crate::paths::env_value("PROXY_MODEL").unwrap_or_else(|| "qwen-plus".to_string());
             let max_tokens = crate::paths::env_value("PROXY_MAX_TOKENS")
                 .and_then(|v| v.parse::<i64>().ok())
                 .unwrap_or(4096);
@@ -863,7 +919,6 @@ pub fn load_config() -> Vec<Service> {
     load_config_at(&resolve_config_path())
 }
 
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -890,7 +945,10 @@ mod tests {
         let e = resolve_entry_settings(&cfg);
         assert_eq!(e.port, 12000);
         assert_eq!(e.auth_token, "tok");
-        assert_eq!(e.providers, vec![("deepseek-v4.1-flash".to_string(), "svc-a".to_string())]);
+        assert_eq!(
+            e.providers,
+            vec![("deepseek-v4.1-flash".to_string(), "svc-a".to_string())]
+        );
 
         // 非法值回退默认
         let cfg: Value = serde_json::json!({"entry": {"port": 99999, "providers": "x"}});
@@ -915,14 +973,16 @@ mod tests {
         assert_eq!(e.accounts, vec!["acc-1".to_string(), "aliyun".to_string()]);
         assert_eq!(
             e.models,
-            vec!["deepseek-v4.1-flash".to_string(), "aliyun/qwen3.8-flash".to_string()]
+            vec![
+                "deepseek-v4.1-flash".to_string(),
+                "aliyun/qwen3.8-flash".to_string()
+            ]
         );
         assert_eq!(e.model, "deepseek-v4.1-flash");
         assert!(e.override_model);
 
         // 写错类型（字符串/对象）= 空，不报错
-        let cfg: Value =
-            serde_json::json!({"entry": {"accounts": "acc-1", "models": {"a": 1}, "override_model": "x"}});
+        let cfg: Value = serde_json::json!({"entry": {"accounts": "acc-1", "models": {"a": 1}, "override_model": "x"}});
         let e = resolve_entry_settings(&cfg);
         assert!(e.accounts.is_empty());
         assert!(e.models.is_empty());

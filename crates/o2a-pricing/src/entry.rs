@@ -1,5 +1,4 @@
 //! 单条目归一化（元组形态）：从 desktop/src-tauri/src/pricing.rs 逐字提取。
-//!
 //! 供 `evaluate` 使用；返回 (components, modifiers)。
 //! Python 侧 dict 形态归一化见 `schema` 模块（fingerprint 用）。
 
@@ -69,7 +68,9 @@ fn v1_modifiers(entry: &Value) -> Vec<Value> {
             let Some(range) = t.get("range").and_then(|v| v.as_str()) else {
                 continue;
             };
-            let Some(parsed) = parse_range(range) else { continue };
+            let Some(parsed) = parse_range(range) else {
+                continue;
+            };
             let mut spec = serde_json::json!({"upto": parsed.1});
             let mut ov = serde_json::Map::new();
             for (src, dst) in [
@@ -132,7 +133,10 @@ pub fn parse_range(text: &str) -> Option<(i64, Option<i64>)> {
             'g' | 'G' => (&p[..p.len() - 1], 1024 * 1024 * 1024),
             _ => (p, 1),
         };
-        head.trim().parse::<f64>().ok().map(|v| (v * mult as f64) as i64)
+        head.trim()
+            .parse::<f64>()
+            .ok()
+            .map(|v| (v * mult as f64) as i64)
     };
     let low = num(low_s).unwrap_or(0);
     let high = num(high_s)?;
@@ -162,7 +166,8 @@ mod tests {
 
     #[test]
     fn v1_explicit_cache_hit_miss() {
-        let entry = serde_json::json!({"tiers": [{"input": 2.0, "cache_hit": 0.5, "cache_miss": 2.5}]});
+        let entry =
+            serde_json::json!({"tiers": [{"input": 2.0, "cache_hit": 0.5, "cache_miss": 2.5}]});
         let (comps, _) = entry_to_v2(&entry).unwrap();
         assert_eq!(comps["cache_read"], 0.5);
         assert_eq!(comps["cache_write"], 2.5);
@@ -187,7 +192,8 @@ mod tests {
 
     #[test]
     fn output_thinking_carried() {
-        let entry = serde_json::json!({"tiers": [{"input": 1.0, "output": 4.0, "output_thinking": 8.0}]});
+        let entry =
+            serde_json::json!({"tiers": [{"input": 1.0, "output": 4.0, "output_thinking": 8.0}]});
         let (comps, _) = entry_to_v2(&entry).unwrap();
         assert_eq!(comps["output_thinking"], 8.0);
     }

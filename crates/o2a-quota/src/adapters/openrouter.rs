@@ -10,16 +10,16 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::base::{empty_window, make_snapshot, truthy, QuotaContext, QuotaError, UPSTREAM_TIMEOUT_S};
+use crate::base::{
+    empty_window, make_snapshot, truthy, QuotaContext, QuotaError, UPSTREAM_TIMEOUT_S,
+};
 use crate::registry::QuotaAdapter;
 
 pub struct OpenRouterAdapter;
 
 /// `or` 链取第一个 truthy 值（Python falsy 穿透语义），全 falsy → Null。
 pub(crate) fn or_first(vals: Vec<Value>) -> Value {
-    vals.into_iter()
-        .find(truthy)
-        .unwrap_or(Value::Null)
+    vals.into_iter().find(truthy).unwrap_or(Value::Null)
 }
 
 #[async_trait::async_trait]
@@ -103,20 +103,9 @@ impl QuotaAdapter for OpenRouterAdapter {
         } else {
             0.0
         };
-        let limit_f = if truthy(&limit) {
-            limit.as_f64()
-        } else {
-            None
-        };
+        let limit_f = if truthy(&limit) { limit.as_f64() } else { None };
         let windows = vec![empty_window("month", "usd", used, limit_f, None)];
-        let snap = make_snapshot(
-            self.name(),
-            windows,
-            self.source(),
-            None,
-            false,
-            &ctx.now(),
-        );
+        let snap = make_snapshot(self.name(), windows, self.source(), None, false, &ctx.now());
         Ok(Some(snap))
     }
 }

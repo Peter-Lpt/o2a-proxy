@@ -1,7 +1,7 @@
-//! 上游重试 —— 厂商无关通用核心:错误分类(`Retry`/`ErrorInfo`)、退避(`Backoff`)、
-//! 重放循环(`retry_upstream`)、透传钩子(日志 + 标准 Retry-After 头)。
-//! 厂商判据表以分类函数注入(千问见 [`crate::qianwen`])。
-//! 不变量:流式首字节下发后绝不重试;判定不可重试的错误不消耗重试预算。
+//! 上游重试 —— 与厂商无关的通用核心：错误分类（`Retry`/`ErrorInfo`）、退避（`Backoff`）、
+//! 重放循环（`retry_upstream`）、透传钩子（日志 + 标准 Retry-After 头）。
+//! 厂商判据表以分类函数注入（千问见 [`crate::qianwen`]）。
+//! 不变量：流式首字节下发后绝不重试；判定不可重试的错误不消耗重试预算。
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -84,12 +84,20 @@ impl ErrorInfo {
     /// 用通用规则判定(HTTP 层面;无厂商错误码表)。
     #[allow(dead_code)] // 公开 API:厂商分类表未覆盖时调用方可直接使用
     pub fn classify(&self) -> Retry {
-        classify(self.status, self.code.as_deref().unwrap_or(""), &self.message)
+        classify(
+            self.status,
+            self.code.as_deref().unwrap_or(""),
+            &self.message,
+        )
     }
 
     /// 用注入的厂商分类函数判定(如 `o2a_retry::qianwen::classify`)。
     pub fn classify_with(&self, classify: fn(StatusCode, &str, &str) -> Retry) -> Retry {
-        classify(self.status, self.code.as_deref().unwrap_or(""), &self.message)
+        classify(
+            self.status,
+            self.code.as_deref().unwrap_or(""),
+            &self.message,
+        )
     }
 }
 
@@ -185,8 +193,20 @@ impl Backoff {
 
     /// 确定性策略(测试用)。
     #[allow(dead_code)]
-    pub fn sealed(max_attempts: usize, base: Duration, max: Duration, jitter_ratio: f64, seed: u64) -> Self {
-        Backoff { max_attempts, base, max, jitter_ratio, seed }
+    pub fn sealed(
+        max_attempts: usize,
+        base: Duration,
+        max: Duration,
+        jitter_ratio: f64,
+        seed: u64,
+    ) -> Self {
+        Backoff {
+            max_attempts,
+            base,
+            max,
+            jitter_ratio,
+            seed,
+        }
     }
 
     /// 第 `attempt` 次(1-based)重试前应等待的时长。
@@ -295,7 +315,7 @@ pub async fn retry_upstream<F, Fut>(
 ) -> Result<reqwest::Response, RetryExhausted>
 where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = reqwest::Result<reqwest::Response>>,
+    Fut: std::future::Future<Output = Result<reqwest::Response, String>>,
 {
     if !settings.enabled || first.status().is_success() {
         return Ok(first);
@@ -313,7 +333,12 @@ where
         let bytes = match cur.bytes().await {
             Ok(b) => b,
             // 读不到 body(连接中断等):视为无法判定/恢复,交调用方透传(空体)
-            Err(_) => return Err(RetryExhausted { status, body: String::new() }),
+            Err(_) => {
+                return Err(RetryExhausted {
+                    status,
+                    body: String::new(),
+                })
+            }
         };
         let body = String::from_utf8_lossy(&bytes).into_owned();
         let retry_after = parse_retry_after(&headers);
@@ -322,7 +347,10 @@ where
         if !decision.retryable() {
             tracing::debug!(
                 status = status.as_u16(),
-                code = ErrorInfo::parse(status, &body).code.as_deref().unwrap_or(""),
+                code = ErrorInfo::parse(status, &body)
+                    .code
+                    .as_deref()
+                    .unwrap_or(""),
                 msg = body.as_str(),
                 reason = decision.reason(),
                 "upstream error NOT retryable; no more attempts, passthrough",
@@ -368,10 +396,11 @@ where
                         retries,
                         max = settings.max_attempts,
                         error = %e,
-                        "upstream send failed during retry; treating as transient",
                     );
                     if backoff.exhausted(retries + 1) {
-                        tracing::warn!("retry budget exhausted on send failure; passthrough last HTTP error");
+                        tracing::warn!(
+                            "retry budget exhausted on send failure; passthrough last HTTP error"
+                        );
                         return Err(RetryExhausted { status, body });
                     }
                     tokio::time::sleep(backoff.delay(retries + 1, None)).await;
@@ -453,7 +482,10 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE,
             StatusCode::GATEWAY_TIMEOUT,
         ] {
-            assert!(classify(s, "", "").retryable(), "5xx should be retryable: {s}");
+            assert!(
+                classify(s, "", "").retryable(),
+                "5xx should be retryable: {s}"
+            );
         }
         // 429 在通用层默认可重试(错误码细判由厂商分类表注入)
         assert!(classify(StatusCode::TOO_MANY_REQUESTS, "", "").retryable());
@@ -463,7 +495,10 @@ mod tests {
             StatusCode::FORBIDDEN,
             StatusCode::NOT_FOUND,
         ] {
-            assert!(!classify(s, "", "").retryable(), "4xx should be permanent: {s}");
+            assert!(
+                !classify(s, "", "").retryable(),
+                "4xx should be permanent: {s}"
+            );
         }
     }
 
@@ -502,7 +537,13 @@ mod tests {
     #[test]
     fn backoff_growth_and_cap() {
         // 无抖动:严格指数
-        let b = Backoff::sealed(5, Duration::from_millis(100), Duration::from_secs(30), 0.0, 42);
+        let b = Backoff::sealed(
+            5,
+            Duration::from_millis(100),
+            Duration::from_secs(30),
+            0.0,
+            42,
+        );
         assert_eq!(b.delay(1, None), Duration::from_millis(100));
         assert_eq!(b.delay(2, None), Duration::from_millis(200));
         assert_eq!(b.delay(3, None), Duration::from_millis(400));
@@ -514,14 +555,23 @@ mod tests {
     #[test]
     fn backoff_retry_after_wins_and_caps() {
         let b = Backoff::default();
-        assert_eq!(b.delay(3, Some(Duration::from_secs(2))), Duration::from_secs(2));
+        assert_eq!(
+            b.delay(3, Some(Duration::from_secs(2))),
+            Duration::from_secs(2)
+        );
         // 超长 Retry-After 被封顶
         assert_eq!(b.delay(1, Some(Duration::from_secs(3600))), b.max);
     }
 
     #[test]
     fn backoff_jitter_within_bounds() {
-        let b = Backoff::sealed(5, Duration::from_millis(1000), Duration::from_secs(30), 0.2, 7);
+        let b = Backoff::sealed(
+            5,
+            Duration::from_millis(1000),
+            Duration::from_secs(30),
+            0.2,
+            7,
+        );
         let max_ms = 30000.0;
         for attempt in 1..=20u64 {
             let d = b.delay(attempt as usize, None).as_millis() as f64;
@@ -529,7 +579,10 @@ mod tests {
             // 抖动后要封顶到 max:上/下界按 clamp(x, 1, max) 计算
             let lo = (raw * 0.8).clamp(1.0, max_ms);
             let hi = (raw * 1.2).clamp(1.0, max_ms);
-            assert!(d >= lo - 1.0 && d <= hi + 1.0, "attempt {attempt}: {d} not in [{lo},{hi}]");
+            assert!(
+                d >= lo - 1.0 && d <= hi + 1.0,
+                "attempt {attempt}: {d} not in [{lo},{hi}]"
+            );
         }
     }
 
@@ -556,7 +609,10 @@ mod tests {
         assert_eq!(b.base, Duration::from_millis(250));
         assert_eq!(b.max, Duration::from_millis(2000));
         // 无抖动时严格指数
-        let b0 = Backoff { jitter_ratio: 0.0, ..b };
+        let b0 = Backoff {
+            jitter_ratio: 0.0,
+            ..b
+        };
         assert_eq!(b0.delay(1, None), Duration::from_millis(250));
         assert_eq!(b0.delay(3, None), Duration::from_millis(1000));
         assert_eq!(b0.delay(10, None), Duration::from_millis(2000)); // 封顶
@@ -566,7 +622,12 @@ mod tests {
     fn parse_retry_after_header() {
         let h = HeaderMap::new();
         assert_eq!(parse_retry_after(&h), None);
-        for (raw, expect) in [("2", Some(2u64)), (" 5 ", Some(5)), ("abc", None), ("", None)] {
+        for (raw, expect) in [
+            ("2", Some(2u64)),
+            (" 5 ", Some(5)),
+            ("abc", None),
+            ("", None),
+        ] {
             let mut h = HeaderMap::new();
             if !raw.is_empty() {
                 h.insert(header::RETRY_AFTER, HeaderValue::from_str(raw).unwrap());
@@ -611,7 +672,12 @@ mod tests {
 
         // 400 → 不补
         let mut h = HeaderMap::new();
-        attach_retry_after_if_missing(StatusCode::BAD_REQUEST, "{\"message\":\"bad\"}", &mut h, classify);
+        attach_retry_after_if_missing(
+            StatusCode::BAD_REQUEST,
+            "{\"message\":\"bad\"}",
+            &mut h,
+            classify,
+        );
         assert!(!h.contains_key(header::RETRY_AFTER));
     }
 

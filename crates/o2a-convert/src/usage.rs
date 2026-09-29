@@ -1,5 +1,4 @@
 //! usage 语义转换（对齐 `convert.py` 的 `_convert_usage` / `_chat_usage_to_responses` / `_to_int`）。
-//!
 //! Python 源实现是**混合语义**，必须区分（docs/rust-rewrite.md §5.1）：
 //! - **键存在即命中**（dict.get 链，仅键缺失才回退；显式 null/0 不穿透）
 //! - **falsy(0) 穿透**（`or` 链，值为 0/None 时继续回退）
@@ -21,11 +20,15 @@ pub fn convert_usage(usage: Option<&Value>) -> Value {
     // usage.get("prompt_tokens", usage.get("input_tokens", 0))：键存在即命中
     let prompt_total = match key(u, "prompt_tokens") {
         Some(v) => coerce_int(v, 0),
-        None => key(u, "input_tokens").map(|v| coerce_int(v, 0)).unwrap_or(0),
+        None => key(u, "input_tokens")
+            .map(|v| coerce_int(v, 0))
+            .unwrap_or(0),
     };
     let output_tokens = match key(u, "completion_tokens") {
         Some(v) => coerce_int(v, 0),
-        None => key(u, "output_tokens").map(|v| coerce_int(v, 0)).unwrap_or(0),
+        None => key(u, "output_tokens")
+            .map(|v| coerce_int(v, 0))
+            .unwrap_or(0),
     };
 
     // DeepSeek 顶层命中字段（键存在即命中，无 or 链）
@@ -104,11 +107,15 @@ pub fn chat_usage_to_responses(usage: Option<&Value>) -> Value {
     // usage.get("prompt_tokens", usage.get("input_tokens", 0))：键存在即命中
     let prompt = match key(u, "prompt_tokens") {
         Some(v) => coerce_int(v, 0),
-        None => key(u, "input_tokens").map(|v| coerce_int(v, 0)).unwrap_or(0),
+        None => key(u, "input_tokens")
+            .map(|v| coerce_int(v, 0))
+            .unwrap_or(0),
     };
     let completion = match key(u, "completion_tokens") {
         Some(v) => coerce_int(v, 0),
-        None => key(u, "output_tokens").map(|v| coerce_int(v, 0)).unwrap_or(0),
+        None => key(u, "output_tokens")
+            .map(|v| coerce_int(v, 0))
+            .unwrap_or(0),
     };
     // or 链（falsy 穿透）：DeepSeek 顶层 → prompt details → input details
     let cached = or_chain_int(&[

@@ -23,7 +23,8 @@ use serde_json::{json, Value};
 
 use crate::adapters::openrouter::or_first;
 use crate::base::{
-    empty_window, make_snapshot, truthy, ts_to_local_naive, QuotaContext, QuotaError, UPSTREAM_TIMEOUT_S,
+    empty_window, make_snapshot, truthy, ts_to_local_naive, QuotaContext, QuotaError,
+    UPSTREAM_TIMEOUT_S,
 };
 use crate::registry::QuotaAdapter;
 
@@ -236,7 +237,10 @@ async fn refresh_access_token(
     let Some(access) = str_or_none(data.get("access_token").unwrap_or(&Value::Null)) else {
         return Err(QuotaError::new("codex token refresh missing access_token"));
     };
-    Ok((access, str_or_none(data.get("refresh_token").unwrap_or(&Value::Null))))
+    Ok((
+        access,
+        str_or_none(data.get("refresh_token").unwrap_or(&Value::Null)),
+    ))
 }
 
 /// 把 wham/usage JSON 归一化为 (windows, plan)。
@@ -245,10 +249,7 @@ async fn refresh_access_token(
 /// 辅助 rate limit 与 credits 尽力透出。
 pub fn parse_usage(data: &Value) -> (Vec<Value>, Value) {
     let mut windows = Vec::new();
-    let rate_limit = data
-        .get("rate_limit")
-        .cloned()
-        .unwrap_or(Value::Null);
+    let rate_limit = data.get("rate_limit").cloned().unwrap_or(Value::Null);
     for w in [
         rate_limit.get("primary_window"),
         rate_limit.get("secondary_window"),
@@ -275,8 +276,7 @@ pub fn parse_usage(data: &Value) -> (Vec<Value>, Value) {
             "weekly"
         };
         let reset_at = w.get("reset_at").and_then(ts_to_local_naive);
-        let reset_at =
-            reset_at.map(|dt| dt.format("%Y-%m-%dT%H:%M:%S").to_string());
+        let reset_at = reset_at.map(|dt| dt.format("%Y-%m-%dT%H:%M:%S").to_string());
         windows.push(empty_window(
             kind,
             "percent",
@@ -301,10 +301,7 @@ pub fn parse_usage(data: &Value) -> (Vec<Value>, Value) {
             .filter(|l| l.is_object())
             .cloned()
             .unwrap_or_else(|| Value::Object(item_obj.clone()));
-        let win = lim
-            .get("primary_window")
-            .filter(|w| w.is_object())
-            .cloned();
+        let win = lim.get("primary_window").filter(|w| w.is_object()).cloned();
         if let Some(win) = win {
             if let Some(used_pct) = win.get("used_percent") {
                 if !used_pct.is_null() {
@@ -379,8 +376,7 @@ impl QuotaAdapter for OpenAICodexAdapter {
             return Ok(None);
         };
         let cfg = ctx.account.quota.clone().unwrap_or_default();
-        let (mut token, refresh_token, token_file) =
-            resolve_token(&ctx.account.api_key, &cfg);
+        let (mut token, refresh_token, token_file) = resolve_token(&ctx.account.api_key, &cfg);
         if token.is_empty() {
             return Err(QuotaError::new(
                 "codex: missing access token (set quota.access_token / quota.token_file, or login with Codex CLI)",
@@ -422,7 +418,8 @@ impl QuotaAdapter for OpenAICodexAdapter {
                 if status2 != 200 {
                     return Err(QuotaError::new(format!("codex usage status {}", status2)));
                 }
-                resp2.json::<Value>()
+                resp2
+                    .json::<Value>()
                     .await
                     .map_err(|e| QuotaError::new(format!("codex request failed: {}", e)))
             } else if status != 200 {

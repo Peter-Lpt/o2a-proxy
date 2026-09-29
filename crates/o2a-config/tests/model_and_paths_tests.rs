@@ -89,7 +89,10 @@ fn test_mode_api_anthropic_messages_by_kind() {
     svc.api = Some(OpenaiApi::AnthropicMessages);
     assert_eq!(svc.mode(), DispatchMode::Direct);
 
-    let mut both = make_service(make_account("https://o.example.com", "https://a.example.com"), ClientKind::Auto);
+    let mut both = make_service(
+        make_account("https://o.example.com", "https://a.example.com"),
+        ClientKind::Auto,
+    );
     both.api = Some(OpenaiApi::AnthropicMessages);
     assert_eq!(both.mode(), DispatchMode::Direct);
 
@@ -110,13 +113,22 @@ fn test_mode_api_openai_is_codex() {
 #[test]
 fn test_mode_client_fallback_chain() {
     // client=openai → codex（Python 不做 kind 检查）
-    let svc = make_service(make_account("https://o.example.com", ""), ClientKind::Openai);
+    let svc = make_service(
+        make_account("https://o.example.com", ""),
+        ClientKind::Openai,
+    );
     assert_eq!(svc.mode(), DispatchMode::Codex);
 
     // client=anthropic：账号有 anthropic 端点 → 透传；只有 openai 端点 → 转换
-    let direct = make_service(make_account("", "https://a.example.com"), ClientKind::Anthropic);
+    let direct = make_service(
+        make_account("", "https://a.example.com"),
+        ClientKind::Anthropic,
+    );
     assert_eq!(direct.mode(), DispatchMode::Direct);
-    let claude = make_service(make_account("https://o.example.com", ""), ClientKind::Anthropic);
+    let claude = make_service(
+        make_account("https://o.example.com", ""),
+        ClientKind::Anthropic,
+    );
     assert_eq!(claude.mode(), DispatchMode::Claude);
 
     // client=auto 且未声明 api → Auto（请求时识别）
@@ -141,14 +153,26 @@ fn test_with_mode_override_semantics() {
 
 #[test]
 fn test_target_url_and_reverse_models_map() {
-    let mut direct = make_service(make_account("", "https://a.example.com/v1/messages"), ClientKind::Anthropic);
+    let mut direct = make_service(
+        make_account("", "https://a.example.com/v1/messages"),
+        ClientKind::Anthropic,
+    );
     direct.api = Some(OpenaiApi::AnthropicMessages);
     assert_eq!(direct.target_url(), "https://a.example.com/v1/messages");
 
-    let codex = make_service(make_account("https://o.example.com/v1", ""), ClientKind::Openai);
-    assert_eq!(codex.target_url(), "https://o.example.com/v1/chat/completions");
+    let codex = make_service(
+        make_account("https://o.example.com/v1", ""),
+        ClientKind::Openai,
+    );
+    assert_eq!(
+        codex.target_url(),
+        "https://o.example.com/v1/chat/completions"
+    );
 
-    let mut mapped = make_service(make_account("https://o.example.com/v1", ""), ClientKind::Openai);
+    let mut mapped = make_service(
+        make_account("https://o.example.com/v1", ""),
+        ClientKind::Openai,
+    );
     mapped.models_map = o2a_config::ModelsMap(vec![
         ("对外名".to_string(), "upstream-a".to_string()),
         ("alias2".to_string(), "upstream-b".to_string()),
@@ -217,14 +241,26 @@ fn test_resolve_api_key_priority() {
     auth.insert("acc-1".to_string(), "sk-by-id".to_string());
     auth.insert("acc-name".to_string(), "sk-by-name".to_string());
     // id 优先
-    assert_eq!(resolve_api_key(&auth, "acc-1", "acc-name", "embedded"), "sk-by-id");
+    assert_eq!(
+        resolve_api_key(&auth, "acc-1", "acc-name", "embedded"),
+        "sk-by-id"
+    );
     // name 兜底
-    assert_eq!(resolve_api_key(&auth, "acc-x", "acc-name", "embedded"), "sk-by-name");
+    assert_eq!(
+        resolve_api_key(&auth, "acc-x", "acc-name", "embedded"),
+        "sk-by-name"
+    );
     // 全缺 → 内嵌
-    assert_eq!(resolve_api_key(&auth, "acc-x", "acc-y", "embedded"), "embedded");
+    assert_eq!(
+        resolve_api_key(&auth, "acc-x", "acc-y", "embedded"),
+        "embedded"
+    );
     // 空串视为未提供（继续回退）
     auth.insert("acc-empty".to_string(), String::new());
-    assert_eq!(resolve_api_key(&auth, "acc-empty", "acc-y", "embedded"), "embedded");
+    assert_eq!(
+        resolve_api_key(&auth, "acc-empty", "acc-y", "embedded"),
+        "embedded"
+    );
 }
 
 #[test]
@@ -250,7 +286,10 @@ fn test_normalize_openai_url() {
         "https://x.example.com/v1/chat/completions"
     );
     assert_eq!(normalize_openai_url(""), "");
-    assert_eq!(normalize_openai_url("  https://y.example.com/  "), "https://y.example.com/chat/completions");
+    assert_eq!(
+        normalize_openai_url("  https://y.example.com/  "),
+        "https://y.example.com/chat/completions"
+    );
 }
 
 #[test]
@@ -282,7 +321,10 @@ fn test_pricing_plans_path_resolution_order() {
         resolve_pricing_path(Some(&cfg)),
         tmp.path().join("pricing.json")
     );
-    assert_eq!(resolve_plans_path(Some(&cfg)), tmp.path().join("plans.json"));
+    assert_eq!(
+        resolve_plans_path(Some(&cfg)),
+        tmp.path().join("plans.json")
+    );
 
     // 2) env 优先（目录形态 → 目录下文件）
     let env_dir = tempfile::tempdir().unwrap();
@@ -350,7 +392,11 @@ fn test_stats_settings_resolution() {
     });
 
     // 无 env：config 值生效
-    for k in ["CACHE_STATS_ENABLED", "CACHE_STATS_DIR", "CACHE_STATS_RETENTION_DAYS"] {
+    for k in [
+        "CACHE_STATS_ENABLED",
+        "CACHE_STATS_DIR",
+        "CACHE_STATS_RETENTION_DAYS",
+    ] {
         std::env::remove_var(k);
     }
     let s = o2a_config::resolve_stats_settings(&cfg);
@@ -372,7 +418,11 @@ fn test_stats_settings_resolution() {
     assert_eq!(s.dir, Path::new("/env/dir"));
     assert_eq!(s.retention_days, 3);
 
-    for k in ["CACHE_STATS_ENABLED", "CACHE_STATS_DIR", "CACHE_STATS_RETENTION_DAYS"] {
+    for k in [
+        "CACHE_STATS_ENABLED",
+        "CACHE_STATS_DIR",
+        "CACHE_STATS_RETENTION_DAYS",
+    ] {
         std::env::remove_var(k);
     }
 }
@@ -385,7 +435,9 @@ fn test_normalize_pricing_value_unit() {
     assert!(matches!(m, PricingMode::Subscription));
     assert!(e.is_none());
 
-    let (m, e) = normalize_pricing_value(&json!({"mode": "subscription", "plan": "p1", "quota_source": "codex"}));
+    let (m, e) = normalize_pricing_value(
+        &json!({"mode": "subscription", "plan": "p1", "quota_source": "codex"}),
+    );
     assert!(matches!(m, PricingMode::Subscription));
     assert_eq!(e.unwrap().len(), 2);
 

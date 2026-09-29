@@ -1,11 +1,10 @@
-//! StatsSink 的 o2a-stats 实现（对齐 Python engine.py `record_stats` 语义）。
-//!
+//! StatsSink 的 o2a-stats 实现。
 //! - 统计禁用（CACHE_STATS_ENABLED）短路
 //! - usage 与 error 皆空短路（对齐 `if not usage and not error: return`）
 //! - 别名反查：model 记对外名（display_model），upstream_model 传上游名（计价用）
 //! - batch：services[].pricing_extra.batch 真值
 //! - no_cost：pricing_mode != token
-//! - 写盘 offload 到 blocking 线程池（对齐 Python asyncio.to_thread）
+//! - 写盘 offload 到 blocking 线程池
 
 use std::sync::Arc;
 
@@ -35,7 +34,14 @@ impl O2aStatsSink {
 }
 
 impl StatsSink for O2aStatsSink {
-    fn record(&self, svc: &Service, model: &str, usage: &Value, error: Option<&str>, meta: StatsMeta) {
+    fn record(
+        &self,
+        svc: &Service,
+        model: &str,
+        usage: &Value,
+        error: Option<&str>,
+        meta: StatsMeta,
+    ) {
         if !o2a_stats::is_cache_stats_enabled() {
             return;
         }

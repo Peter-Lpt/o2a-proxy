@@ -67,7 +67,14 @@ fn listener_table(af: u32) -> Option<Vec<u8>> {
     // 首次以空缓冲探所需大小：预期 ERROR_INSUFFICIENT_BUFFER 并回填 size
     let mut size: u32 = 0;
     let ret = unsafe {
-        GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, af, TCP_TABLE_OWNER_PID_LISTENER, 0)
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            af,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        )
     };
     if ret != ERROR_INSUFFICIENT_BUFFER {
         return None;
@@ -76,7 +83,14 @@ fn listener_table(af: u32) -> Option<Vec<u8>> {
     for _ in 0..3 {
         let mut buf = vec![0u8; size as usize];
         let ret = unsafe {
-            GetExtendedTcpTable(buf.as_mut_ptr(), &mut size, 0, af, TCP_TABLE_OWNER_PID_LISTENER, 0)
+            GetExtendedTcpTable(
+                buf.as_mut_ptr(),
+                &mut size,
+                0,
+                af,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
         };
         if ret == NO_ERROR {
             return Some(buf);
@@ -114,7 +128,10 @@ fn listeners_v4() -> Option<Vec<(IpAddr, u16)>> {
             break;
         }
         let addr = read_u32(&buf, row + addr_off).to_ne_bytes();
-        out.push((IpAddr::V4(Ipv4Addr::from(addr)), decode_port(read_u32(&buf, row + port_off))));
+        out.push((
+            IpAddr::V4(Ipv4Addr::from(addr)),
+            decode_port(read_u32(&buf, row + port_off)),
+        ));
     }
     Some(out)
 }
@@ -133,7 +150,10 @@ fn listeners_v6() -> Option<Vec<(IpAddr, u16)>> {
         }
         let mut addr = [0u8; 16];
         addr.copy_from_slice(&buf[row + addr_off..row + addr_off + 16]);
-        out.push((IpAddr::V6(Ipv6Addr::from(addr)), decode_port(read_u32(&buf, row + port_off))));
+        out.push((
+            IpAddr::V6(Ipv6Addr::from(addr)),
+            decode_port(read_u32(&buf, row + port_off)),
+        ));
     }
     Some(out)
 }
@@ -154,7 +174,10 @@ pub fn is_listening(host: &str, port: u16) -> Option<bool> {
     }
     let hit = |list: &Option<Vec<(IpAddr, u16)>>| {
         list.as_ref()
-            .map(|l| l.iter().any(|(a, p)| *p == port && (a.is_unspecified() || *a == ip)))
+            .map(|l| {
+                l.iter()
+                    .any(|(a, p)| *p == port && (a.is_unspecified() || *a == ip))
+            })
             .unwrap_or(false)
     };
     Some(hit(&v4) || hit(&v6))
@@ -216,7 +239,13 @@ mod tests {
             let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
             l2.local_addr().unwrap().port()
         };
-        assert_eq!(is_listening("127.0.0.1", open), Some(crate::port_open("127.0.0.1", open)));
-        assert_eq!(is_listening("127.0.0.1", closed), Some(crate::port_open("127.0.0.1", closed)));
+        assert_eq!(
+            is_listening("127.0.0.1", open),
+            Some(crate::port_open("127.0.0.1", open))
+        );
+        assert_eq!(
+            is_listening("127.0.0.1", closed),
+            Some(crate::port_open("127.0.0.1", closed))
+        );
     }
 }

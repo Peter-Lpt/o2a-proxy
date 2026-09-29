@@ -11,8 +11,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # 三处版本号（package.json / Cargo.toml / tauri.conf.json）必须一致；
-  # tag 触发时（v*）还需与 tag 对齐。
+  # 四处版本号（package.json / 桌面 Cargo.toml / 引擎 workspace Cargo.toml / tauri.conf.json）
+  # 必须一致；tag 触发时（v*）还需与 tag 对齐。
   version-check:
     runs-on: ubuntu-latest
     steps:
@@ -22,27 +22,44 @@ jobs:
           V1=$(python3 -c "import json;print(json.load(open('desktop/package.json'))['version'])")
           V2=$(grep -m1 '^version' desktop/src-tauri/Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')
           V3=$(python3 -c "import json;print(json.load(open('desktop/src-tauri/tauri.conf.json'))['version'])")
-          echo "package.json=$V1  Cargo.toml=$V2  tauri.conf.json=$V3"
-          if [ "$V1" != "$V2" ] || [ "$V1" != "$V3" ]; then
-            echo "::error::三处版本号不一致"; exit 1
-          fi
+          V4=$(awk '/^\[workspace\.package\]/{f=1} f && /^version/{gsub(/[^0-9.]/,"");print;exit}' Cargo.toml)
+          echo "package.json=$V1  desktop/Cargo.toml=$V2  tauri.conf.json=$V3  workspace=$V4"
+          for v in "$V2" "$V3" "$V4"; do
+            if [ "$V1" != "$v" ]; then
+              echo "::error::版本号不一致：package.json=$V1 而 $v"; exit 1
+            fi
+          done
           if [ -n "$GITHUB_REF_NAME" ] && [[ "$GITHUB_REF_NAME" == v* ]]; then
             if [ "$V1" != "${GITHUB_REF_NAME#v}" ]; then
               echo "::error::tag ${GITHUB_REF_NAME#v} 与版本 $V1 不一致"; exit 1
             fi
           fi
 
-  # Python 引擎：单测 + 端到端（mock 上游 + 真实 aiohttp 引擎，覆盖三种协议形态与流式终止回归）
-  engine-tests:
+  # 工作区：格式 + 单测 + 契约测试 + clippy
+  workspace-tests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: 格式检查
+        run: cargo fmt --all -- --check
       - name: 引擎单元与契约测试
         run: cargo test --workspace --all-features
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+  # 依赖安全审计（RustSec）
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
 
   # 桌面端前端：类型检查（vue-tsc）+ 构建（vite）
   desktop-build:
@@ -65,12 +82,17 @@ jobs:
       - name: 类型检查 + 构建
         run: pnpm build
 
-  # Rust 命令层编译检查
+  # Rust 命令层：编译 + 执行单测（此前只 check，21 例测试从未真正跑过）
   rust-check:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: desktop/src-tauri
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop/src-tauri
@@ -81,4 +103,8 @@ jobs:
             libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
       - name: cargo check
         run: cargo check
-        working-directory: desktop/src-tauri
+      - name: cargo test（命令层单测）
+        run: cargo test --no-fail-fast
+      - name: cargo fmt --check
+        run: cargo fmt -- --check
+

@@ -76,7 +76,10 @@ fn resolve_engine_binary(root: &Path, resource_dir: Option<&Path>) -> Option<Pat
     }
     let name = engine_binary_name()?;
     let mut candidates: Vec<PathBuf> = vec![root.join(&name)];
-    if let Some(exe_dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_path_buf())) {
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.to_path_buf()))
+    {
         candidates.push(exe_dir.join(&name));
     }
     if let Some(res) = resource_dir {
@@ -277,10 +280,11 @@ fn auth_key_for(auth: &serde_json::Value, id: &str, name: &str) -> Option<String
 
 /// 统计目录解析：配置里显式指定（相对路径基于统一位置）则用之，否则用缺省目录。
 fn stats_dir(state: &AppState) -> PathBuf {
-    match read_config_value(state)
-        .ok()
-        .and_then(|c| c.get("cache_stats_dir").and_then(|v| v.as_str()).map(String::from))
-    {
+    match read_config_value(state).ok().and_then(|c| {
+        c.get("cache_stats_dir")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+    }) {
         Some(dir) if !dir.trim().is_empty() => {
             let p = PathBuf::from(dir.trim());
             if p.is_absolute() {
@@ -403,7 +407,10 @@ pub(crate) fn port_open(host: &str, port: u16) -> bool {
 }
 
 fn connect_probe(host: &str, port: u16) -> bool {
-    let addr = (host, port).to_socket_addrs().ok().and_then(|mut it| it.next());
+    let addr = (host, port)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut it| it.next());
     let Some(addr) = addr else {
         return false;
     };
@@ -628,10 +635,7 @@ fn save_config(state: State<'_, AppState>, mut cfg: serde_json::Value) -> Result
     // config 却不同步登记表，导致下次 id 丢失后引擎又随机生成新 id、历史统计失联。
     ensure_service_ids_with_registry(&state, &mut cfg);
     // Key 分流：accounts[].api_key → auth.json；config.json 保持不含 Key（新版本默认）
-    let mut auth_obj = read_auth(&state)
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
+    let mut auth_obj = read_auth(&state).as_object().cloned().unwrap_or_default();
     split_account_keys(&mut cfg, &mut auth_obj);
     let s = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     std::fs::write(config_path(&state), s).map_err(|e| e.to_string())?;
@@ -686,7 +690,10 @@ fn rebuild_tray_menu(app: &tauri::AppHandle) -> tauri::Result<()> {
                 .get_mut(crate::proxy::ENTRY_KEY)
                 .map(|c| c.try_wait().ok().flatten().is_none())
                 .unwrap_or(false);
-            parts.push(format!("{}\u{1}聚合 :{port}\u{1}{alive}", crate::proxy::ENTRY_KEY));
+            parts.push(format!(
+                "{}\u{1}聚合 :{port}\u{1}{alive}",
+                crate::proxy::ENTRY_KEY
+            ));
         }
         parts.join("\u{2}")
     };
@@ -710,7 +717,11 @@ fn rebuild_tray_menu(app: &tauri::AppHandle) -> tauri::Result<()> {
         if !enabled {
             continue;
         }
-        let sid = s.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let sid = s
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         let name = s
             .get("comment")
             .and_then(|c| c.as_str())
@@ -744,12 +755,16 @@ fn rebuild_tray_menu(app: &tauri::AppHandle) -> tauri::Result<()> {
         } else {
             format!("○ 启动 聚合 :{port}")
         };
-        let entry_item = MenuItem::with_id(app, "entry:toggle", label.as_str(), true, None::<&str>)?;
+        let entry_item =
+            MenuItem::with_id(app, "entry:toggle", label.as_str(), true, None::<&str>)?;
         proxy_sub.append(&entry_item)?;
     }
     let open_cfg_i = MenuItem::with_id(app, "open_cfg", "打开 config.json", true, None::<&str>)?;
     let quit_i = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-    let menu = tauri::menu::Menu::with_items(app, &[&panel_i, &float_i, &proxy_sub, &open_cfg_i, &quit_i])?;
+    let menu = tauri::menu::Menu::with_items(
+        app,
+        &[&panel_i, &float_i, &proxy_sub, &open_cfg_i, &quit_i],
+    )?;
     if let Some(tray) = app.tray_by_id("main") {
         tray.set_menu(Some(menu))?;
     }
@@ -765,7 +780,11 @@ fn reload_engine_impl(state: &AppState) -> Result<serde_json::Value, String> {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let services = cfg.get("services").and_then(|s| s.as_array()).cloned().unwrap_or_default();
+    let services = cfg
+        .get("services")
+        .and_then(|s| s.as_array())
+        .cloned()
+        .unwrap_or_default();
     let mut reloaded = 0usize;
     let mut skipped = 0usize;
     let mut errors: Vec<String> = Vec::new();
@@ -789,7 +808,11 @@ fn reload_engine_impl(state: &AppState) -> Result<serde_json::Value, String> {
         }
     }
     for s in &services {
-        let host = s.get("listen_host").and_then(|v| v.as_str()).unwrap_or("127.0.0.1").to_string();
+        let host = s
+            .get("listen_host")
+            .and_then(|v| v.as_str())
+            .unwrap_or("127.0.0.1")
+            .to_string();
         let port = s
             .get("listen_address")
             .and_then(|v| v.as_u64().map(|n| n as u16))
@@ -802,7 +825,11 @@ fn reload_engine_impl(state: &AppState) -> Result<serde_json::Value, String> {
         if port == 0 || !crate::port_open(&host, port) {
             continue; // 未运行的服务无需重载
         }
-        let name = s.get("comment").and_then(|c| c.as_str()).unwrap_or("").to_string();
+        let name = s
+            .get("comment")
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .to_string();
         let mut token = s
             .get("auth_token")
             .and_then(|v| v.as_str())
@@ -884,19 +911,34 @@ fn get_status_impl(state: &AppState) -> Result<serde_json::Value, String> {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let services = cfg.get("services").cloned().unwrap_or_else(|| serde_json::json!([]));
+    let services = cfg
+        .get("services")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!([]));
     // 锁内只取快照、随即放锁：端口探测（Windows 监听表 ~1ms，回退 connect 最坏 200ms）
     // 与 /status 请求（超时 800ms）都是阻塞 I/O，持锁探测会让启停/托盘排在锁后面。
     let rows: Vec<StatusRow> = {
         let mut children = state.children.lock().unwrap();
         let mut rows = Vec::new();
-        for s in services.as_array().map(|a| a.as_slice()).unwrap_or_default() {
+        for s in services
+            .as_array()
+            .map(|a| a.as_slice())
+            .unwrap_or_default()
+        {
             let mode = s.get("mode").and_then(|m| m.as_str()).unwrap_or("claude");
             if mode != "claude" && mode != "codex" && mode != "direct" && mode != "auto" {
                 continue;
             }
-            let sid = s.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let name = s.get("comment").and_then(|c| c.as_str()).unwrap_or("").to_string();
+            let sid = s
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let name = s
+                .get("comment")
+                .and_then(|c| c.as_str())
+                .unwrap_or("")
+                .to_string();
             // 子进程表 key：桌面端以 id 启停（阶段1 id 化）；保留按 name 兼容查找一个版本周期
             let child_key: Option<&str> = if !sid.is_empty() && children.contains_key(&sid) {
                 Some(sid.as_str())
@@ -909,7 +951,11 @@ fn get_status_impl(state: &AppState) -> Result<serde_json::Value, String> {
                 .and_then(|k| children.get_mut(k))
                 .map(|c| c.try_wait().ok().flatten().is_none())
                 .unwrap_or(false);
-            let mut token = s.get("auth_token").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let mut token = s
+                .get("auth_token")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             if token.is_empty() {
                 token = top_token.clone();
             }
@@ -933,7 +979,10 @@ fn get_status_impl(state: &AppState) -> Result<serde_json::Value, String> {
                     .to_string(),
                 mode: mode.to_string(),
                 model: s.get("model").cloned().unwrap_or(serde_json::Value::Null),
-                context_1m: s.get("context_1m").cloned().unwrap_or(serde_json::Value::Bool(false)),
+                context_1m: s
+                    .get("context_1m")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Bool(false)),
                 token,
                 child_alive,
             });
@@ -1062,7 +1111,11 @@ fn entry_membership(cfg: &serde_json::Value) -> (Vec<String>, Vec<String>) {
     let mut by_id: HashMap<String, String> = Default::default();
     if let Some(list) = cfg.get("accounts").and_then(|v| v.as_array()) {
         for a in list {
-            let id = a.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let id = a
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             let name = a
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -1253,7 +1306,14 @@ async fn get_daily(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let svc_name = resolve_service_name(&state, &service);
-        stats::get_daily(&stats_dir(&state), &svc_name, &service, &primary_service(&state), &start, &end)
+        stats::get_daily(
+            &stats_dir(&state),
+            &svc_name,
+            &service,
+            &primary_service(&state),
+            &start,
+            &end,
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1264,7 +1324,12 @@ async fn get_live(app: tauri::AppHandle, service: String) -> Result<serde_json::
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let svc_name = resolve_service_name(&state, &service);
-        stats::get_live(&stats_dir(&state), &svc_name, &service, &primary_service(&state))
+        stats::get_live(
+            &stats_dir(&state),
+            &svc_name,
+            &service,
+            &primary_service(&state),
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1287,8 +1352,9 @@ fn models_url(base: &str) -> Option<String> {
 // 引擎侧自带 60s TTL；桌面端再加一层多槽缓存（key = account），避免多窗口
 // 交替轮询互相顶掉（对齐  多槽缓存方向）。
 // ---------------------------------------------------------------------------
-static QUOTA_CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, (std::time::Instant, serde_json::Value)>>> =
-    std::sync::Mutex::new(None);
+static QUOTA_CACHE: std::sync::Mutex<
+    Option<std::collections::HashMap<String, (std::time::Instant, serde_json::Value)>>,
+> = std::sync::Mutex::new(None);
 const QUOTA_CACHE_TTL_SECS: u64 = 60;
 const QUOTA_CACHE_MAX: usize = 32;
 
@@ -1329,7 +1395,11 @@ fn quota_cache_set(key: &str, value: serde_json::Value) {
 
 /// 取某账号的额度快照：找该账号绑定的运行中服务的端口 → 引擎 GET /quota。
 /// 无运行中的引擎 → 返回错误（前端隐藏额度卡，不影响其他渲染）。
-fn get_quota_impl(state: &AppState, account: &str, force: bool) -> Result<serde_json::Value, String> {
+fn get_quota_impl(
+    state: &AppState,
+    account: &str,
+    force: bool,
+) -> Result<serde_json::Value, String> {
     if account.is_empty() {
         return Err("账号未指定".into());
     }
@@ -1344,7 +1414,11 @@ fn get_quota_impl(state: &AppState, account: &str, force: bool) -> Result<serde_
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let services = cfg.get("services").and_then(|s| s.as_array()).cloned().unwrap_or_default();
+    let services = cfg
+        .get("services")
+        .and_then(|s| s.as_array())
+        .cloned()
+        .unwrap_or_default();
     // 目标账号绑定的服务优先，其次任意运行中的服务（引擎进程可查任意账号）
     let mut candidates: Vec<(String, u16, String)> = Vec::new();
     // 统一入口（聚合）兜底候选：/quota 是账号维度、与当前服务无关，入口端口一样能查。
@@ -1358,7 +1432,11 @@ fn get_quota_impl(state: &AppState, account: &str, force: bool) -> Result<serde_
         let acc = s.get("account").and_then(|v| v.as_str()).unwrap_or("");
         let sid = s.get("id").and_then(|v| v.as_str()).unwrap_or("");
         let bound = acc == account || sid == account;
-        let host = s.get("listen_host").and_then(|v| v.as_str()).unwrap_or("127.0.0.1").to_string();
+        let host = s
+            .get("listen_host")
+            .and_then(|v| v.as_str())
+            .unwrap_or("127.0.0.1")
+            .to_string();
         let port = s
             .get("listen_address")
             .and_then(|v| v.as_u64().map(|n| n as u16))
@@ -1413,7 +1491,11 @@ fn get_quota_impl(state: &AppState, account: &str, force: bool) -> Result<serde_
 }
 
 #[tauri::command]
-async fn get_quota(app: tauri::AppHandle, account: String, force: bool) -> Result<serde_json::Value, String> {
+async fn get_quota(
+    app: tauri::AppHandle,
+    account: String,
+    force: bool,
+) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         get_quota_impl(&state, &account, force)
@@ -1602,7 +1684,8 @@ mod tests {
     #[test]
     fn models_url_derivation() {
         assert_eq!(
-            models_url("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions").unwrap(),
+            models_url("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions")
+                .unwrap(),
             "https://dashscope.aliyuncs.com/compatible-mode/v1/models"
         );
         assert_eq!(
@@ -1625,7 +1708,8 @@ mod tests {
                 // 先读掉请求头，避免未读数据导致 Windows 关闭时发 RST
                 let mut buf = [0u8; 4096];
                 let _ = stream.read(&mut buf);
-                let body = "{\"data\":[{\"id\":\"b-model\"},{\"id\":\"a-model\"},{\"id\":\"a-model\"}]}";
+                let body =
+                    "{\"data\":[{\"id\":\"b-model\"},{\"id\":\"a-model\"},{\"id\":\"a-model\"}]}";
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -1675,10 +1759,16 @@ fn location_info(state: &AppState) -> serde_json::Value {
         .map(|v| !v.is_empty())
         .unwrap_or(false);
     // 其余环境变量只覆盖单项（config / auth / 定价 / 套餐 / 统计），提示但不锁定
-    let env_overrides: Vec<&str> = ["O2A_CONFIG", "O2A_AUTH", "O2A_PRICING", "O2A_PLANS", "CACHE_STATS_DIR"]
-        .into_iter()
-        .filter(|k| std::env::var_os(k).map(|v| !v.is_empty()).unwrap_or(false))
-        .collect();
+    let env_overrides: Vec<&str> = [
+        "O2A_CONFIG",
+        "O2A_AUTH",
+        "O2A_PRICING",
+        "O2A_PLANS",
+        "CACHE_STATS_DIR",
+    ]
+    .into_iter()
+    .filter(|k| std::env::var_os(k).map(|v| !v.is_empty()).unwrap_or(false))
+    .collect();
     let source = if env_locked {
         "env"
     } else if saved_root.is_some() || legacy_config.is_some() {
@@ -1709,7 +1799,10 @@ fn location_info(state: &AppState) -> serde_json::Value {
 /// path 可以是目录（推荐），也可以是 config.json 文件路径 —— 后者取所在目录作为统一位置。
 /// 返回保存后生效的位置信息（同 get_config_location）。
 #[tauri::command]
-fn set_config_location(state: State<'_, AppState>, path: String) -> Result<serde_json::Value, String> {
+fn set_config_location(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<serde_json::Value, String> {
     let raw = path.trim().to_string();
 
     // 读旧设置（文件可能不存在），保持其他字段
@@ -1765,8 +1858,11 @@ fn set_config_location(state: State<'_, AppState>, path: String) -> Result<serde
     if let Some(parent) = state.settings_file.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&state.settings_file, serde_json::to_string_pretty(&v).unwrap_or_default())
-        .map_err(|e| e.to_string())?;
+    std::fs::write(
+        &state.settings_file,
+        serde_json::to_string_pretty(&v).unwrap_or_default(),
+    )
+    .map_err(|e| e.to_string())?;
 
     Ok(location_info(&state))
 }
@@ -1911,7 +2007,6 @@ fn urlenc(s: &str) -> String {
     out
 }
 
-
 #[tauri::command]
 fn toggle_float_for(app: tauri::AppHandle, service: String) -> Result<bool, String> {
     // 面板"悬浮"按钮：当前选中服务（空串=全部）
@@ -1922,11 +2017,8 @@ fn toggle_float_for(app: tauri::AppHandle, service: String) -> Result<bool, Stri
 #[tauri::command]
 fn set_float_size(app: tauri::AppHandle, width: f64, height: f64) -> Result<(), String> {
     if let Some(w) = app.get_webview_window("float") {
-        w.set_size(tauri::LogicalSize::new(
-            width.max(300.0),
-            height.max(170.0),
-        ))
-        .map_err(|e| e.to_string())?;
+        w.set_size(tauri::LogicalSize::new(width.max(300.0), height.max(170.0)))
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -1938,7 +2030,10 @@ fn update_tray_tooltip(app: &tauri::AppHandle) {
         let state = app.state::<AppState>();
         let guard = state.children.lock().unwrap();
         let entry = guard.get(crate::proxy::ENTRY_KEY).is_some();
-        let running = guard.keys().filter(|k| *k != crate::proxy::ENTRY_KEY).count();
+        let running = guard
+            .keys()
+            .filter(|k| *k != crate::proxy::ENTRY_KEY)
+            .count();
         drop(guard);
         let suffix = if entry { " · 聚合入口已开" } else { "" };
         let _ = tray.set_tooltip(Some(format!(
@@ -1998,8 +2093,8 @@ pub fn run() {
                     if event.state() != tauri_plugin_global_shortcut::ShortcutState::Pressed {
                         return;
                     }
-                    let ctrl_alt =
-                        tauri_plugin_global_shortcut::Modifiers::CONTROL | tauri_plugin_global_shortcut::Modifiers::ALT;
+                    let ctrl_alt = tauri_plugin_global_shortcut::Modifiers::CONTROL
+                        | tauri_plugin_global_shortcut::Modifiers::ALT;
                     if shortcut.matches(ctrl_alt, tauri_plugin_global_shortcut::Code::KeyO) {
                         let _ = toggle_panel(app.clone());
                     } else if shortcut.matches(ctrl_alt, tauri_plugin_global_shortcut::Code::KeyF) {
@@ -2050,9 +2145,7 @@ pub fn run() {
             let root = find_root(app);
             // 绿色版判定：root 来自打包资源目录（非 O2A_ROOT、非开发目录）
             let resource_dir = app.path().resource_dir().ok();
-            let resource_root = resource_dir
-                .clone()
-                .filter(|d| is_engine_root(d));
+            let resource_root = resource_dir.clone().filter(|d| is_engine_root(d));
             let persistent_config =
                 std::env::var_os("O2A_ROOT").is_none() && resource_root.as_ref() == Some(&root);
             // 引擎二进制定位；缺失时 start_service 将报错（不再回退 python 引擎）
@@ -2072,12 +2165,18 @@ pub fn run() {
             // 6 个），若等全部建完再创建托盘，图标会延迟很久才显示。
             let panel_i = MenuItem::with_id(app, "panel", "打开面板", true, None::<&str>)?;
             let float_i = MenuItem::with_id(app, "float", "悬浮看板", true, None::<&str>)?;
-            let start_all_i = MenuItem::with_id(app, "start_all", "启动全部代理", true, None::<&str>)?;
-            let stop_all_i = MenuItem::with_id(app, "stop_all", "停止全部代理", true, None::<&str>)?;
-            let open_cfg_i = MenuItem::with_id(app, "open_cfg", "打开 config.json", true, None::<&str>)?;
+            let start_all_i =
+                MenuItem::with_id(app, "start_all", "启动全部代理", true, None::<&str>)?;
+            let stop_all_i =
+                MenuItem::with_id(app, "stop_all", "停止全部代理", true, None::<&str>)?;
+            let open_cfg_i =
+                MenuItem::with_id(app, "open_cfg", "打开 config.json", true, None::<&str>)?;
             let quit_i = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
             let proxy_menu = Submenu::with_items(app, "代理", true, &[&start_all_i, &stop_all_i])?;
-            let menu = Menu::with_items(app, &[&panel_i, &float_i, &proxy_menu, &open_cfg_i, &quit_i])?;
+            let menu = Menu::with_items(
+                app,
+                &[&panel_i, &float_i, &proxy_menu, &open_cfg_i, &quit_i],
+            )?;
 
             TrayIconBuilder::with_id("main")
                 // 用与应用图标同款的托盘图标（22x22/@2x），避免默认图标在菜单栏渲染过小失真
@@ -2162,21 +2261,25 @@ pub fn run() {
                 })
                 .build(app)?;
 
-            let panel = WebviewWindowBuilder::new(app, "panel", WebviewUrl::App("index.html".into()))
-                .title("o2a-proxy")
-                .inner_size(430.0, 740.0)
-                // 可缩放：大屏可拉高查看更多统计；紧凑布局由 CSS 媒体查询适配
-                .resizable(true)
-                .min_inner_size(430.0, 560.0)
-                .decorations(false)
-                .transparent(true)
-                .skip_taskbar(true)
-                .visible(false)
-                .build()?;
+            let panel =
+                WebviewWindowBuilder::new(app, "panel", WebviewUrl::App("index.html".into()))
+                    .title("o2a-proxy")
+                    .inner_size(430.0, 740.0)
+                    // 可缩放：大屏可拉高查看更多统计；紧凑布局由 CSS 媒体查询适配
+                    .resizable(true)
+                    .min_inner_size(430.0, 560.0)
+                    .decorations(false)
+                    .transparent(true)
+                    .skip_taskbar(true)
+                    .visible(false)
+                    .build()?;
             panel.on_window_event(panel_events(app.handle().clone()));
             // 启动即显示面板（绿色版/双击启动必须有可见反馈；
             // 设 O2A_SHOW_PANEL=0 可恢复纯托盘模式）
-            if std::env::var_os("O2A_SHOW_PANEL").map(|v| v == "0").unwrap_or(false) {
+            if std::env::var_os("O2A_SHOW_PANEL")
+                .map(|v| v == "0")
+                .unwrap_or(false)
+            {
                 // 纯托盘模式：保持隐藏
             } else {
                 position_panel(app.handle(), &panel)?;
@@ -2197,8 +2300,8 @@ pub fn run() {
             {
                 let handle = app.handle().clone();
                 crate::proxy::set_event_callback(Box::new(move |kind, name, message| {
-                    let _ = handle
-                        .emit(kind, serde_json::json!({ "id": name, "message": message }));
+                    let _ =
+                        handle.emit(kind, serde_json::json!({ "id": name, "message": message }));
                 }));
             }
 

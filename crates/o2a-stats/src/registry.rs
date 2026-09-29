@@ -1,4 +1,4 @@
-//! 全局统计实例注册表（对齐 Python stats.get_stats / clear_pricing_cache）。
+//! 全局统计实例注册表。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -15,7 +15,11 @@ pub struct StatsRegistry {
 impl StatsRegistry {
     pub fn new(stats_dir: PathBuf, retention_days: i64, pricing_path: Option<PathBuf>) -> Self {
         Self {
-            env: StatsEnv { stats_dir, retention_days, pricing_path },
+            env: StatsEnv {
+                stats_dir,
+                retention_days,
+                pricing_path,
+            },
             instances: Mutex::new(HashMap::new()),
         }
     }
@@ -33,20 +37,28 @@ impl StatsRegistry {
         account_name: &str,
         no_cost: bool,
     ) -> Arc<CacheStats> {
-        let key = if !service_id.is_empty() { service_id } else if !service.is_empty() { service } else { "default" };
+        let key = if !service_id.is_empty() {
+            service_id
+        } else if !service.is_empty() {
+            service
+        } else {
+            "default"
+        };
         let mut map = self.instances.lock().unwrap();
-        map.entry(key.to_string()).or_insert_with(|| {
-            Arc::new(CacheStats::new(CacheStatsConfig {
-                stats_dir: self.env.stats_dir.clone(),
-                retention_days: self.env.retention_days,
-                service: service.to_string(),
-                service_id: service_id.to_string(),
-                account: account.to_string(),
-                account_name: account_name.to_string(),
-                no_cost,
-                pricing_path: self.env.pricing_path.clone(),
-            }))
-        }).clone()
+        map.entry(key.to_string())
+            .or_insert_with(|| {
+                Arc::new(CacheStats::new(CacheStatsConfig {
+                    stats_dir: self.env.stats_dir.clone(),
+                    retention_days: self.env.retention_days,
+                    service: service.to_string(),
+                    service_id: service_id.to_string(),
+                    account: account.to_string(),
+                    account_name: account_name.to_string(),
+                    no_cost,
+                    pricing_path: self.env.pricing_path.clone(),
+                }))
+            })
+            .clone()
     }
 
     /// POST /pricing-reload：清空所有实例的定价/月累计缓存。

@@ -813,6 +813,7 @@ dependencies = [
  "o2a-config",
  "rand 0.8.8",
  "serde_json",
+ "tracing",
 ]
 
 [[package]]

@@ -1,5 +1,4 @@
-//! o2a-convert：协议转换（对齐 Python `o2a/convert.py` + `engine.handle_claude_stream` 行为）。
-//!
+//! o2a-convert：协议转换。
 //! 模块划分：
 //! - [`common`]：入口识别 / 模式解析 / SSE 格式化 / 文本提取 / cache_control 剥离 / thinking 基元
 //! - [`usage`]：OpenAI ↔ Anthropic usage 语义转换（键存在 vs falsy 穿透混合语义）
@@ -23,8 +22,9 @@ pub mod usage;
 
 pub use claude_stream::{classify_final, ChunkTranslator};
 pub use common::{
-    anthropic_stop_reason, budget_to_effort, detect_client, extract_text, infer_thinking_style,
-    normalize_roles, resolve_mode, sse_event, strip_cache_control, tool_choice_any,
+    anthropic_stop_reason, budget_to_effort, detect_client, estimate_input_tokens, extract_text,
+    infer_thinking_style, normalize_roles, resolve_mode, sse_event, strip_cache_control,
+    tool_choice_any,
 };
 pub use request::{
     apply_reasoning_to_chat, apply_thinking_to_chat, convert_request, convert_tool_input,

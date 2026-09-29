@@ -1,5 +1,4 @@
-//! local 系适配器共用：从 JSONL 记录聚合窗口用量（对齐 Python `adapters/_stats_util.py`）。
-//!
+//! local 系适配器共用：从 JSONL 记录聚合窗口用量。
 //! 与 Python 的差异：文件扫描范围为 since 日期..=今天（真实时钟）全覆盖，
 //! 修复 Python `(now - since).days + 1` 推算在跨日滚动窗边缘漏扫昨日文件的问题。
 

@@ -43,7 +43,10 @@ fn usage(in_: i64, read: i64, write: i64, out: i64) -> Usage {
 fn read_jsonl(dir: &Path) -> Vec<Value> {
     let date = Local::now().format("%Y-%m-%d").to_string();
     let content = fs::read_to_string(dir.join(format!("{date}.jsonl"))).unwrap();
-    content.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    content
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
 }
 
 /// Python test_basic_record：基本记录 + JSONL 字段。
@@ -51,7 +54,14 @@ fn read_jsonl(dir: &Path) -> Vec<Value> {
 fn basic_record_fields() {
     let dir = tmp_dir("basic");
     let stats = CacheStats::new(cfg(&dir, "", "", "acc-1"));
-    stats.record("qwen-plus", &usage(1000, 5000, 200, 500), None, None, None, false);
+    stats.record(
+        "qwen-plus",
+        &usage(1000, 5000, 200, 500),
+        None,
+        None,
+        None,
+        false,
+    );
 
     let recs = read_jsonl(&dir);
     assert_eq!(recs.len(), 1);
@@ -65,7 +75,14 @@ fn basic_record_fields() {
     assert!((rec["cache_hit_rate"].as_f64().unwrap() - 5000.0 / 6000.0).abs() < 0.0001);
     assert!((rec["cache_coverage"].as_f64().unwrap() - 5000.0 / 6200.0).abs() < 0.0001);
     // 必有字段
-    for k in ["timestamp", "service", "account", "cost", "cache_hit_rate", "cache_coverage"] {
+    for k in [
+        "timestamp",
+        "service",
+        "account",
+        "cost",
+        "cache_hit_rate",
+        "cache_coverage",
+    ] {
         assert!(rec.get(k).is_some(), "missing {k}");
     }
     // 无 service_id（空）→ 不写
@@ -83,10 +100,24 @@ fn conditional_fields() {
     let stats = CacheStats::new(c);
 
     // 错误记录：usage 空 + error
-    stats.record("m", &Usage::default(), Some("upstream HTTP 500"), None, None, false);
+    stats.record(
+        "m",
+        &Usage::default(),
+        Some("upstream HTTP 500"),
+        None,
+        None,
+        false,
+    );
     // batch + upstream_model + meta
     let meta = serde_json::json!({"duration_ms": 2500.0, "first_token_ms": 1000.0, "output_tokens_per_sec": 666.6666666666666});
-    stats.record("alias", &usage(10, 20, 0, 1000), None, Some(&meta), Some("m1"), true);
+    stats.record(
+        "alias",
+        &usage(10, 20, 0, 1000),
+        None,
+        Some(&meta),
+        Some("m1"),
+        true,
+    );
 
     let recs = read_jsonl(&dir);
     assert_eq!(recs[0]["status"], "error");
@@ -124,7 +155,14 @@ fn summary_query_day_hour() {
     let dir = tmp_dir("summary");
     let stats = CacheStats::new(cfg(&dir, "", "", "acc-1"));
     for i in 0..3 {
-        stats.record("qwen-plus", &usage(1000 + i * 100, 5000 + i * 500, 200, 500), None, None, None, false);
+        stats.record(
+            "qwen-plus",
+            &usage(1000 + i * 100, 5000 + i * 500, 200, 500),
+            None,
+            None,
+            None,
+            false,
+        );
     }
     let s = stats.get_summary("day");
     assert_eq!(s["period"], "day");
@@ -136,7 +174,9 @@ fn summary_query_day_hour() {
     let hours = s["hours"].as_array().unwrap();
     assert!(!hours.is_empty());
     let today = Local::now().format("%Y-%m-%d").to_string();
-    assert!(hours.iter().all(|h| h["hour"].as_str().unwrap().starts_with(&today)));
+    assert!(hours
+        .iter()
+        .all(|h| h["hour"].as_str().unwrap().starts_with(&today)));
     // 空 summary JSONL 回退场景不适用（有 JSONL），daily avg 字段存在
     assert!(dt.get("avg_cache_hit_rate").is_some());
 
@@ -158,7 +198,10 @@ fn empty_summary_shapes() {
     let stats = CacheStats::new(cfg(&dir, "", "", "acc-1"));
     let today = Local::now().format("%Y-%m-%d").to_string();
     let hour = Local::now().format("%H").to_string();
-    assert_eq!(stats.get_summary("day"), json!({"period":"day","date":today,"requests":0}));
+    assert_eq!(
+        stats.get_summary("day"),
+        json!({"period":"day","date":today,"requests":0})
+    );
     assert_eq!(
         stats.get_summary("hour"),
         json!({"period":"hour","hour":format!("{today}T{hour}"),"requests":0})
@@ -177,7 +220,10 @@ fn summary_file_fallback() {
     c.no_cost = true;
     let stats = CacheStats::new(c);
     let today = Local::now().format("%Y-%m-%d").to_string();
-    let path = dir.join("summary").join("svc-aaa").join(format!("{today}.json"));
+    let path = dir
+        .join("summary")
+        .join("svc-aaa")
+        .join(format!("{today}.json"));
     fs::write(
         &path,
         json!({
@@ -244,12 +290,21 @@ fn month_cumulative_tokens_window() {
     fs::write(dir.join(format!("{month}-15.jsonl")), lines).unwrap();
     let stats = CacheStats::new(cfg(&dir, "", "", "acc-1"));
     // 严格早于 01-10：只有 01-01 那条（同秒不计）
-    assert_eq!(stats.month_cumulative_tokens(&format!("{month}-10T00:00:00")), 15);
+    assert_eq!(
+        stats.month_cumulative_tokens(&format!("{month}-10T00:00:00")),
+        15
+    );
     // Python 行为钉死：缓存键 = (dir, month, 文件签名)，不含 before_ts —— 同实例
     // 在文件未变化时换 before_ts 仍命中旧缓存（15）；新实例重算得 165。
-    assert_eq!(stats.month_cumulative_tokens(&format!("{month}-25T00:00:00")), 15);
+    assert_eq!(
+        stats.month_cumulative_tokens(&format!("{month}-25T00:00:00")),
+        15
+    );
     let fresh = CacheStats::new(cfg(&dir, "", "", "acc-1"));
-    assert_eq!(fresh.month_cumulative_tokens(&format!("{month}-25T00:00:00")), 165);
+    assert_eq!(
+        fresh.month_cumulative_tokens(&format!("{month}-25T00:00:00")),
+        165
+    );
 }
 
 /// 计费写入快照 + 读取重放（upstream_model 优先计价）。
@@ -271,12 +326,26 @@ fn cost_write_and_replay() {
     .unwrap();
     let stats = CacheStats::new(cfg(&dir, "svc-a", "svc-aaa", "acc-1"));
     // input 1M * 2/CNY + output 1M * 6 = 8.0
-    stats.record("m1", &usage(1_000_000, 0, 0, 1_000_000), None, None, None, false);
+    stats.record(
+        "m1",
+        &usage(1_000_000, 0, 0, 1_000_000),
+        None,
+        None,
+        None,
+        false,
+    );
     let rec = &read_jsonl(&dir)[0];
     assert_eq!(rec["cost"], 8.0);
 
     // 别名：model=alias 计价按 upstream_model=m1
-    stats.record("alias", &usage(1_000_000, 0, 0, 1_000_000), None, None, Some("m1"), false);
+    stats.record(
+        "alias",
+        &usage(1_000_000, 0, 0, 1_000_000),
+        None,
+        None,
+        Some("m1"),
+        false,
+    );
     let rec = &read_jsonl(&dir)[1];
     assert_eq!(rec["cost"], 8.0);
     assert_eq!(rec["upstream_model"], "m1");
@@ -310,16 +379,18 @@ fn account_summary_merge() {
         retention_days: 30,
         pricing_path: Some(dir.join("pricing.json")),
     };
-    let mk = |name: &str, id: &str| CacheStats::new(CacheStatsConfig {
-        stats_dir: dir.to_path_buf(),
-        retention_days: 30,
-        service: name.into(),
-        service_id: id.into(),
-        account: "acc-1".into(),
-        account_name: String::new(),
-        no_cost: true,
-        pricing_path: Some(dir.join("pricing.json")),
-    });
+    let mk = |name: &str, id: &str| {
+        CacheStats::new(CacheStatsConfig {
+            stats_dir: dir.to_path_buf(),
+            retention_days: 30,
+            service: name.into(),
+            service_id: id.into(),
+            account: "acc-1".into(),
+            account_name: String::new(),
+            no_cost: true,
+            pricing_path: Some(dir.join("pricing.json")),
+        })
+    };
     let a = mk("服务A", "svc-aaa");
     let b = mk("服务B", "svc-bbb");
     a.record("m", &usage(100, 0, 0, 10), None, None, None, false);
@@ -327,8 +398,14 @@ fn account_summary_merge() {
     b.record("m", &usage(50, 0, 0, 5), None, None, None, false);
 
     let services = vec![
-        ServiceSummaryRef { name: "服务A".into(), service_id: "svc-aaa".into() },
-        ServiceSummaryRef { name: "服务B".into(), service_id: "svc-bbb".into() },
+        ServiceSummaryRef {
+            name: "服务A".into(),
+            service_id: "svc-aaa".into(),
+        },
+        ServiceSummaryRef {
+            name: "服务B".into(),
+            service_id: "svc-bbb".into(),
+        },
     ];
     let day = get_account_summary(&env, "acc-1", &services, "day");
     assert_eq!(day["daily_total"]["requests"], 3);
@@ -337,7 +414,10 @@ fn account_summary_merge() {
     let today = Local::now().format("%Y-%m-%d").to_string();
     let hours = day["hours"].as_array().unwrap();
     assert_eq!(hours.len(), 1);
-    assert_eq!(hours[0]["hour"], format!("{today}T{:02}:00:00", Local::now().format("%H")));
+    assert_eq!(
+        hours[0]["hour"],
+        format!("{today}T{:02}:00:00", Local::now().format("%H"))
+    );
     assert_eq!(hours[0]["requests"], 3);
     assert_eq!(day["account"], "acc-1");
 

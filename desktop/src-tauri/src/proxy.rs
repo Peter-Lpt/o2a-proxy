@@ -54,7 +54,9 @@ fn ensure_engine_binary(root: &std::path::Path) -> PathBuf {
     } else {
         "o2a-engine"
     };
-    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..");
     let built = workspace.join("target").join("debug").join(bin_name);
     if !built.is_file() {
         let status = std::process::Command::new("cargo")
@@ -77,7 +79,10 @@ fn config_services(state: &AppState) -> Vec<serde_json::Value> {
         .unwrap_or_default()
 }
 
-fn find_service<'a>(services: &'a [serde_json::Value], name: &str) -> Option<&'a serde_json::Value> {
+fn find_service<'a>(
+    services: &'a [serde_json::Value],
+    name: &str,
+) -> Option<&'a serde_json::Value> {
     services.iter().find(|s| {
         let mode = s.get("mode").and_then(|m| m.as_str()).unwrap_or("claude");
         if mode != "claude" && mode != "codex" && mode != "direct" && mode != "auto" {
@@ -86,7 +91,10 @@ fn find_service<'a>(services: &'a [serde_json::Value], name: &str) -> Option<&'a
         // 同时接受 id（ 服务身份 id 化）与 comment（老配置/老脚本兼容），端口亦可用
         let sid = s.get("id").and_then(|v| v.as_str()).unwrap_or("");
         let comment = s.get("comment").and_then(|c| c.as_str()).unwrap_or("");
-        let port = s.get("listen_address").and_then(|p| p.as_str()).unwrap_or("");
+        let port = s
+            .get("listen_address")
+            .and_then(|p| p.as_str())
+            .unwrap_or("");
         sid == name || comment == name || port == name
     })
 }
@@ -104,8 +112,12 @@ fn is_alive(child: &mut std::process::Child) -> bool {
 /// 行级 tee：逐行写日志文件（面板查看）+ 终端（dev/前台运行）；
 /// `on_line` 回调用于识别引擎就绪标记（见 spawn_monitor）。
 /// 逐行而非分块：保证就绪标记在打印后立即被识别，不被缓冲滞后。
-fn tee_lines<R, F>(reader: R, file: Arc<Mutex<File>>, mut term: Box<dyn Write + Send>, mut on_line: F)
-where
+fn tee_lines<R, F>(
+    reader: R,
+    file: Arc<Mutex<File>>,
+    mut term: Box<dyn Write + Send>,
+    mut on_line: F,
+) where
     R: Read,
     F: FnMut(&str),
 {
@@ -131,7 +143,13 @@ where
 fn log_path(state: &AppState, name: &str) -> PathBuf {
     let safe: String = name
         .chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     // 日志统一收拢到统一位置下的 logs/（目录不存在时自动创建）
     let dir = crate::logs_dir(state);
@@ -180,7 +198,9 @@ pub fn start_service(state: &AppState, name: &str) -> Result<(), String> {
         None => return Err(format!("未找到服务: {name}")),
     };
     if !is_service_enabled(svc) {
-        return Err(format!("服务已停用（enabled=false），请先在面板启用: {name}"));
+        return Err(format!(
+            "服务已停用（enabled=false），请先在面板启用: {name}"
+        ));
     }
     // 启动验证用 host/port（引擎将绑定到此地址；在 spawn 前取出，避免借用冲突）
     let (host, port) = service_host_port(svc);
@@ -226,9 +246,7 @@ pub fn start_service(state: &AppState, name: &str) -> Result<(), String> {
 
     // Rust 引擎：显式传 CLI 参数（--service/--config/--auth），不依赖 cwd 探测
     let Some(bin) = &state.engine_binary else {
-        return Err(
-            "未找到 o2a-engine 引擎二进制（O2A_ENGINE / 项目根 / 程序同目录）".to_string(),
-        );
+        return Err("未找到 o2a-engine 引擎二进制（O2A_ENGINE / 项目根 / 程序同目录）".to_string());
     };
     let mut cmd = Command::new(bin);
     cmd.arg("--service")
@@ -270,9 +288,19 @@ pub fn start_service(state: &AppState, name: &str) -> Result<(), String> {
     cmd.env("O2A_AUTH", &auth_path);
     let mut child = cmd.spawn().map_err(|e| format!("启动失败: {e}"))?;
     let pid = child.id();
-    let stdout = child.stdout.take().map(|r| Box::new(r) as Box<dyn Read + Send>);
-    let stderr = child.stderr.take().map(|r| Box::new(r) as Box<dyn Read + Send>);
-    state.children.lock().unwrap().insert(name.to_string(), child);
+    let stdout = child
+        .stdout
+        .take()
+        .map(|r| Box::new(r) as Box<dyn Read + Send>);
+    let stderr = child
+        .stderr
+        .take()
+        .map(|r| Box::new(r) as Box<dyn Read + Send>);
+    state
+        .children
+        .lock()
+        .unwrap()
+        .insert(name.to_string(), child);
     // spawn 即返回：不再同步等待验证窗口（旧行为固定等 1.2s）。
     // 就绪/失败由监视线程异步检测并事件通知前端：
     // - 就绪：引擎绑定端口后向 stdout 打印「代理启动: http://...」，行级 tee 识别该标记；
@@ -327,7 +355,11 @@ fn spawn_monitor(
                     wrong_mode.store(true, Ordering::SeqCst);
                     return;
                 }
-                let marker = if expect_entry { "统一入口启动" } else { "代理启动" };
+                let marker = if expect_entry {
+                    "统一入口启动"
+                } else {
+                    "代理启动"
+                };
                 if !ready.load(Ordering::SeqCst) && line.contains(marker) {
                     ready.store(true, Ordering::SeqCst);
                 }
@@ -462,7 +494,11 @@ fn service_start_key(svc: &serde_json::Value) -> Option<String> {
         .or_else(|| svc.get("comment").and_then(|c| c.as_str()))
         .unwrap_or("")
         .to_string();
-    if name.is_empty() { None } else { Some(name) }
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
 }
 
 pub fn start_all(state: &AppState) -> Result<(), String> {
@@ -473,7 +509,9 @@ pub fn start_all(state: &AppState) -> Result<(), String> {
         if !is_service_enabled(s) {
             continue;
         }
-        let Some(name) = service_start_key(s) else { continue };
+        let Some(name) = service_start_key(s) else {
+            continue;
+        };
         // start_service 即返回（就绪/失败异步通知），无需并行
         if let Err(e) = start_service(state, &name) {
             last_err = Some(e);
@@ -497,7 +535,9 @@ pub fn start_autostart(state: &AppState) -> Result<(), String> {
         if !auto || !is_service_enabled(s) {
             continue;
         }
-        let Some(name) = service_start_key(s) else { continue };
+        let Some(name) = service_start_key(s) else {
+            continue;
+        };
         if let Err(e) = start_service(state, &name) {
             last_err = Some(e);
         }
@@ -680,9 +720,19 @@ pub fn start_entry(state: &AppState) -> Result<(), String> {
     cmd.env("O2A_AUTH", &auth_path);
     let mut child = cmd.spawn().map_err(|e| format!("启动失败: {e}"))?;
     let pid = child.id();
-    let stdout = child.stdout.take().map(|r| Box::new(r) as Box<dyn Read + Send>);
-    let stderr = child.stderr.take().map(|r| Box::new(r) as Box<dyn Read + Send>);
-    state.children.lock().unwrap().insert(ENTRY_KEY.to_string(), child);
+    let stdout = child
+        .stdout
+        .take()
+        .map(|r| Box::new(r) as Box<dyn Read + Send>);
+    let stderr = child
+        .stderr
+        .take()
+        .map(|r| Box::new(r) as Box<dyn Read + Send>);
+    state
+        .children
+        .lock()
+        .unwrap()
+        .insert(ENTRY_KEY.to_string(), child);
     spawn_monitor(
         Arc::clone(&state.children),
         ENTRY_KEY,
@@ -716,10 +766,11 @@ mod tests {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             set_event_callback(Box::new(|kind, name, message| {
-                RECORDED
-                    .lock()
-                    .unwrap()
-                    .push((kind.to_string(), name.to_string(), message.to_string()));
+                RECORDED.lock().unwrap().push((
+                    kind.to_string(),
+                    name.to_string(),
+                    message.to_string(),
+                ));
             }));
         });
     }
@@ -891,7 +942,11 @@ mod tests {
                 "openai_api_key": ""
             }]
         });
-        std::fs::write(root.join("config.json"), serde_json::to_string(&cfg).unwrap()).unwrap();
+        std::fs::write(
+            root.join("config.json"),
+            serde_json::to_string(&cfg).unwrap(),
+        )
+        .unwrap();
 
         let state = AppState {
             root: root.clone(),
@@ -902,11 +957,18 @@ mod tests {
             shared_float: Mutex::new(String::new()),
         };
         let res = start_service(&state, "svc-fail-exit");
-        assert!(res.is_ok(), "start_service 应即返回成功，失败走异步事件；实际: {res:?}");
+        assert!(
+            res.is_ok(),
+            "start_service 应即返回成功，失败走异步事件；实际: {res:?}"
+        );
 
         // 等待失败事件（引擎缺 key 立即退出 → 监视线程轮询到退出后推送）
-        let msg = wait_event("proxy-start-failed", "svc-fail-exit", Duration::from_secs(15))
-            .unwrap_or_else(|| panic!("未收到启动失败事件"));
+        let msg = wait_event(
+            "proxy-start-failed",
+            "svc-fail-exit",
+            Duration::from_secs(15),
+        )
+        .unwrap_or_else(|| panic!("未收到启动失败事件"));
         assert!(
             msg.contains("启动失败") || msg.contains("立即退出"),
             "失败信息应包含原因，实际: {msg}"
@@ -924,7 +986,8 @@ mod tests {
         // 成功路径：引擎带有效 key 正常绑定端口（stdout 打印就绪标记）→
         // start_service 即返回且子进程存活；外部杀掉进程（模拟自行退出）→
         // 监视线程推 proxy-stopped 事件并从管理表移除。
-        let root = std::env::temp_dir().join(format!("o2a_proxy_ready_test_{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("o2a_proxy_ready_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
@@ -942,7 +1005,11 @@ mod tests {
                 "openai_api_key": "sk-test"
             }]
         });
-        std::fs::write(root.join("config.json"), serde_json::to_string(&cfg).unwrap()).unwrap();
+        std::fs::write(
+            root.join("config.json"),
+            serde_json::to_string(&cfg).unwrap(),
+        )
+        .unwrap();
 
         let state = AppState {
             root: root.clone(),
@@ -955,7 +1022,11 @@ mod tests {
         let res = start_service(&state, "svc-ready-exit");
         assert!(res.is_ok(), "start_service 应即返回成功；实际: {res:?}");
         assert!(
-            state.children.lock().unwrap().contains_key("svc-ready-exit"),
+            state
+                .children
+                .lock()
+                .unwrap()
+                .contains_key("svc-ready-exit"),
             "即返回后子进程应已登记"
         );
 
@@ -1002,7 +1073,8 @@ mod tests {
 
     #[test]
     fn toggle_stops_running_child() {
-        let root = std::env::temp_dir().join(format!("o2a_proxy_toggle_test_{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("o2a_proxy_toggle_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let cfg = serde_json::json!({
@@ -1016,11 +1088,15 @@ mod tests {
                 "openai_api_key": "sk-test"
             }]
         });
-        std::fs::write(root.join("config.json"), serde_json::to_string(&cfg).unwrap()).unwrap();
+        std::fs::write(
+            root.join("config.json"),
+            serde_json::to_string(&cfg).unwrap(),
+        )
+        .unwrap();
         let state = AppState {
             root: root.clone(),
             engine_binary: None,
-            
+
             settings_file: root.join("settings.json"),
             persistent_config: false,
             children: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -1037,7 +1113,11 @@ mod tests {
             c
         };
         let child = cmd.spawn().unwrap();
-        state.children.lock().unwrap().insert("svc1".to_string(), child);
+        state
+            .children
+            .lock()
+            .unwrap()
+            .insert("svc1".to_string(), child);
 
         let res = toggle_service(&state, "svc1");
         assert!(res.is_ok(), "停止运行中的子进程应成功，实际: {res:?}");

@@ -1,5 +1,4 @@
 //! 统一入口契约测试：名字解析（§4.4）与未知模型策略（§4.5）+ mock 上游端到端。
-//!
 //! 行为基准：docs/one-entry-handover.md §4.4/§4.5 与 docs/one-entry-impl-plan.md T2/T3。
 
 use std::sync::{Arc, Mutex};
@@ -126,7 +125,14 @@ fn resolve_err(es: &EntryState, m: &str) -> (StatusCode, String) {
 /// oc-go（deepseek/qwen 重名）、wb（deepseek 重名 + 别名）、step（钉选）
 fn sample() -> EntryState {
     entry_state(vec![
-        svc("svc-a", "oc-go", "oc-main", false, vec!["deepseek-v4.1-flash", "qwen3.8-flash"], vec![]),
+        svc(
+            "svc-a",
+            "oc-go",
+            "oc-main",
+            false,
+            vec!["deepseek-v4.1-flash", "qwen3.8-flash"],
+            vec![],
+        ),
         svc(
             "svc-b",
             "wb",
@@ -164,7 +170,14 @@ fn service_name_of_non_pinned_service_rejected_with_model_list() {
     assert!(msg.contains("deepseek-v4.1-flash"), "{msg}");
     assert!(msg.contains("claude-sonnet-4"), "{msg}");
     // 同名模型（服务名 == 对外名）仍按模型名走路由
-    let es2 = entry_state(vec![svc("svc-x", "same", "same", false, vec!["same"], vec![])]);
+    let es2 = entry_state(vec![svc(
+        "svc-x",
+        "same",
+        "same",
+        false,
+        vec!["same"],
+        vec![],
+    )]);
     let (i, ext) = resolve_ok(&es2, "same");
     assert_eq!(i, 0);
     assert_eq!(ext.as_deref(), Some("same"));
@@ -302,7 +315,9 @@ async fn spawn_mock() -> MockUpstream {
                 .unwrap()
         }),
     );
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
@@ -333,7 +348,9 @@ async fn spawn_entry_cfg(
     }
     let es = Arc::new(EntryState::build(states, &cfg));
     let router = crate::entry::build_router(crate::entry::EntryApp::stateless(es));
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
@@ -350,7 +367,12 @@ fn anthropic_post(model: &str) -> Value {
     })
 }
 
-async fn post_entry(port: u16, path: &str, payload: &Value, token: Option<&str>) -> reqwest::Response {
+async fn post_entry(
+    port: u16,
+    path: &str,
+    payload: &Value,
+    token: Option<&str>,
+) -> reqwest::Response {
     let mut req = reqwest::Client::new()
         .post(format!("http://127.0.0.1:{port}{path}"))
         .json(payload);
@@ -363,14 +385,24 @@ async fn post_entry(port: u16, path: &str, payload: &Value, token: Option<&str>)
 fn last_model(captured: &Arc<Mutex<Vec<Value>>>) -> String {
     let cap = captured.lock().unwrap();
     assert!(!cap.is_empty(), "upstream received no request");
-    cap.last().unwrap()
-        .get("model").and_then(Value::as_str).unwrap_or("").to_string()
+    cap.last()
+        .unwrap()
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
 }
 
 #[tokio::test]
 async fn e2e_prefixed_name_routes_to_right_upstream_with_external_name() {
     let (port, caps) = spawn_entry(sample_services()).await;
-    let resp = post_entry(port, "/v1/messages", &anthropic_post("oc-go/deepseek-v4.1-flash"), None).await;
+    let resp = post_entry(
+        port,
+        "/v1/messages",
+        &anthropic_post("oc-go/deepseek-v4.1-flash"),
+        None,
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(last_model(&caps[0]), "deepseek-v4.1-flash");
     assert!(caps[1].lock().unwrap().is_empty(), "wb 不应收到请求");
@@ -381,7 +413,13 @@ async fn e2e_prefixed_name_routes_to_right_upstream_with_external_name() {
 async fn e2e_alias_key_forwards_real_upstream_model() {
     let (port, caps) = spawn_entry(sample_services()).await;
     // 别名键：入口定位到 wb；服务自身把别名改写为真实上游模型名
-    let resp = post_entry(port, "/v1/messages", &anthropic_post("wb/claude-sonnet-4"), None).await;
+    let resp = post_entry(
+        port,
+        "/v1/messages",
+        &anthropic_post("wb/claude-sonnet-4"),
+        None,
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(last_model(&caps[1]), "wb-real");
 }
@@ -398,10 +436,19 @@ async fn e2e_pinned_service_name_forces_main_model() {
 #[tokio::test]
 async fn e2e_ambiguous_bare_name_is_rejected_with_prefixed_candidates() {
     let (port, _caps) = spawn_entry(sample_services()).await;
-    let resp = post_entry(port, "/v1/messages", &anthropic_post("deepseek-v4.1-flash"), None).await;
+    let resp = post_entry(
+        port,
+        "/v1/messages",
+        &anthropic_post("deepseek-v4.1-flash"),
+        None,
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body: Value = resp.json().await.unwrap();
-    let msg = body.pointer("/error/message").and_then(Value::as_str).unwrap_or("");
+    let msg = body
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     assert!(msg.contains("oc-go/deepseek-v4.1-flash"), "{msg}");
 }
 
@@ -411,7 +458,10 @@ async fn e2e_unknown_model_rejected_400_not_clamped() {
     let resp = post_entry(port, "/v1/messages", &anthropic_post("no-such-model"), None).await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body: Value = resp.json().await.unwrap();
-    let msg = body.pointer("/error/message").and_then(Value::as_str).unwrap_or("");
+    let msg = body
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     assert!(msg.contains("unknown model"), "{msg}");
     assert!(msg.contains("closest candidates"), "{msg}");
     for c in &caps {
@@ -430,7 +480,13 @@ async fn e2e_one_credential_gate() {
     let resp = post_entry(port, "/v1/messages", &anthropic_post("step"), Some("wrong")).await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     // 正确凭证 → 通过（step 钉选可达）
-    let resp = post_entry(port, "/v1/messages", &anthropic_post("step"), Some("tk-entry-test")).await;
+    let resp = post_entry(
+        port,
+        "/v1/messages",
+        &anthropic_post("step"),
+        Some("tk-entry-test"),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::OK);
     // /health 恒放行
     let resp = reqwest::Client::new()
@@ -452,20 +508,34 @@ async fn e2e_models_endpoint_lists_candidates() {
     assert_eq!(resp.status(), StatusCode::OK);
     let body: Value = resp.json().await.unwrap();
     let ids: Vec<String> = body["data"]
-        .as_array().unwrap()
+        .as_array()
+        .unwrap()
         .iter()
         .filter_map(|m| m.get("id").and_then(Value::as_str).map(String::from))
         .collect();
     // 钉选服务只发布服务名；歧义裸名以命名空间形式出现
     assert!(ids.contains(&"step".to_string()), "{ids:?}");
-    assert!(ids.contains(&"oc-go/deepseek-v4.1-flash".to_string()), "{ids:?}");
-    assert!(ids.contains(&"wb/deepseek-v4.1-flash".to_string()), "{ids:?}");
+    assert!(
+        ids.contains(&"oc-go/deepseek-v4.1-flash".to_string()),
+        "{ids:?}"
+    );
+    assert!(
+        ids.contains(&"wb/deepseek-v4.1-flash".to_string()),
+        "{ids:?}"
+    );
     assert!(ids.contains(&"qwen3.8-flash".to_string()), "{ids:?}");
 }
 
 fn sample_services() -> Vec<o2a_config::Service> {
     vec![
-        svc("svc-a", "oc-go", "oc-main", false, vec!["deepseek-v4.1-flash", "qwen3.8-flash"], vec![]),
+        svc(
+            "svc-a",
+            "oc-go",
+            "oc-main",
+            false,
+            vec!["deepseek-v4.1-flash", "qwen3.8-flash"],
+            vec![],
+        ),
         svc(
             "svc-b",
             "wb",
@@ -493,9 +563,10 @@ async fn e2e_entry_forward_equivalent_to_direct_port() {
             let body = axum::body::to_bytes(req.into_body(), 1 << 20)
                 .await
                 .unwrap_or_default();
-            captured_h.lock().unwrap().push(
-                serde_json::from_slice(&body).unwrap_or(Value::Null),
-            );
+            captured_h
+                .lock()
+                .unwrap()
+                .push(serde_json::from_slice(&body).unwrap_or(Value::Null));
             axum::response::Response::builder()
                 .status(StatusCode::OK)
                 .header("content-type", "application/json")
@@ -503,7 +574,9 @@ async fn e2e_entry_forward_equivalent_to_direct_port() {
                 .unwrap()
         }),
     );
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
@@ -522,14 +595,18 @@ async fn e2e_entry_forward_equivalent_to_direct_port() {
         &Default::default(),
     ));
     let entry_router = crate::entry::build_router(crate::entry::EntryApp::stateless(es));
-    let l1 = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let l1 = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
     let entry_port = l1.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(l1, entry_router).await.unwrap() });
 
     // 直连：独立端口 router
     let st = Arc::new(ServiceState::new(svc_for_port, None));
     let direct_router = crate::handlers::build_router(st);
-    let l2 = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let l2 = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
     let direct_port = l2.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(l2, direct_router).await.unwrap() });
 
@@ -541,7 +618,13 @@ async fn e2e_entry_forward_equivalent_to_direct_port() {
     });
     let r1 = post_entry(entry_port, "/v1/messages", &payload, None).await;
     assert_eq!(r1.status(), StatusCode::OK);
-    let r2 = post_entry(direct_port, "/v1/messages", &anthropic_post("d-model"), None).await;
+    let r2 = post_entry(
+        direct_port,
+        "/v1/messages",
+        &anthropic_post("d-model"),
+        None,
+    )
+    .await;
     assert_eq!(r2.status(), StatusCode::OK);
 
     let cap = captured.lock().unwrap();
@@ -617,7 +700,10 @@ fn pick_by_accounts_selects_all_services_of_picked_accounts() {
     let got = crate::pick_by_accounts(all.clone(), &["direct".to_string()]);
     assert_eq!(got.len(), 2);
     let got = crate::pick_by_accounts(all.clone(), &["acc-svc-b".to_string()]);
-    assert_eq!(got.iter().map(|s| s.name.clone()).collect::<Vec<_>>(), vec!["hermes"]);
+    assert_eq!(
+        got.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
+        vec!["hermes"]
+    );
     // 全都不匹配 → 空（不静默回退为全部，避免把无关账号塞进聚合）
     assert!(crate::pick_by_accounts(all, &["ghost".to_string()]).is_empty());
 }
@@ -630,11 +716,7 @@ use crate::entry::{adapt, proto_of, Proto};
 use o2a_config::{DispatchMode, OpenaiApi, UpstreamApi};
 
 /// 按声明组装一个服务（api / upstream_api / client 三元组决定它“自己”能服务什么）。
-fn declared(
-    api: OpenaiApi,
-    upstream: UpstreamApi,
-    client: ClientKind,
-) -> o2a_config::Service {
+fn declared(api: OpenaiApi, upstream: UpstreamApi, client: ClientKind) -> o2a_config::Service {
     let mut s = svc("svc-d", "dcl", "m1", false, vec!["m1"], vec![]);
     s.api = Some(api);
     s.upstream_api = upstream;
@@ -646,7 +728,10 @@ fn declared(
 fn proto_of_paths_then_body_shape() {
     let empty = json!({});
     assert_eq!(proto_of("/v1/messages", &empty), Proto::Anthropic);
-    assert_eq!(proto_of("/v1/messages/count_tokens", &empty), Proto::Anthropic);
+    assert_eq!(
+        proto_of("/v1/messages/count_tokens", &empty),
+        Proto::Anthropic
+    );
     assert_eq!(proto_of("/anthropic/v1/messages", &empty), Proto::Anthropic);
     assert_eq!(proto_of("/v1/chat/completions", &empty), Proto::Chat);
     assert_eq!(proto_of("/v1/responses", &empty), Proto::Responses);
@@ -662,7 +747,11 @@ fn proto_of_paths_then_body_shape() {
 
 #[test]
 fn adapt_declared_openai_chat_service_serves_all_three_protocols() {
-    let s = declared(OpenaiApi::OpenaiCompletions, UpstreamApi::OpenaiCompletions, ClientKind::Openai);
+    let s = declared(
+        OpenaiApi::OpenaiCompletions,
+        UpstreamApi::OpenaiCompletions,
+        ClientKind::Openai,
+    );
     let body = json!({"model": "m1"});
     // Anthropic 入站：Codex → Claude 转换（Anthropic → Chat 上游）
     let a = adapt(&s, "/v1/messages", &body, Proto::Anthropic).unwrap();
@@ -683,19 +772,33 @@ fn adapt_declared_openai_chat_service_serves_all_three_protocols() {
 fn adapt_declared_responses_and_native_anthropic_services() {
     let body = json!({"model": "m1"});
     // 上游 Responses 原生：Responses 入站原样；Anthropic / Chat 入站必须明确报错
-    let r = declared(OpenaiApi::OpenaiResponses, UpstreamApi::OpenaiResponses, ClientKind::Auto);
+    let r = declared(
+        OpenaiApi::OpenaiResponses,
+        UpstreamApi::OpenaiResponses,
+        ClientKind::Auto,
+    );
     let ok = adapt(&r, "/v1/responses", &body, Proto::Responses).unwrap();
     assert_eq!(ok.mode(), DispatchMode::Codex);
     assert!(ok.mode_override.is_none());
     let (status, msg) = adapt_err(&r, "/v1/messages", &body, Proto::Anthropic);
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(msg.contains("Responses") && msg.contains("/v1/responses"), "{msg}");
+    assert!(
+        msg.contains("Responses") && msg.contains("/v1/responses"),
+        "{msg}"
+    );
     let (status, msg) = adapt_err(&r, "/v1/chat/completions", &body, Proto::Chat);
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(msg.contains("Chat→Responses"), "{msg}");
 
     // Anthropic 原生端点：Anthropic 入站 direct 透传（原样）；无 OpenAI 端点 → Chat/Responses 报错
-    let mut n = svc("svc-n", "native", "claude-x", false, vec!["claude-x"], vec![]);
+    let mut n = svc(
+        "svc-n",
+        "native",
+        "claude-x",
+        false,
+        vec!["claude-x"],
+        vec![],
+    );
     n.client = ClientKind::Anthropic;
     n.api = None;
     n.account.openai_url = String::new();
@@ -756,7 +859,14 @@ fn adapt_err(
 /// 入口必须把它转成 Chat 上游调用，而不是把 Anthropic 体贴到 Chat 端点上。
 #[tokio::test]
 async fn e2e_anthropic_path_on_openai_chat_service_is_converted() {
-    let mut s = svc("svc-c1", "oc-go", "oc-main", false, vec!["deepseek-v4.1-flash"], vec![]);
+    let mut s = svc(
+        "svc-c1",
+        "oc-go",
+        "oc-main",
+        false,
+        vec!["deepseek-v4.1-flash"],
+        vec![],
+    );
     s.api = Some(OpenaiApi::OpenaiCompletions);
     s.client = ClientKind::Openai;
     let (port, caps) = spawn_entry(vec![s]).await;
@@ -768,9 +878,11 @@ async fn e2e_anthropic_path_on_openai_chat_service_is_converted() {
     });
     let resp = post_entry(port, "/v1/messages", &payload, None).await;
     assert_eq!(resp.status(), StatusCode::OK);
-    let cap = caps[0].lock().unwrap();
-    assert_eq!(cap.len(), 1, "上游应收到一次请求");
-    let up = cap.last().unwrap();
+    let up = {
+        let cap = caps[0].lock().unwrap();
+        assert_eq!(cap.len(), 1, "上游应收到一次请求");
+        cap.last().unwrap().clone()
+    };
     assert_eq!(up["model"], "deepseek-v4.1-flash");
     // Anthropic content-block → Chat 字符串（证明走了 convert_request 而不是整包透传）
     assert_eq!(up["messages"][0]["content"], "hi", "{up}");
@@ -783,16 +895,25 @@ async fn e2e_anthropic_path_on_openai_chat_service_is_converted() {
 /// 入口走 Responses→Chat 转换，并把回包翻回 Responses 形状。
 #[tokio::test]
 async fn e2e_responses_path_on_openai_chat_service_is_converted() {
-    let mut s = svc("svc-r1", "ds", "ds-main", false, vec!["deepseek-v4-flash"], vec![]);
+    let mut s = svc(
+        "svc-r1",
+        "ds",
+        "ds-main",
+        false,
+        vec!["deepseek-v4-flash"],
+        vec![],
+    );
     s.api = Some(OpenaiApi::OpenaiCompletions);
     s.client = ClientKind::Openai;
     let (port, caps) = spawn_entry(vec![s]).await;
     let payload = json!({"model": "deepseek-v4-flash", "input": "hi", "stream": false});
     let resp = post_entry(port, "/v1/responses", &payload, None).await;
     assert_eq!(resp.status(), StatusCode::OK);
-    let cap = caps[0].lock().unwrap();
-    assert_eq!(cap.len(), 1);
-    assert_eq!(cap.last().unwrap()["messages"][0]["content"], "hi");
+    {
+        let cap = caps[0].lock().unwrap();
+        assert_eq!(cap.len(), 1);
+        assert_eq!(cap.last().unwrap()["messages"][0]["content"], "hi");
+    }
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["object"], "response", "{body}");
 }
@@ -824,7 +945,14 @@ async fn e2e_models_dual_shape() {
         .collect();
     assert!(ids.contains(&"step".to_string()), "{ids:?}");
     // 无 Anthropic 头 → OpenAI 形状
-    let o: Value = reqwest::Client::new().get(&base).send().await.unwrap().json().await.unwrap();
+    let o: Value = reqwest::Client::new()
+        .get(&base)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(o["object"], "list", "{o}");
     assert!(o["data"][0].get("type").is_none(), "{o}");
 }
@@ -878,7 +1006,11 @@ async fn hot_reload_rebuilds_name_table_from_disk() {
         "热重载装载 alpha/beta + 钉选账号的账号直达服务"
     );
     let st = app.state();
-    assert!(st.candidates.contains(&"beta".to_string()), "{:?}", st.candidates);
+    assert!(
+        st.candidates.contains(&"beta".to_string()),
+        "{:?}",
+        st.candidates
+    );
     // 旧表被替换：alpha/beta 两个服务 + 账号直达（两服务都是钉选，账号无非钉选服务）
     assert_eq!(st.states.len(), 3);
 }
@@ -891,9 +1023,21 @@ async fn hot_reload_rebuilds_name_table_from_disk() {
 #[test]
 fn same_account_duplicate_models_merge_to_first_holder() {
     let es = entry_state(vec![
-        acct(svc("svc-a1", "one", "m-shared", false, vec!["m-shared"], vec![]), "acc-1", "aliyun"),
-        acct(svc("svc-a2", "two", "m-shared", false, vec!["m-shared"], vec![]), "acc-1", "aliyun"),
-        acct(svc("svc-b", "other", "m-x", false, vec!["m-x"], vec![]), "acc-2", "wb"),
+        acct(
+            svc("svc-a1", "one", "m-shared", false, vec!["m-shared"], vec![]),
+            "acc-1",
+            "aliyun",
+        ),
+        acct(
+            svc("svc-a2", "two", "m-shared", false, vec!["m-shared"], vec![]),
+            "acc-1",
+            "aliyun",
+        ),
+        acct(
+            svc("svc-b", "other", "m-x", false, vec!["m-x"], vec![]),
+            "acc-2",
+            "wb",
+        ),
     ]);
     let (i, ext) = resolve_ok(&es, "m-shared");
     assert_eq!(i, 0, "同账号重名不算歧义，路由到第一个提供该名字的服务");
@@ -906,8 +1050,16 @@ fn same_account_duplicate_models_merge_to_first_holder() {
 #[test]
 fn same_account_exclusive_name_routes_to_holder() {
     let es = entry_state(vec![
-        acct(svc("svc-a1", "one", "m-a", false, vec!["m-a"], vec![]), "acc-1", "aliyun"),
-        acct(svc("svc-a2", "two", "m-b", false, vec!["m-b"], vec![]), "acc-1", "aliyun"),
+        acct(
+            svc("svc-a1", "one", "m-a", false, vec!["m-a"], vec![]),
+            "acc-1",
+            "aliyun",
+        ),
+        acct(
+            svc("svc-a2", "two", "m-b", false, vec!["m-b"], vec![]),
+            "acc-1",
+            "aliyun",
+        ),
     ]);
     let (i, ext) = resolve_ok(&es, "m-b");
     assert_eq!(i, 1, "独占名不能被送进没有它的首选服务");
@@ -921,8 +1073,16 @@ fn same_account_exclusive_name_routes_to_holder() {
 #[test]
 fn cross_account_duplicates_use_account_candidates_that_resolve() {
     let es = entry_state(vec![
-        acct(svc("svc-a1", "one", "m", false, vec!["m"], vec![]), "acc-1", "aliyun"),
-        acct(svc("svc-a2", "two", "m", false, vec!["m"], vec![]), "acc-2", "wb"),
+        acct(
+            svc("svc-a1", "one", "m", false, vec!["m"], vec![]),
+            "acc-1",
+            "aliyun",
+        ),
+        acct(
+            svc("svc-a2", "two", "m", false, vec!["m"], vec![]),
+            "acc-2",
+            "wb",
+        ),
     ]);
     let (status, msg) = resolve_err(&es, "m");
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -942,13 +1102,28 @@ fn cross_account_duplicates_use_account_candidates_that_resolve() {
 fn account_name_equal_service_name_falls_back_to_account_prefix() {
     let es = entry_state(vec![
         // 钉选服务 aliyun（只发布服务名）与账号同名
-        acct(svc("svc-a", "aliyun", "qwen3.8-flash", true, vec![], vec![]), "acc-1", "aliyun"),
         acct(
-            svc("svc-b", "direct", "m", false, vec!["m", "deepseek-v4.1-flash"], vec![]),
+            svc("svc-a", "aliyun", "qwen3.8-flash", true, vec![], vec![]),
             "acc-1",
             "aliyun",
         ),
-        acct(svc("svc-c", "wb", "m", false, vec!["m"], vec![]), "acc-2", "wb"),
+        acct(
+            svc(
+                "svc-b",
+                "direct",
+                "m",
+                false,
+                vec!["m", "deepseek-v4.1-flash"],
+                vec![],
+            ),
+            "acc-1",
+            "aliyun",
+        ),
+        acct(
+            svc("svc-c", "wb", "m", false, vec!["m"], vec![]),
+            "acc-2",
+            "wb",
+        ),
     ]);
     // 服务前缀 "aliyun/"（钉选）只接受主模型 → 校验失败回退账号前缀
     let (i, ext) = resolve_ok(&es, "aliyun/deepseek-v4.1-flash");
@@ -960,8 +1135,16 @@ fn account_name_equal_service_name_falls_back_to_account_prefix() {
 #[test]
 fn account_prefix_rest_not_in_set_rejected() {
     let es = entry_state(vec![
-        acct(svc("svc-a1", "one", "m-a", false, vec!["m-a"], vec![]), "acc-1", "aliyun"),
-        acct(svc("svc-b", "other", "m-b", false, vec!["m-b"], vec![]), "acc-2", "wb"),
+        acct(
+            svc("svc-a1", "one", "m-a", false, vec!["m-a"], vec![]),
+            "acc-1",
+            "aliyun",
+        ),
+        acct(
+            svc("svc-b", "other", "m-b", false, vec!["m-b"], vec![]),
+            "acc-2",
+            "wb",
+        ),
     ]);
     let (status, msg) = resolve_err(&es, "wb/m-a");
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -974,8 +1157,16 @@ fn account_prefix_rest_not_in_set_rejected() {
 fn provider_designation_by_account_and_legacy_service_value() {
     let cross_dup = || {
         vec![
-            acct(svc("svc-a1", "one", "m", false, vec!["m"], vec![]), "acc-1", "aliyun"),
-            acct(svc("svc-a2", "two", "m", false, vec!["m"], vec![]), "acc-2", "wb"),
+            acct(
+                svc("svc-a1", "one", "m", false, vec!["m"], vec![]),
+                "acc-1",
+                "aliyun",
+            ),
+            acct(
+                svc("svc-a2", "two", "m", false, vec!["m"], vec![]),
+                "acc-2",
+                "wb",
+            ),
         ]
     };
     // 账号显示名
@@ -1010,7 +1201,10 @@ fn cfg_models(models: &[&str]) -> EntrySettings {
 /// 白名单非空 = 对外名集合只剩它，且按配置顺序输出（= /v1/models 展示顺序）。
 #[test]
 fn whitelist_narrows_candidates_in_config_order() {
-    let es = entry_state_cfg(sample_services(), cfg_models(&["claude-sonnet-4", "qwen3.8-flash"]));
+    let es = entry_state_cfg(
+        sample_services(),
+        cfg_models(&["claude-sonnet-4", "qwen3.8-flash"]),
+    );
     assert_eq!(
         es.candidates,
         vec!["claude-sonnet-4".to_string(), "qwen3.8-flash".to_string()]
@@ -1054,8 +1248,16 @@ fn whitelist_advertises_entries_verbatim_and_routes_by_account() {
 fn whitelist_bare_name_falls_back_to_the_single_account() {
     let one = || {
         vec![
-            acct(svc("svc-a1", "one", "m-one", true, vec![], vec![]), "acc-1", "solo"),
-            acct(svc("svc-a2", "two", "m-two", false, vec!["m-two"], vec![]), "acc-1", "solo"),
+            acct(
+                svc("svc-a1", "one", "m-one", true, vec![], vec![]),
+                "acc-1",
+                "solo",
+            ),
+            acct(
+                svc("svc-a2", "two", "m-two", false, vec!["m-two"], vec![]),
+                "acc-1",
+                "solo",
+            ),
         ]
     };
     let es = entry_state_cfg(one(), cfg_models(&["brand-new"]));
@@ -1082,7 +1284,11 @@ fn primary_model_is_always_allowed() {
         ..Default::default()
     };
     let es = entry_state_cfg(sample_services(), cfg);
-    assert!(es.candidates.contains(&"oc-main".to_string()), "{:?}", es.candidates);
+    assert!(
+        es.candidates.contains(&"oc-main".to_string()),
+        "{:?}",
+        es.candidates
+    );
     resolve_ok(&es, "oc-main");
 }
 
@@ -1141,7 +1347,6 @@ async fn e2e_models_listing_follows_the_whitelist() {
     );
 }
 
-
 /// 白名单声明的名字不在任何服务白名单里：按账号归属透传，并跳过服务层白名单
 /// （不跳过会被服务自己的 clamp 静默改成主模型）。
 #[tokio::test]
@@ -1170,7 +1375,10 @@ async fn e2e_entry_whitelist_rejects_names_outside_the_list() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body: Value = resp.json().await.unwrap();
     assert!(
-        body["error"]["message"].as_str().unwrap_or("").contains("entry whitelist"),
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("entry whitelist"),
         "{body}"
     );
 }
@@ -1184,7 +1392,13 @@ async fn e2e_override_model_pins_every_request_to_the_primary_model() {
         ..Default::default()
     };
     let (port, caps) = spawn_entry_cfg(sample_services(), cfg).await;
-    let resp = post_entry(port, "/v1/messages", &anthropic_post("claude-sonnet-4"), None).await;
+    let resp = post_entry(
+        port,
+        "/v1/messages",
+        &anthropic_post("claude-sonnet-4"),
+        None,
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(last_model(&caps[0]), "qwen3.8-flash");
     assert!(caps[1].lock().unwrap().is_empty(), "wb 不应收到请求");
@@ -1202,7 +1416,13 @@ async fn e2e_primary_model_fills_in_when_client_sends_no_model() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(last_model(&caps[0]), "qwen3.8-flash");
     // 客户端传了名字 → 仍按名字路由，主模型不插手
-    let resp = post_entry(port, "/v1/messages", &anthropic_post("claude-sonnet-4"), None).await;
+    let resp = post_entry(
+        port,
+        "/v1/messages",
+        &anthropic_post("claude-sonnet-4"),
+        None,
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(last_model(&caps[1]), "wb-real");
 }
@@ -1216,7 +1436,10 @@ fn non_pinned_service_name_is_not_advertised() {
         "非钉选服务名不该出现在对外名里：{:?}",
         es.candidates
     );
-    assert!(es.candidates.contains(&"step".to_string()), "钉选服务名仍可发现");
+    assert!(
+        es.candidates.contains(&"step".to_string()),
+        "钉选服务名仍可发现"
+    );
     let (_, msg) = resolve_err(&es, "oc-go");
     assert!(msg.contains("是服务名而不是模型名"), "{msg}");
 }
@@ -1250,20 +1473,30 @@ fn upstream_models_and_account_direct_join_the_name_table() {
         "wb",
     );
     let services = vec![svc_b.clone()];
-    let directs =
-        crate::entry::account_direct_services(&[a1.clone(), a2.clone()], &services, "");
-    assert_eq!(directs.len(), 1, "acc-1 无服务 → 补直达；acc-2 有非钉选服务 → 不补");
+    let directs = crate::entry::account_direct_services(&[a1.clone(), a2.clone()], &services, "");
+    assert_eq!(
+        directs.len(),
+        1,
+        "acc-1 无服务 → 补直达；acc-2 有非钉选服务 → 不补"
+    );
     let mut states = vec![Arc::new(ServiceState::new(svc_b, None))];
     for d in directs {
         states.push(Arc::new(ServiceState::new(d, None)));
     }
     let upstream = HashMap::from([
-        ("acc-1".to_string(), vec!["shared".to_string(), "only-a".to_string()]),
+        (
+            "acc-1".to_string(),
+            vec!["shared".to_string(), "only-a".to_string()],
+        ),
         ("acc-2".to_string(), vec!["m-b".to_string()]),
     ]);
     let es = EntryState::build_with(states, vec![a1, a2], upstream, &EntrySettings::default());
     // 白名单空 = 上游模型全集进候选
-    assert!(es.candidates.contains(&"only-a".to_string()), "{:?}", es.candidates);
+    assert!(
+        es.candidates.contains(&"only-a".to_string()),
+        "{:?}",
+        es.candidates
+    );
     // 跨账号同名（一个发布、一个仅上游）→ 歧义 + 账号前缀候选
     let (status, msg) = resolve_err(&es, "shared");
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -1280,8 +1513,8 @@ fn upstream_models_and_account_direct_join_the_name_table() {
     let (i, ext) = resolve_ok(&es, "only-a");
     assert_eq!((i, ext.as_deref()), (1, Some("only-a")));
     // 直达服务不进服务名表：账号显示名不是服务名
-    assert!(es.service_names.get("aliyun").is_none());
-    assert!(es.service_names.get("b-svc").is_some());
+    assert!(!es.service_names.contains_key("aliyun"));
+    assert!(es.service_names.contains_key("b-svc"));
 }
 
 /// 白名单按目标判定：上游名的前缀写法与裸名算同一条目；白名单外的上游名拒绝。
@@ -1295,15 +1528,19 @@ fn whitelist_gates_upstream_names_by_target() {
         "wb",
     );
     let services = vec![svc_b.clone()];
-    let directs =
-        crate::entry::account_direct_services(&[a1.clone(), a2.clone()], &services, "");
+    let directs = crate::entry::account_direct_services(&[a1.clone(), a2.clone()], &services, "");
     let mut states = vec![Arc::new(ServiceState::new(svc_b, None))];
     for d in directs {
         states.push(Arc::new(ServiceState::new(d, None)));
     }
-    let upstream =
-        HashMap::from([("acc-1".to_string(), vec!["shared".to_string(), "only-a".to_string()])]);
-    let cfg = EntrySettings { models: vec!["shared".to_string()], ..Default::default() };
+    let upstream = HashMap::from([(
+        "acc-1".to_string(),
+        vec!["shared".to_string(), "only-a".to_string()],
+    )]);
+    let cfg = EntrySettings {
+        models: vec!["shared".to_string()],
+        ..Default::default()
+    };
     let es = EntryState::build_with(states, vec![a1, a2], upstream, &cfg);
     // 裸名条目 + 跨账号重名：两种前缀写法算同一条目（各自落到自己的账号）
     resolve_ok(&es, "aliyun/shared");
@@ -1318,8 +1555,16 @@ fn whitelist_gates_upstream_names_by_target() {
 #[test]
 fn provider_narrowed_account_prefix_still_resolves() {
     let cross = vec![
-        acct(svc("svc-a1", "one", "m", false, vec!["m"], vec![]), "acc-1", "aliyun"),
-        acct(svc("svc-a2", "two", "m", false, vec!["m"], vec![]), "acc-2", "wb"),
+        acct(
+            svc("svc-a1", "one", "m", false, vec!["m"], vec![]),
+            "acc-1",
+            "aliyun",
+        ),
+        acct(
+            svc("svc-a2", "two", "m", false, vec!["m"], vec![]),
+            "acc-2",
+            "wb",
+        ),
     ];
     let es = entry_state_with(cross, &[("m".to_string(), "aliyun".to_string())], "");
     let (i, _) = resolve_ok(&es, "m");
@@ -1338,7 +1583,10 @@ fn account_direct_service_pricing_follows_quota_source() {
     assert_eq!(s.pricing_mode, o2a_config::PricingMode::Subscription);
     assert_eq!(s.auth_token, "tk");
     assert!(s.id.starts_with(crate::entry::ACCOUNT_DIRECT_ID_PREFIX));
-    assert!(s.models.is_empty(), "服务级白名单留空，门禁交给 entry.models");
+    assert!(
+        s.models.is_empty(),
+        "服务级白名单留空，门禁交给 entry.models"
+    );
     let tok = crate::entry::account_direct_service(&acct_entry("acc-1", "ds"), "");
     assert_eq!(tok.pricing_mode, o2a_config::PricingMode::Token);
 }
@@ -1371,7 +1619,7 @@ async fn fetch_upstream_names_parses_list_and_fails_soft() {
         out.get("acc-1").cloned().unwrap_or_default(),
         vec!["a-model".to_string(), "b-model".to_string()]
     );
-    assert!(out.get("acc-2").is_none(), "拉取失败的账号缺席");
+    assert!(!out.contains_key("acc-2"), "拉取失败的账号缺席");
 }
 
 /// 账号直达端到端：无服务账号的上游模型经入口转发到账号端点（Anthropic 入站 → OpenAI 上游）。
@@ -1394,7 +1642,9 @@ async fn e2e_account_direct_forwards_to_account_endpoint() {
         &EntrySettings::default(),
     ));
     let router = crate::entry::build_router(crate::entry::EntryApp::stateless(es));
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();

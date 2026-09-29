@@ -103,7 +103,10 @@ fn golden_fixtures_parity() {
             })
             .unwrap_or_default();
         let ctx = build_ctx(case);
-        let sid = case.get("service_id").and_then(|v| v.as_str()).unwrap_or("");
+        let sid = case
+            .get("service_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         let total = resolve_cost(
             &pricing,
             model,

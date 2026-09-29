@@ -1,4 +1,4 @@
-//! Account / Service 数据模型与 mode 推导（对齐 Python `o2a/config.py`）。
+//! Account / Service 数据模型与 mode 推导。
 
 use serde_json::{Map, Value};
 
@@ -123,7 +123,10 @@ pub struct ModelsMap(pub Vec<(String, String)>);
 
 impl ModelsMap {
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+        self.0
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &String> {
@@ -261,7 +264,7 @@ pub(crate) fn truthy(v: &Value) -> bool {
     }
 }
 
-/// best-effort int 强转（对齐 Python `int()` 对常见 JSON 类型的行为）。
+/// best-effort int 强转。
 pub(crate) fn coerce_int(v: &Value, default: i64) -> i64 {
     match v {
         Value::Number(n) => {
@@ -321,6 +324,9 @@ pub fn normalize_pricing_value(raw: &Value) -> (PricingMode, Option<Map<String, 
     if s.is_empty() {
         return (PricingMode::Token, None);
     }
-    tracing::warn!("[config] pricing '{}' 非法，回退 token（仅支持 none / 对象形式）", s);
+    tracing::warn!(
+        "[config] pricing '{}' 非法，回退 token（仅支持 none / 对象形式）",
+        s
+    );
     (PricingMode::Token, None)
 }

@@ -1,4 +1,4 @@
-//! 路径解析与 URL 归一化（对齐 Python `o2a/base.py`）。
+//! 路径解析与 URL 归一化。
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -45,7 +45,11 @@ pub fn resolve_auth_path(config_path: &Path) -> PathBuf {
 
 /// 数据文件路径通用解析：env（文件或目录）> config.json 同目录 > 当前工作目录。
 /// pricing.json / plans.json 依赖此规则（docs/rust-rewrite.md §3.1）。
-pub fn resolve_data_file_path(env_key: &str, filename: &str, config_path: Option<&Path>) -> PathBuf {
+pub fn resolve_data_file_path(
+    env_key: &str,
+    filename: &str,
+    config_path: Option<&Path>,
+) -> PathBuf {
     if let Some(v) = env_value(env_key) {
         return resolve_env_path(&v, filename);
     }

@@ -1,11 +1,8 @@
 //! claude 模式流式状态机（对齐 `engine.handle_claude_stream` 的纯函数抽取）。
-//!
 //! 输入：上游 Chat Completions SSE 的 `data:` 载荷（单个 chunk JSON）。
 //! 输出：Anthropic Messages SSE 事件 JSON 列表（engine 逐个经 [`crate::sse_event`] 写出）。
-//!
 //! 事件骨架：message_start → content_block_start/delta/stop（thinking/text/tool_use，
 //! index 递增）→ message_delta{stop_reason, usage} → message_stop。
-//!
 //! 关键边界行为（全部复刻）：
 //! - thinking 块不因空/null reasoning_content 提前关闭（分段思考间空块保持同一块）
 //! - tool_calls 按 index 聚合；无 id 首块参数缓冲（orphan args），id 块到达时合并开块
@@ -120,6 +117,29 @@ impl ChunkTranslator {
         anthropic_stop_reason(self.pending_finish_reason.as_deref(), self.had_tool_calls)
     }
 
+    /// 起始事件（未开块时补发用；与首块触发的那一个逐字一致）。
+    fn message_start_event(&self) -> Value {
+        json!({
+            "type": "message_start",
+            "message": {
+                "id": self.message_id,
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "model": self.model,
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": {
+                    "input_tokens": self.latest_usage["input_tokens"],
+                    "output_tokens": 0,
+                    "cache_creation_input_tokens": self.latest_usage["cache_creation_input_tokens"],
+                    "cache_read_input_tokens": self.latest_usage["cache_read_input_tokens"],
+                    "reasoning_tokens": self.latest_usage["reasoning_tokens"],
+                },
+            },
+        })
+    }
+
     /// 关闭全部开着的块（thinking → tools → text），返回 stop 事件列表。
     fn close_all_blocks(&mut self) -> Vec<Value> {
         let mut events = Vec::new();
@@ -162,7 +182,7 @@ impl ChunkTranslator {
                 let converted = convert_usage(Some(u));
                 self.latest_usage = json!({
                     "input_tokens": converted["input_tokens"],
-                    // Python: output_tokens = converted or output_tokens（falsy 保留旧值）
+                    // output_tokens 为 0 时保留旧值（falsy 不覆盖）
                     "output_tokens": if converted["output_tokens"].as_i64().unwrap_or(0) != 0 {
                         converted["output_tokens"].clone()
                     } else {
@@ -207,25 +227,7 @@ impl ChunkTranslator {
                     self.model = m.to_string();
                 }
             }
-            events.push(json!({
-                "type": "message_start",
-                "message": {
-                    "id": self.message_id,
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [],
-                    "model": self.model,
-                    "stop_reason": null,
-                    "stop_sequence": null,
-                    "usage": {
-                        "input_tokens": self.latest_usage["input_tokens"],
-                        "output_tokens": 0,
-                        "cache_creation_input_tokens": self.latest_usage["cache_creation_input_tokens"],
-                        "cache_read_input_tokens": self.latest_usage["cache_read_input_tokens"],
-                        "reasoning_tokens": self.latest_usage["reasoning_tokens"],
-                    },
-                },
-            }));
+            events.push(self.message_start_event());
         }
 
         // 思考内容（reasoning_content → thinking block）。
@@ -336,9 +338,16 @@ impl ChunkTranslator {
         let tc_id = tco.get("id").and_then(|v| v.as_str()).unwrap_or("");
         let fn_obj = tco.get("function").cloned().unwrap_or(json!({}));
         let tc_name = fn_obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        let tc_args = fn_obj.get("arguments").and_then(|v| v.as_str()).unwrap_or("");
+        let tc_args = fn_obj
+            .get("arguments")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
 
-        match self.tool_index_to_block_index.get(&tool_call_index).copied() {
+        match self
+            .tool_index_to_block_index
+            .get(&tool_call_index)
+            .copied()
+        {
             None => {
                 if !tc_id.is_empty() {
                     // 新的 tool_use 开始（id 首块）
@@ -396,10 +405,7 @@ impl ChunkTranslator {
                 } else {
                     // 尚无 id：缓冲参数，等 id 块到达再开块（避免孤儿空 id 块）
                     if !tc_args.is_empty() {
-                        let entry = self
-                            .pending_orphan_args
-                            .entry(tool_call_index)
-                            .or_default();
+                        let entry = self.pending_orphan_args.entry(tool_call_index).or_default();
                         entry.push_str(tc_args);
                     }
                 }
@@ -430,7 +436,7 @@ impl ChunkTranslator {
         }
     }
 
-    /// 上游发送 `[DONE]`（对齐 Python `[DONE]` 分支：未开始则不收尾）。
+    /// 上游发送 `[DONE]`。
     pub fn on_done(&mut self) -> Vec<Value> {
         let mut events = Vec::new();
         if !self.finished && self.started {
@@ -465,14 +471,44 @@ impl ChunkTranslator {
     }
 
     /// 流式总超时（STREAM_TIMEOUT 无进展）：与 [DONE]/EOF 不同的终止形态——
-    /// stop_reason 固定 max_tokens（无 stop_sequence 键），message_stop 无条件发送。
+    /// stop_reason 固定 max_tokens（无 stop_sequence 键）。未开块时先补 message_start，
+    /// 否则客户端会收到一个只有 message_stop 的非法流。
     pub fn on_timeout(&mut self) -> Vec<Value> {
         let mut events = Vec::new();
-        events.extend(self.close_all_blocks());
-        if self.started {
-            events.push(self.message_delta_event(json!({"stop_reason": "max_tokens"})));
+        if !self.started {
+            self.started = true;
+            events.push(self.message_start_event());
         }
+        events.extend(self.close_all_blocks());
+        events.push(self.message_delta_event(json!({"stop_reason": "max_tokens"})));
         events.push(json!({"type": "message_stop"}));
+        self.finished = true;
+        events
+    }
+
+    /// 流内失败（读错误 / 首字节超时 / 上游 200 空流）：补齐起始与终止帧，
+    /// 中间夹一个 `error` 事件。客户端拿到的始终是「可解析的失败」而非挂起的流。
+    pub fn on_error(&mut self, message: &str) -> Vec<Value> {
+        let mut events = Vec::new();
+        if !self.started {
+            self.started = true;
+            events.push(self.message_start_event());
+        }
+        if !self.finished {
+            // 先关块（部分流出的内容要有收尾），再报错，最后终止
+            events.extend(self.close_all_blocks());
+        }
+        events.push(json!({
+            "type": "error",
+            "error": {"type": "api_error", "message": message},
+        }));
+        if !self.finished {
+            events.push(self.message_delta_event(json!({
+                "stop_reason": "end_turn",
+                "stop_sequence": null,
+            })));
+            events.push(json!({"type": "message_stop"}));
+        }
         self.finished = true;
         events
     }

@@ -37,47 +37,47 @@ async fn spawn_mock(status: u16, lines: Vec<String>, delay: Duration) -> MockUps
     let app = axum::Router::new()
         .route(
             "/v1/chat/completions",
-            axum::routing::post(
-                move |req: axum::extract::Request| async move {
-                    let uri = req.uri().to_string();
-                    let body = axum::body::to_bytes(req.into_body(), 1 << 20)
-                        .await
-                        .unwrap_or_default();
-                    let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                    captured_h.lock().unwrap().push((uri, payload));
+            axum::routing::post(move |req: axum::extract::Request| async move {
+                let uri = req.uri().to_string();
+                let body = axum::body::to_bytes(req.into_body(), 1 << 20)
+                    .await
+                    .unwrap_or_default();
+                let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                captured_h.lock().unwrap().push((uri, payload));
 
-                    if status != 200 {
-                        return Response::builder()
-                            .status(StatusCode::from_u16(status).unwrap())
-                            .body(axum::body::Body::from("boom"))
-                            .unwrap();
-                    }
-                    let (tx, rx) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
-                    let cancelled_t = cancelled_h.clone();
-                    tokio::spawn(async move {
-                        for line in lines {
-                            if tx.send(Ok(line.into_bytes())).await.is_err() {
-                                // 接收端被 drop：客户端断连，上游被取消
-                                cancelled_t.store(true, Ordering::SeqCst);
-                                return;
-                            }
-                            tokio::time::sleep(delay).await;
+                if status != 200 {
+                    return Response::builder()
+                        .status(StatusCode::from_u16(status).unwrap())
+                        .body(axum::body::Body::from("boom"))
+                        .unwrap();
+                }
+                let (tx, rx) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
+                let cancelled_t = cancelled_h.clone();
+                tokio::spawn(async move {
+                    for line in lines {
+                        if tx.send(Ok(line.into_bytes())).await.is_err() {
+                            // 接收端被 drop：客户端断连，上游被取消
+                            cancelled_t.store(true, Ordering::SeqCst);
+                            return;
                         }
-                        // 正常结束不置位 cancelled
-                    });
-                    Response::builder()
-                        .status(StatusCode::OK)
-                        .header("content-type", "text/event-stream")
-                        .body(axum::body::Body::from_stream(
-                            tokio_stream::wrappers::ReceiverStream::new(rx),
-                        ))
-                        .unwrap()
-                },
-            ),
+                        tokio::time::sleep(delay).await;
+                    }
+                    // 正常结束不置位 cancelled
+                });
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from_stream(
+                        tokio_stream::wrappers::ReceiverStream::new(rx),
+                    ))
+                    .unwrap()
+            }),
         )
         .with_state(());
 
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
@@ -129,7 +129,9 @@ fn claude_service(id: &str, openai_url: String) -> o2a_config::Service {
 
 /// 起被测引擎服务（随机端口）。
 async fn spawn_service(mut svc: o2a_config::Service) -> (u16, Arc<ServiceState>) {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
     let port = listener.local_addr().unwrap().port();
     svc.host = "127.0.0.1".into();
     svc.port = port as i64;
@@ -146,11 +148,7 @@ fn data_line(v: &Value) -> String {
 }
 
 /// POST /v1/messages（Anthropic Messages 载荷）。
-async fn post_messages(
-    port: u16,
-    query: &str,
-    payload: &Value,
-) -> reqwest::Response {
+async fn post_messages(port: u16, query: &str, payload: &Value) -> reqwest::Response {
     reqwest::Client::new()
         .post(format!("http://127.0.0.1:{port}/v1/messages{query}"))
         .json(payload)
@@ -201,8 +199,10 @@ async fn claude_stream_event_sequence_and_usage_tail() {
         // finish_reason：只关块，不发 message_delta
         data_line(&json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})),
         // usage 尾块（choices 空）：此刻才发 message_delta + message_stop
-        data_line(&json!({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5,
-                                                    "prompt_tokens_details": {"cached_tokens": 4}}})),
+        data_line(
+            &json!({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5,
+                                                    "prompt_tokens_details": {"cached_tokens": 4}}}),
+        ),
         "data: [DONE]\n\n".to_string(),
     ];
     let mock = spawn_mock(200, lines, Duration::from_millis(5)).await;
@@ -211,8 +211,7 @@ async fn claude_stream_event_sequence_and_usage_tail() {
 
     let resp = post_messages(port, "", &anthropic_request(true)).await;
     assert_eq!(resp.status().as_u16(), 200);
-    assert!(resp
-        .headers()["content-type"]
+    assert!(resp.headers()["content-type"]
         .to_str()
         .unwrap()
         .starts_with("text/event-stream"));
@@ -271,7 +270,9 @@ async fn claude_stream_query_string_forwarded() {
 #[tokio::test]
 async fn claude_stream_thinking_and_tool_calls() {
     let lines = vec![
-        data_line(&json!({"choices": [{"delta": {"reasoning_content": "thinking..."}, "finish_reason": null}]})),
+        data_line(
+            &json!({"choices": [{"delta": {"reasoning_content": "thinking..."}, "finish_reason": null}]}),
+        ),
         data_line(&json!({"choices": [{"delta": {"content": "ans"}, "finish_reason": null}]})),
         data_line(&json!({"choices": [{"delta": {"tool_calls": [
             {"index": 0, "id": "call_1", "function": {"name": "f", "arguments": "{\"a\":"}}
@@ -296,16 +297,16 @@ async fn claude_stream_thinking_and_tool_calls() {
         types,
         vec![
             "message_start",
-            "content_block_start",        // thinking (idx 0)
+            "content_block_start", // thinking (idx 0)
             "content_block_delta",
-            "content_block_stop",         // thinking 关闭（content 到来）
-            "content_block_start",        // text (idx 1)
+            "content_block_stop",  // thinking 关闭（content 到来）
+            "content_block_start", // text (idx 1)
             "content_block_delta",
-            "content_block_stop",         // text 关闭（tool_use 到来）
-            "content_block_start",        // tool_use (idx 2)
-            "content_block_delta",        // '{"a":'
-            "content_block_delta",        // '1}'
-            "content_block_stop",         // finish_reason 关块
+            "content_block_stop",  // text 关闭（tool_use 到来）
+            "content_block_start", // tool_use (idx 2)
+            "content_block_delta", // '{"a":'
+            "content_block_delta", // '1}'
+            "content_block_stop",  // finish_reason 关块
             "message_delta",
             "message_stop",
         ]
@@ -411,7 +412,10 @@ async fn claude_stream_connect_refused_502() {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let dead_port = listener.local_addr().unwrap().port();
     drop(listener);
-    let svc = claude_service("svc-dead", format!("http://127.0.0.1:{dead_port}/v1/chat/completions"));
+    let svc = claude_service(
+        "svc-dead",
+        format!("http://127.0.0.1:{dead_port}/v1/chat/completions"),
+    );
     let (port, _st) = spawn_service(svc).await;
     let resp = post_messages(port, "", &anthropic_request(true)).await;
     assert_eq!(resp.status().as_u16(), 502);
@@ -444,7 +448,10 @@ async fn claude_stream_client_disconnect_cancels_upstream() {
     // 上游在数秒内观察到取消（远小于 50×100ms=5s 的自然结束时间）
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while !mock.cancelled.load(Ordering::SeqCst) {
-        assert!(std::time::Instant::now() < deadline, "upstream was not cancelled");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "upstream was not cancelled"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -516,7 +523,7 @@ async fn claude_non_stream_bad_arguments_kept_raw() {
     let (port, _st) = spawn_service(svc).await;
     let resp = post_messages(port, "", &anthropic_request(false)).await;
     let body: Value = resp.json().await.unwrap();
-    // arguments 解析失败 → 保留原始字符串（对齐 Python except 分支）
+    // arguments 解析失败 → 保留原始字符串
     assert_eq!(body["content"][0]["input"], json!("not-json"));
 }
 
@@ -645,7 +652,10 @@ async fn spawn_mock_raw(status: u16, body: Vec<u8>) -> MockUpstream {
             let b = axum::body::to_bytes(req.into_body(), 1 << 20)
                 .await
                 .unwrap_or_default();
-            captured_h.lock().unwrap().push((uri, serde_json::from_slice(&b).unwrap_or(Value::Null)));
+            captured_h
+                .lock()
+                .unwrap()
+                .push((uri, serde_json::from_slice(&b).unwrap_or(Value::Null)));
             Response::builder()
                 .status(StatusCode::from_u16(status).unwrap())
                 .header("content-type", "application/json")
@@ -653,7 +663,9 @@ async fn spawn_mock_raw(status: u16, body: Vec<u8>) -> MockUpstream {
                 .unwrap()
         }),
     );
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     MockUpstream {
@@ -661,4 +673,70 @@ async fn spawn_mock_raw(status: u16, body: Vec<u8>) -> MockUpstream {
         cancelled,
         captured,
     }
+}
+
+// ---------------------------------------------------------------------------
+// 上游失败语义：不得静默成“成功”
+// ---------------------------------------------------------------------------
+
+/// `/v1/messages/count_tokens` 是上下文预算查询：必须本地回答，不得打上游。
+/// 打上游意味着用户白花一次付费生成，而且用量会进账单。
+#[tokio::test]
+async fn count_tokens_is_answered_locally_without_upstream_call() {
+    let up = spawn_mock(
+        200,
+        vec![data_line(&json!({"choices":[{"delta":{"content":"x"}}]}))],
+        Duration::ZERO,
+    )
+    .await;
+    let (port, _st) = spawn_service(claude_service("svc-ct", up.base.clone())).await;
+    let resp = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/v1/messages/count_tokens"))
+        .json(&json!({
+            "model": "client-model",
+            "messages": [{"role": "user", "content": "hello world"}],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert!(body["input_tokens"].as_i64().unwrap_or(0) > 0, "{body}");
+    assert!(
+        up.captured.lock().unwrap().is_empty(),
+        "count_tokens 不应向上游发请求"
+    );
+}
+
+/// 上游 200 但 body 不是 JSON：非流式必须回 502，而不是把怪东西原样当成功转给客户端。
+#[tokio::test]
+async fn non_stream_200_with_non_json_body_is_502() {
+    let up = spawn_mock_raw(200, b"<html>gateway error</html>".to_vec()).await;
+    let (port, _st) = spawn_service(claude_service("svc-nj", up.base.clone())).await;
+    let resp = post_messages(port, "", &anthropic_request(false)).await;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+}
+
+/// 上游 200 但一个事件都没发（空流）：不能当成功，必须给客户端一个可解析的失败。
+#[tokio::test]
+async fn stream_200_with_zero_events_reports_error_not_success() {
+    let up = spawn_mock(200, vec![], Duration::ZERO).await;
+    let (port, _st) = spawn_service(claude_service("svc-es", up.base.clone())).await;
+    let resp = post_messages(port, "", &anthropic_request(true)).await;
+    // 响应头已经发出，只能在流内报错
+    assert_eq!(resp.status(), StatusCode::OK);
+    let evs = parse_sse(&resp.text().await.unwrap());
+    let types: Vec<String> = evs.iter().map(|(t, _)| t.clone()).collect();
+    assert!(types.iter().any(|t| t == "error"), "{types:?}");
+    // 依然是一个结构完整的流：起始帧在最前，终止帧在最后
+    assert_eq!(
+        types.first().map(String::as_str),
+        Some("message_start"),
+        "{types:?}"
+    );
+    assert_eq!(
+        types.last().map(String::as_str),
+        Some("message_stop"),
+        "{types:?}"
+    );
 }

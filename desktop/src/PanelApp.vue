@@ -675,6 +675,7 @@ async function loadConfig() {
     showToast("读取配置失败: " + e, "error");
   }
   snapCfg();
+  restartOnlySnapshot = restartOnlySignature();
 }
 
 // 配置位置应用/恢复后（ServicesView）重新加载配置与状态
@@ -1016,6 +1017,19 @@ async function precheckPorts(): Promise<string[]> {
   return busy;
 }
 
+// 只能靠重启生效的字段（与 ServicesView 的「需重启生效」标注同一份名单）：
+// 全局/服务级 auth_token、上游重试 retry、可见模型白名单 models。
+// 热加载成功不代表这些字段生效了，提示必须说实话。
+function restartOnlySignature(): string {
+  const c: any = cfg;
+  return JSON.stringify({
+    auth_token: c?.auth_token ?? "",
+    retry: c?.retry ?? {},
+    services: (c?.services || []).map((s: any) => [s.id, s.auth_token ?? "", s.models ?? []]),
+  });
+}
+let restartOnlySnapshot = "";
+
 async function saveConfig() {
   // 保存前先提交 comment draft 与 models_map 草稿；校验失败则阻止保存
   if (!commitComment() || !commitModelsMap()) {
@@ -1033,6 +1047,8 @@ async function saveConfig() {
     }
   });
   normalizeConfig();
+  // 保存前先记下「重启才生效」的字段有没有变（loadConfig 之后就无法再比）
+  const restartOnlyDirty = restartOnlySignature() !== restartOnlySnapshot;
   try {
     const removed = computeRemovedServices(status.services || [], cfg.services || []);
     await api.saveConfig(cfg);
@@ -1048,7 +1064,14 @@ async function saveConfig() {
         const res: any = await api.reloadEngine();
         const errs: string[] = res?.errors || [];
         if (res?.reloaded) {
-          showToast(`配置已写入并热加载（${res.reloaded} 个服务生效）`, "success");
+          if (restartOnlyDirty) {
+            showToast(
+              "配置已写入并热加载；auth_token / 上游重试 / 可见模型的改动需重启对应服务后生效",
+              "info"
+            );
+          } else {
+            showToast(`配置已写入并热加载（${res.reloaded} 个服务生效）`, "success");
+          }
         } else {
           showToast("配置已写入 config.json，运行中的服务重启后生效", "info");
         }
@@ -1184,7 +1207,15 @@ function onGlobalKeydown(e: KeyboardEvent) {
     if (!useListView.value) toggleListView();
     nextTick(() => listViewRef.value?.focusList());
   } else if (e.key === "Escape") {
-    if (confirmBox.value || toastAction.value) return; // 弹层优先自行处理
+    // Esc 分层：确认弹层 → 提示条 → 面板本身。顺序反了就会「在输入框里按 Esc，整个面板消失」。
+    if (confirmBox.value) {
+      confirmBox.value = null;
+      return;
+    }
+    if (toastAction.value) {
+      toastAction.value = null;
+      return;
+    }
     api.hidePanel().catch(() => {});
   }
 }

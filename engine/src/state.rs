@@ -1,4 +1,4 @@
-//! 任务状态与引擎运行时状态（对齐 Python engine.py 的 _task_* / 热重载状态机）。
+//! 任务状态与引擎运行时状态。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,7 +34,10 @@ impl ReloadFlag {
     /// 原子置位：未在重载时置为 true 并返回守卫（Drop 时自动复位，
     /// 对齐 Python `finally: _O2A_RELOADING = False`）；已在重载中返回 None。
     pub fn try_begin(&self) -> Option<ReloadGuard<'_>> {
-        match self.0.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst) {
+        match self
+            .0
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        {
             Ok(_) => Some(ReloadGuard(self)),
             Err(_) => None,
         }
@@ -85,7 +88,7 @@ impl TaskState {
         self.last_activity = unix_now();
     }
 
-    /// active 判定（对齐 `_task_snapshot`）。
+    /// active 判定。
     pub fn active(&self) -> bool {
         self.active_streams > 0 || self.last_finish == "continue"
     }
@@ -166,19 +169,22 @@ impl ServiceState {
 
     // 任务状态便捷封装：调用方不直接触碰 Mutex（锁内仅做单条 TaskState 方法）。
     pub fn task_begin(&self) {
-        self.task.lock().unwrap().begin();
+        self.task.lock().unwrap_or_else(|e| e.into_inner()).begin();
     }
 
     pub fn task_end(&self) {
-        self.task.lock().unwrap().end();
+        self.task.lock().unwrap_or_else(|e| e.into_inner()).end();
     }
 
     pub fn task_finish(&self, is_final: bool) {
-        self.task.lock().unwrap().finish(is_final);
+        self.task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish(is_final);
     }
 
     pub fn task_snapshot(&self) -> TaskSnapshot {
-        let t = self.task.lock().unwrap();
+        let t = self.task.lock().unwrap_or_else(|e| e.into_inner());
         TaskSnapshot {
             active: t.active(),
             active_streams: t.active_streams,
@@ -216,7 +222,9 @@ impl ServiceState {
         engine: Option<Weak<EngineState>>,
         registry: Arc<o2a_stats::StatsRegistry>,
     ) -> Self {
-        let sink = Arc::new(crate::stats_sink::O2aStatsSink { registry: registry.clone() });
+        let sink = Arc::new(crate::stats_sink::O2aStatsSink {
+            registry: registry.clone(),
+        });
         let mut st = Self::with_sink(service, engine, sink);
         st.stats_registry = Some(registry);
         st
@@ -233,7 +241,9 @@ pub struct RunnerHandle {
 impl RunnerHandle {
     /// 停止监听并等待退出（对齐 `runner.cleanup()`；5s 超时兜底 abort）。
     pub async fn shutdown(self) {
-        let Self { shutdown, mut join, .. } = self;
+        let Self {
+            shutdown, mut join, ..
+        } = self;
         let _ = shutdown.send(true);
         tokio::select! {
             _ = &mut join => {}
@@ -289,13 +299,10 @@ impl EngineState {
 
     /// 构造服务状态（不绑定端口；统一入口装载用）。
     pub fn build_service_state(self: &Arc<Self>, svc: Service) -> Arc<ServiceState> {
-        let st = match &self.stats {
+        match &self.stats {
             Some(reg) => {
-                let mut s = ServiceState::with_stats_registry(
-                    svc,
-                    Some(Arc::downgrade(self)),
-                    reg.clone(),
-                );
+                let mut s =
+                    ServiceState::with_stats_registry(svc, Some(Arc::downgrade(self)), reg.clone());
                 s.retry = self.retry.clone();
                 Arc::new(s)
             }
@@ -304,14 +311,22 @@ impl EngineState {
                 s.retry = self.retry.clone();
                 Arc::new(s)
             }
-        };
-        st
+        }
     }
 
-    /// 绑定端口并后台起服务（对齐 `_start_service_app`）。
+    /// 绑定端口并后台起服务。
+    /// 守卫：监听到非回环地址且没配 auth_token 时拒绝启动——否则同网段任何人都能用
+    /// 这个账号的额度，而且面板/账单上看起来就是自己正常使用。
     pub async fn start_service(self: &Arc<Self>, svc: Service) -> anyhow::Result<RunnerHandle> {
-        let port = u16::try_from(svc.port)
-            .map_err(|_| anyhow::anyhow!("非法端口 {}", svc.port))?;
+        let port = u16::try_from(svc.port).map_err(|_| anyhow::anyhow!("非法端口 {}", svc.port))?;
+        if svc.auth_token.trim().is_empty() && !is_loopback_host(&svc.host) {
+            anyhow::bail!(
+                "服务 '{}' 监听 {} 且未设置 auth_token：局域网内任何人都能使用该账号额度。\
+                 请改监听 127.0.0.1，或在服务里设置 auth_token 后重启",
+                svc.name,
+                svc.host
+            );
+        }
         let listener =
             crate::bind_listener_with_reuse(&svc.host, port).map_err(anyhow::Error::from)?;
         let st = self.build_service_state(svc);
@@ -343,6 +358,16 @@ impl EngineState {
             r.shutdown().await;
         }
     }
+}
+
+/// 监听地址是否为回环（`127.0.0.0/8` / `localhost` / `::1`）。
+/// 绑 0.0.0.0 又没设 auth_token 等于把额度放进局域网共享，启动守卫据此拒绝。
+pub fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    h.eq_ignore_ascii_case("localhost")
+        || h == "::1"
+        || h.starts_with("127.")
+        || h == "0:0:0:0:0:0:0:1"
 }
 
 /// --service 过滤匹配（对齐 serve 的 filter 判定）：id / comment（显示名）/ 端口三者任一。
@@ -403,7 +428,9 @@ pub fn diff_services(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use o2a_config::{Account, ClientKind, ModelPolicy, ModelsMap, PricingMode, ThinkingMode, UpstreamApi};
+    use o2a_config::{
+        Account, ClientKind, ModelPolicy, ModelsMap, PricingMode, ThinkingMode, UpstreamApi,
+    };
 
     pub(crate) fn base_service(id: &str, name: &str, model: &str) -> Service {
         Service {

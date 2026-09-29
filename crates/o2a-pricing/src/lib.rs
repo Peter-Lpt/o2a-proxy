@@ -1,5 +1,4 @@
 //! o2a-pricing：定价解析与求值（Rust 引擎侧）。
-//!
 //! 与 Python `o2a/pricing/` 同构，来源分两部分：
 //! - `entry` / `resolve` / `evaluate`：从 `desktop/src-tauri/src/pricing.rs` 提取
 //!   （实现不动，已由 `pricing/golden/cases.json` 29 用例 golden 固化）

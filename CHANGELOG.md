@@ -5,6 +5,52 @@
 
 ## [Unreleased]
 
+### 修复（上游失败不再静默）
+
+- **请求级超时全覆盖**：此前只有 120s 建连超时与 600s 流读间隔，非流式响应体、流式首字节、响应头
+  等待都无上限——上游挂死时客户端永久转圈。现在统一为：响应头 120s、流式首字节 120s、
+  流读间隔 600s、非流式响应体 300s，失败一律映射为 `UpstreamFailure`（日志、统计 `error` 字段、
+  客户端状态码取自同一分类）。日志里那句失实的 `timeout=120s` 也随之删掉。
+- **非流式读失败改为 502**：上游返回 200 但连接断开时，`bytes()/text()` 的错误被吞掉，
+  客户端收到一个 200 + 空 body。claude 非流式、codex passthrough / responses 非流式、direct 非流式
+  四条路径统一改为显式 502 并记统计。
+- **流收尾语义统一**：新增 `ChunkTranslator::on_error()`——失败时补齐终止帧（未开块则先补
+  `message_start`），客户端拿到的是可解析的错误而不是挂起的流；上游 200 但一个事件都没发
+  （空流）不再被当成成功；codex/direct 的流内错误改为按入站协议形状发错误帧（OpenAI 形状 vs
+  Anthropic 形状），不再拿 Anthropic 的 `type=error` 去糊 Codex。
+- **客户端断连与流内错误都进统计**：claude 断连此前一条记录都不写；codex/direct 把上游读错误记成
+  `ok`；direct 在无 usage 的失败下完全不写记录。现在三路都把终态（含 `client disconnected`）写进统计。
+- **多模态不再静默丢弃**：Anthropic `image` / `document` 块此前被 `_ => {}` 无声吃掉，
+  甚至整条消息消失；现在丢弃会打 WARN（含块类型），不再需要用户自己猜。
+- **`/v1/messages/count_tokens` 不再变成一次付费生成**：该端点只是上下文预算查询，此前被当成普通
+  Anthropic 请求转发，客户端白花一次调用（最多 4096 输出 token）、用量还写进账单。现在非 Anthropic
+  原生上游一律本地估算后返回 `{"input_tokens": N}`（[`o2a_convert::estimate_input_tokens`]）。
+- **`retention_days: 0` 不再删光历史**：原先 `max(0)` 让 cutoff 等于“现在”，启动一次就把全部统计
+  文件清空；现在 `<= 0` 表示不清理。
+- **锁毒化不再造成永久故障**：21 处 `RwLock/Mutex .. .unwrap()` 改为 `unwrap_or_else(|e| e.into_inner())`
+  ——一次 panic 不应让整个服务（或面板统计）之后永远不可用。
+- **日志截断不再可能 panic**：14 处 `&err[..len().min(N)]` 换成按字符边界截断的 `upstream::clip`。
+- **认证令牌改为常量时间比较**。
+- **桌面端提示说实话**：配置保存后“已写入并热加载”不再无条件报成功——`auth_token` / 上游重试 /
+  可见模型白名单这三类“需重启生效”的字段有改动时会明确说明。
+- **桌面端 Esc 分层**：确认弹层内按 Esc 现在会关闭弹层（此前无响应）；下拉/多选打开时按 Esc
+  不再连整个面板一起关掉。
+
+### 变更
+
+- **非回环监听 + 无凭证的服务拒绝启动**（安全）：`listen_host` 非 `127.0.0.1`/`localhost`/`::1` 且
+  `auth_token` 为空时，引擎拒绝绑定并报出修改方式。此前这种服务会把账号额度对同网段开放，
+  而面板与账单上看不出异常。
+- **上游重试闭包签名**：`retry_upstream` 的 `send` 闭包改为返回 `Result<Response, String>`，
+  以便把超时也纳入“可重试的网络抖动”判定。
+
+### 构建 / CI
+
+- CI 新增：`cargo fmt --check`、桌面 `desktop/src-tauri` 的 `cargo test`（此前只有 `cargo check`，
+  21 例单测从未真正跑过）、`cargo fmt --check` 与 RustSec `audit` 任务；版本一致性检查补上
+  workspace 级 `[workspace.package] version`。
+
+
 ### 新增
 
 - **聚合单位 = 账号（服务不再是前提）**：入口名字表改为「服务发布对外名 ∪ 参与账号上游 `/models`」——

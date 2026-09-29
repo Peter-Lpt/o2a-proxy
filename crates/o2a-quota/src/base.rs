@@ -1,4 +1,4 @@
-//! 额度基础设施：上下文、快照结构、适配器协议（对齐 Python `o2a/quota/base.py`）。
+//! 额度基础设施：上下文、快照结构、适配器协议。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -8,7 +8,7 @@ use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, Utc
 use o2a_config::Account;
 use serde_json::{json, Value};
 
-/// 上游请求超时（秒）：永不阻塞主流程（对齐 Python `UPSTREAM_TIMEOUT_S = 1.5`）。
+/// 上游请求超时（秒）：永不阻塞主流程。
 pub const UPSTREAM_TIMEOUT_S: f64 = 1.5;
 
 #[derive(Debug, thiserror::Error)]
@@ -21,7 +21,7 @@ impl QuotaError {
     }
 }
 
-/// 注入时钟（对齐 Python `now_fn`）：返回 naive 本地时间（Python `datetime.now()` 即 naive）。
+/// 注入时钟：返回 naive 本地时间（Python `datetime.now()` 即 naive）。
 pub type NowFn = Arc<dyn Fn() -> NaiveDateTime + Send + Sync>;
 
 pub fn default_now() -> NaiveDateTime {
@@ -139,8 +139,9 @@ pub fn window_start(now: &NaiveDateTime, kind: &str) -> NaiveDateTime {
             let monday_offset = date.weekday().num_days_from_monday() as i64;
             date - chrono::Duration::days(monday_offset)
         }
-        "month" => NaiveDate::from_ymd_opt(date.year(), date.month(), 1)
-            .expect("valid month start"),
+        "month" => {
+            NaiveDate::from_ymd_opt(date.year(), date.month(), 1).expect("valid month start")
+        }
         _ => panic!("unknown window kind: {}", kind),
     };
     target.and_time(NaiveTime::MIN)
@@ -195,11 +196,10 @@ impl TTLCache {
     }
 }
 
-/// Unix 秒时间戳 → 本地 naive（对齐 Python `datetime.fromtimestamp(int(ts))`，失败返回 None）。
+/// Unix 秒时间戳 → 本地 naive。
 pub(crate) fn ts_to_local_naive(reset_ts: &Value) -> Option<NaiveDateTime> {
     let secs = reset_ts.as_i64()?;
-    DateTime::<Utc>::from_timestamp(secs, 0)
-        .map(|dt| dt.with_timezone(&Local).naive_local())
+    DateTime::<Utc>::from_timestamp(secs, 0).map(|dt| dt.with_timezone(&Local).naive_local())
 }
 
 /// aware 时间字符串（RFC3339 / Z 后缀）→ 本地 naive；naive 字符串按本地时间理解。

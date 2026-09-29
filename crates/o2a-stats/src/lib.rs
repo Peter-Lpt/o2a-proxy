@@ -1,5 +1,4 @@
 //! o2a-stats：缓存统计（JSONL 记录 + 小时聚合 + 计费重放 + 账号归并）。
-//!
 //! 行为基准：Python o2a/stats.py。契约见 docs/rust-rewrite.md §8。
 
 pub mod pyround;

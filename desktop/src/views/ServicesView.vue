@@ -118,6 +118,10 @@
               <label>监听端口 listen_address <input v-model="activeSvc.listen_address" type="number" min="1" max="65535" :disabled="activeSvcRunning" /></label>
               <label>监听地址 listen_host <input v-model="activeSvc.listen_host" type="text" placeholder="127.0.0.1" :disabled="activeSvcRunning" /></label>
             </div>
+            <div v-if="exposedWithoutToken" class="expose-warn">
+              监听地址不是本机回环、又没设接入凭证：同网段任何人都能用这个账号的额度。
+              引擎会拒绝启动这样的服务，请改听 127.0.0.1 或填一个 auth_token。
+            </div>
             <label>接入凭证 auth_token <span class="fc-sub" style="font-weight:400" title="非空时客户端需带 Authorization: Bearer / x-api-key">（需重启生效）</span>
               <input v-model="activeSvc.auth_token" type="text" placeholder="留空 = 不校验（本机任意进程可用）" :disabled="activeSvcRunning" />
             </label>
@@ -192,6 +196,16 @@ const emit = defineEmits<{
   (e: "refresh-models"): void;
   (e: "reload"): void;
 }>();
+
+// 监听地址 + 凭证的组合检查：非回环监听且无凭证 = 额度对局域网开放（引擎会拒绝启动）
+function isLoopbackHost(host: any): boolean {
+  const h = String(host ?? "").trim().replace(/^\[|\]$/g, "");
+  return h === "" || h === "::1" || h.toLowerCase() === "localhost" || h.startsWith("127.");
+}
+const exposedWithoutToken = computed(() => {
+  const s: any = activeSvc.value;
+  return !!s && !isLoopbackHost(s.listen_host) && !String(s.auth_token ?? "").trim();
+});
 
 // ---------- 统一位置（仅本页 UI 状态） ----------
 const cfgLoc = ref<any>(null);
@@ -275,6 +289,17 @@ const portSummary = computed(() => {
 });
 </script>
 <style scoped>
+.expose-warn {
+  margin: 0 0 10px;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-left: 3px solid #e5534b;
+  border-radius: 6px;
+  background: var(--bg);
+  color: #e5534b;
+  font-size: 11px;
+  line-height: 1.6;
+}
 .map-editor {
   width: 100%;
 }

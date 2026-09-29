@@ -10,7 +10,9 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::adapters::openrouter::or_first;
-use crate::base::{empty_window, make_snapshot, truthy, QuotaContext, QuotaError, UPSTREAM_TIMEOUT_S};
+use crate::base::{
+    empty_window, make_snapshot, truthy, QuotaContext, QuotaError, UPSTREAM_TIMEOUT_S,
+};
 use crate::registry::QuotaAdapter;
 
 pub struct ZaiAdapter;
@@ -109,11 +111,7 @@ impl QuotaAdapter for ZaiAdapter {
             } else {
                 0.0
             };
-            let limit_f = if truthy(&limit) {
-                limit.as_f64()
-            } else {
-                None
-            };
+            let limit_f = if truthy(&limit) { limit.as_f64() } else { None };
             let windows = vec![empty_window("month", "usd", used, limit_f, None)];
             let snap = make_snapshot(self.name(), windows, self.source(), None, false, &ctx.now());
             return Ok(Some(snap));

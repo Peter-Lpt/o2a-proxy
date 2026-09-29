@@ -103,13 +103,22 @@ mod tests {
                     }
                 }
             };
-            let sid = case.get("service_id").and_then(|v| v.as_str()).unwrap_or("");
+            let sid = case
+                .get("service_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let total = resolve_cost(
                 &pricing,
                 model,
                 usage.get("input").and_then(|v| v.as_i64()).unwrap_or(0),
-                usage.get("cache_read").and_then(|v| v.as_i64()).unwrap_or(0),
-                usage.get("cache_write").and_then(|v| v.as_i64()).unwrap_or(0),
+                usage
+                    .get("cache_read")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0),
+                usage
+                    .get("cache_write")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0),
                 usage.get("output").and_then(|v| v.as_i64()).unwrap_or(0),
                 &keys,
                 sid,

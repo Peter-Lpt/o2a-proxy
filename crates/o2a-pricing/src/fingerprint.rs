@@ -1,5 +1,4 @@
 //! 价格目录指纹：移植自 Python `o2a/pricing/fingerprint.py`。
-//!
 //! 指纹用于缓存失效：引擎统计读取以重算为主，指纹改变时丢弃聚合缓存。
 //! canonical JSON 语义与 Python `json.dumps(sort_keys=True, separators=(",", ":"),
 //! ensure_ascii=False)` 一致（serde_json Map 默认 BTreeMap = 键排序）。
@@ -29,14 +28,8 @@ pub fn pricing_fingerprint(raw: &Value, provider_identity: &str) -> Result<Strin
         }
     };
     let mut payload = Map::new();
-    payload.insert(
-        "schema".into(),
-        get_or("schema", Value::Null),
-    );
-    payload.insert(
-        "version".into(),
-        get_or("version", Value::Null),
-    );
+    payload.insert("schema".into(), get_or("schema", Value::Null));
+    payload.insert("version".into(), get_or("version", Value::Null));
     payload.insert(
         "currency".into(),
         get_or("currency", json!(DEFAULT_CURRENCY)),
@@ -100,10 +93,7 @@ mod tests {
     #[test]
     fn provider_identity_changes_hash() {
         let raw: Value = serde_json::from_str(FIXTURE_A).unwrap();
-        assert_eq!(
-            pricing_fingerprint(&raw, "test-route").unwrap(),
-            EXPECTED_B
-        );
+        assert_eq!(pricing_fingerprint(&raw, "test-route").unwrap(), EXPECTED_B);
     }
 
     #[test]

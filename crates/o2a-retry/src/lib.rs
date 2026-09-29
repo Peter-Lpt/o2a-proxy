@@ -1,5 +1,4 @@
 //! o2a-retry：上游重试机制 —— 厂商无关通用核心 + 厂商判据表实现。
-//!
 //! 模块划分：
 //! - [`retry`]：通用核心 —— 判定框架（`Retry` / `Category` / `ErrorInfo`）、`Backoff` 指数退避、
 //!   `Retry-After` 解析、`retry_upstream` 重放循环、透传钩子（日志 + 补标准头）。

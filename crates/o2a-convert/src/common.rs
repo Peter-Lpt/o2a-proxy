@@ -15,7 +15,7 @@ pub(crate) fn truthy(v: &Value) -> bool {
     }
 }
 
-/// best-effort int 强转（对齐 Python `_to_int` / `int()` 对常见 JSON 类型的行为）。
+/// best-effort int 强转。
 /// 字符串只接受整数字面量（Python `int("12.5")` 抛异常 → 按失败处理）。
 pub(crate) fn coerce_int(v: &Value, default: i64) -> i64 {
     match v {
@@ -229,24 +229,38 @@ pub fn extract_text(content: &Value) -> String {
                 match block {
                     Value::String(s) => parts.push(s.clone()),
                     Value::Object(obj) => match obj.get("type").and_then(|t| t.as_str()) {
-                        Some("text") => {
-                            parts.push(obj.get("text").and_then(|t| t.as_str()).unwrap_or("").into())
-                        }
+                        Some("text") => parts.push(
+                            obj.get("text")
+                                .and_then(|t| t.as_str())
+                                .unwrap_or("")
+                                .into(),
+                        ),
                         Some("tool_result") => match obj.get("content") {
                             Some(Value::String(s)) => parts.push(s.clone()),
                             Some(Value::Array(cbs)) => {
                                 for cb in cbs {
                                     if cb.get("type").and_then(|t| t.as_str()) == Some("text") {
                                         parts.push(
-                                            cb.get("text").and_then(|t| t.as_str()).unwrap_or("").into(),
+                                            cb.get("text")
+                                                .and_then(|t| t.as_str())
+                                                .unwrap_or("")
+                                                .into(),
                                         );
                                     }
                                 }
                             }
                             _ => {}
                         },
-                        // Python：其余类型 dict（thinking 等）不追加任何内容
-                        _ => {}
+                        // 图片/文档/思考块不产出文本。图片与文档是有内容的输入，
+                        // 丢掉必须留痕（静默丢内容比报错更难排查）。
+                        other => {
+                            if matches!(other, Some("image") | Some("document") | Some("thinking"))
+                            {
+                                tracing::warn!(
+                                    "[convert] content block type={other:?} 不产生文本，内容被丢弃"
+                                );
+                            }
+                        }
                     },
                     other => parts.push(other.to_string()),
                 }
@@ -264,6 +278,8 @@ pub fn strip_cache_control(obj: &Value) -> Value {
             let mut out = Map::new();
             for (k, v) in map {
                 if k == "cache_control" {
+                    // 剥了就真的没有缓存断点了；上游不支持时只能如此，但必须留痕
+                    tracing::debug!("[convert] 上游不支持 cache_control，已剥离缓存断点");
                     continue;
                 }
                 out.insert(k.clone(), strip_cache_control(v));
@@ -273,6 +289,70 @@ pub fn strip_cache_control(obj: &Value) -> Value {
         Value::Array(items) => Value::Array(items.iter().map(strip_cache_control).collect()),
         other => other.clone(),
     }
+}
+
+/// 本地估算请求的输入 token 数（`/v1/messages/count_tokens` 用）。
+/// 该端点只回答「这份请求占多少上下文」，不需要模型参与；把它转成一次完整生成为
+/// 客户端白花一次调用、还把用量写进账单，所以本地估算并直接回答。
+/// 估算规则：ASCII 按 4 字符/token，非 ASCII（CJK 等）按 1 字符/token，
+/// 图片/文档块按固定值（无尺寸信息时的典型值），并计入 system 与 tools schema。
+pub fn estimate_input_tokens(req: &Value) -> i64 {
+    let mut units = 0.0f64;
+    collect_token_units(req.get("system"), &mut units);
+    if let Some(msgs) = req.get("messages").and_then(Value::as_array) {
+        for m in msgs {
+            collect_token_units(m.get("content"), &mut units);
+        }
+    }
+    if let Some(tools) = req.get("tools").and_then(Value::as_array) {
+        for t in tools {
+            collect_token_units(Some(t), &mut units);
+        }
+    }
+    (units.ceil() as i64).max(1)
+}
+
+/// 一张图片在无尺寸信息时的典型 token 占用（1092×1092 ≈ 1600）。
+const IMAGE_TOKENS: f64 = 1600.0;
+/// 一个 PDF / 文档块在无页数信息时的典型 token 占用。
+const DOCUMENT_TOKENS: f64 = 1500.0;
+
+fn collect_token_units(v: Option<&Value>, out: &mut f64) {
+    let Some(v) = v else { return };
+    match v {
+        Value::String(s) => *out += text_weight(s),
+        Value::Array(items) => {
+            for item in items {
+                collect_token_units(Some(item), out);
+            }
+        }
+        Value::Object(obj) => match obj.get("type").and_then(Value::as_str) {
+            Some("image") => *out += IMAGE_TOKENS,
+            Some("document") => *out += DOCUMENT_TOKENS,
+            _ => {
+                for (k, x) in obj {
+                    // base64 载荷不按字符计（否则一行图就是几十万 token）
+                    if k == "data" || k == "cache_control" {
+                        continue;
+                    }
+                    collect_token_units(Some(x), out);
+                }
+            }
+        },
+        _ => {}
+    }
+}
+
+fn text_weight(s: &str) -> f64 {
+    let (mut ascii, mut wide) = (0usize, 0usize);
+    for c in s.chars() {
+        if c.is_ascii() {
+            ascii += 1;
+        } else {
+            wide += 1;
+        }
+    }
+    ascii as f64 / 4.0 + wide as f64
 }
 
 /// 将 OpenAI 特有的 developer 角色规范化为 system（对齐 `normalize_roles`）。

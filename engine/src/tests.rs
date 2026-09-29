@@ -12,7 +12,9 @@ use crate::state::{EngineState, ServiceState};
 
 /// 起单个测试服务：直接 bind :0 拿真实端口。
 async fn spawn(svc: o2a_config::Service) -> (u16, Arc<ServiceState>) {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
     let port = listener.local_addr().unwrap().port();
     let mut svc = svc;
     svc.host = "127.0.0.1".into();
@@ -174,7 +176,7 @@ async fn models_no_whitelist_single_entry() {
         assert_eq!(data[0]["owned_by"], "账号A");
         assert_eq!(data[0]["context"], 4096);
         assert_eq!(data[0]["required"], true);
-        // 单条路径无 default 键（对齐 Python `_model_entry`）
+        // 单条路径无 default 键
         assert!(data[0].get("default").is_none());
     }
 }
@@ -234,11 +236,14 @@ async fn root_summary_shape() {
     assert_eq!(body["mode"], "codex");
     assert_eq!(body["client"], "openai");
     assert_eq!(body["account"], "账号A");
-    assert_eq!(body["target"], "https://upstream.example/v1/chat/completions");
+    assert_eq!(
+        body["target"],
+        "https://upstream.example/v1/chat/completions"
+    );
     let endpoints = body["endpoints"].as_array().unwrap();
     assert_eq!(endpoints.len(), 5);
     assert_eq!(endpoints[0], "/stats?period=hour|day|all");
-    // 未知 GET 路径回退根摘要（对齐 Python handle_get 兜底）
+    // 未知 GET 路径回退根摘要
     let (code, body) = get(port, "/unknown-path", None).await;
     assert_eq!(code, 200);
     assert_eq!(body["status"], "ok");
@@ -304,9 +309,7 @@ async fn reloading_flag_and_reload_endpoints() {
     initial["services"] = serde_json::json!([config["services"][0].clone()]);
     std::fs::write(&config_path, initial.to_string()).unwrap();
 
-    let engine = Arc::new(
-        EngineState::new(config_path.clone(), None).expect("client build"),
-    );
+    let engine = Arc::new(EngineState::new(config_path.clone(), None).expect("client build"));
     let services = o2a_config::load_config_at(&config_path);
     assert_eq!(services.len(), 1);
     drop(guard1); // 让位给引擎绑定（极小竞态窗口，可接受）
@@ -319,13 +322,19 @@ async fn reloading_flag_and_reload_endpoints() {
 
     // --- 503 语义：非 /health 全部 503 + Retry-After: 2 ---
     // 引擎级标记（不再操纵进程级全局，避免与其他并行测试的引擎实例互扰）
-    engine.reloading.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    engine
+        .reloading
+        .0
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let resp = get_raw(port1, "/models").await;
     assert_eq!(resp.status().as_u16(), 503);
     assert_eq!(resp.headers()["Retry-After"], "2");
     let (code, _) = get(port1, "/health", None).await;
     assert_eq!(code, 200);
-    engine.reloading.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    engine
+        .reloading
+        .0
+        .store(false, std::sync::atomic::Ordering::SeqCst);
 
     // --- /pricing-reload 端点契约 ---
     let (code, body) = post(port1, "/pricing-reload").await;
@@ -379,11 +388,13 @@ async fn reloading_flag_and_reload_endpoints() {
 /// 1 / 非正数 / 非数字 / 缺省均归为 None，走“无 --parent”的回退路径。
 #[test]
 fn parse_args_parent() {
-    let parent_of = |argv: &[&str]| {
-        crate::parse_args(argv.iter().map(|s| s.to_string()).collect()).parent
-    };
+    let parent_of =
+        |argv: &[&str]| crate::parse_args(argv.iter().map(|s| s.to_string()).collect()).parent;
     assert_eq!(parent_of(&["--parent", "4242"]), Some(4242));
-    assert_eq!(parent_of(&["--config", "/tmp/c.json", "--parent", "4242"]), Some(4242));
+    assert_eq!(
+        parent_of(&["--config", "/tmp/c.json", "--parent", "4242"]),
+        Some(4242)
+    );
     assert_eq!(parent_of(&[]), None);
     assert_eq!(parent_of(&["--parent"]), None);
     for bad in ["1", "0", "-1", "abc", ""] {
@@ -403,13 +414,21 @@ mod oc_session {
     use axum::http::{HeaderMap, HeaderName, HeaderValue};
     use serde_json::json;
 
-
     #[test]
     fn host_detection() {
-        assert_eq!(url_host("https://opencode.ai/zen/go/v1"), Some("opencode.ai"));
-        assert_eq!(url_host("https://api.opencode.ai/v1"), Some("api.opencode.ai"));
+        assert_eq!(
+            url_host("https://opencode.ai/zen/go/v1"),
+            Some("opencode.ai")
+        );
+        assert_eq!(
+            url_host("https://api.opencode.ai/v1"),
+            Some("api.opencode.ai")
+        );
         assert_eq!(url_host("http://127.0.0.1:11011"), Some("127.0.0.1"));
-        assert_eq!(url_host("https://x@Host.example.com:443/a"), Some("Host.example.com"));
+        assert_eq!(
+            url_host("https://x@Host.example.com:443/a"),
+            Some("Host.example.com")
+        );
         assert_eq!(url_host(""), None);
 
         let mut svc = base_service("s", "n", "m");
@@ -426,12 +445,18 @@ mod oc_session {
         let mut svc = base_service("s", "n", "m");
         svc.account.openai_url = "https://opencode.ai/zen/go/v1".into();
         let mut client = HeaderMap::new();
-        client.insert("x-opencode-session", HeaderValue::from_static("01a08168-ceb4-7090-a974"));
+        client.insert(
+            "x-opencode-session",
+            HeaderValue::from_static("01a08168-ceb4-7090-a974"),
+        );
         client.insert("x-opencode-client", HeaderValue::from_static("pi"));
         assert_eq!(
             opencode_session_headers(&svc, &client, &json!({})),
             vec![
-                ("x-opencode-session".to_string(), "01a08168-ceb4-7090-a974".to_string()),
+                (
+                    "x-opencode-session".to_string(),
+                    "01a08168-ceb4-7090-a974".to_string()
+                ),
                 ("x-opencode-client".to_string(), "pi".to_string()),
             ]
         );
@@ -471,7 +496,10 @@ mod oc_session {
         let payload = json!({ "metadata": { "user_id": "plain-user-42" } });
         assert_eq!(
             opencode_session_headers(&svc, &none, &payload),
-            vec![("x-opencode-session".to_string(), "plain-user-42".to_string())]
+            vec![(
+                "x-opencode-session".to_string(),
+                "plain-user-42".to_string()
+            )]
         );
         // OpenAI 形态：prompt_cache_key 优先于 user
         let payload = json!({ "prompt_cache_key": "01J-conv", "user": "u-9" });
@@ -498,7 +526,10 @@ mod oc_session {
         svc.account.openai_url = "https://opencode.ai/zen/go/v1".into();
         assert_eq!(
             opencode_session_headers(&svc, &HeaderMap::new(), &json!({})),
-            vec![("x-opencode-session".to_string(), "o2a-svc-89408dd8".to_string())]
+            vec![(
+                "x-opencode-session".to_string(),
+                "o2a-svc-89408dd8".to_string()
+            )]
         );
         // id 缺失回退 name（旧配置迁移形态）
         svc.id = String::new();
@@ -530,7 +561,9 @@ mod oc_session {
         ] {
             assert_eq!(headers["x-opencode-session"], "abc");
             assert_eq!(
-                headers.get(HeaderName::from_static("x-opencode-client")).unwrap(),
+                headers
+                    .get(HeaderName::from_static("x-opencode-client"))
+                    .unwrap(),
                 &HeaderValue::from_static("pi"),
                 "大写键名应归一化为小写头名"
             );
@@ -563,7 +596,11 @@ mod oc_session {
         let f2 = opencode_session_headers(&svc, &none, &turn2)[0].1.clone();
         assert_eq!(f1, f2, "同会话多轮指纹必须恒定");
         assert!(f1.starts_with("o2a-svc-89408dd8-"), "{f1}");
-        assert_eq!(f1.len(), "o2a-svc-89408dd8-".len() + 16, "尾 16 hex（末 4 字符参与服务端 hash 散列）");
+        assert_eq!(
+            f1.len(),
+            "o2a-svc-89408dd8-".len() + 16,
+            "尾 16 hex（末 4 字符参与服务端 hash 散列）"
+        );
 
         // 不同会话（首轮 user 不同）→ 不同指纹
         let other = json!({
@@ -579,7 +616,9 @@ mod oc_session {
             "instructions": "sys",
             "input": [{"role": "user", "content": [{"type": "input_text", "text": "hello"}]}],
         });
-        assert!(opencode_session_headers(&svc, &none, &resp)[0].1.starts_with("o2a-svc-89408dd8-"));
+        assert!(opencode_session_headers(&svc, &none, &resp)[0]
+            .1
+            .starts_with("o2a-svc-89408dd8-"));
     }
 
     #[test]
@@ -587,7 +626,7 @@ mod oc_session {
         let mut headers = HeaderMap::new();
         let mut svc = base_service("s", "n", "m");
         svc.extra_upstream_headers = vec![
-            ("bad name".into(), "x".into()),   // 非法头名（含空格）→ 丢弃
+            ("bad name".into(), "x".into()),     // 非法头名（含空格）→ 丢弃
             ("x-ctrl".into(), "a\u{7}b".into()), // 控制字符 → HeaderValue 拒绝 → 丢弃
             ("x-ok".into(), "v1".into()),
         ];

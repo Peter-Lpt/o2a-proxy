@@ -1,5 +1,4 @@
 //! Python 兼容舍入。
-//!
 //! Python 内建 `round()` 是 banker's rounding（half-even）；Rust `f64::round`
 //! 是 half-away-from-zero，直接用会在 tie 场景产生偏差。
 //! `format!("{:.n$}", x)` 的十进制格式化同为 half-even（已用 13/20000、0.125、
@@ -12,7 +11,7 @@ pub fn py_round(x: f64, n: usize) -> f64 {
     format!("{:.*}", n, x).parse::<f64>().unwrap_or(x)
 }
 
-/// 千位分隔（对齐 Python f"{n:,}"，负数同样处理）。
+/// 千位分隔。
 pub fn thousands(n: i64) -> String {
     let neg = n < 0;
     let digits = n.unsigned_abs().to_string();

@@ -1,5 +1,4 @@
 //! 覆盖链解析：从 desktop/src-tauri/src/pricing.rs 逐字提取。
-//!
 //! 服务级 > 账号级（键序 id→name）> 模型级；v3 rules 按事件时间 + 最具体 scope。
 
 use serde_json::Value;

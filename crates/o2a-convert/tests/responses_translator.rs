@@ -35,17 +35,21 @@ fn pure_text_stream_full_sequence() {
     all.extend(t.translate(&chunk(json!({"content": "你"}), None, None)));
     all.extend(t.translate(&chunk(json!({"content": "好"}), None, None)));
     // usage 尾块（choices 空）+ [DONE] → finish
-    all.extend(t.translate(&chunk(json!({}), None, Some(json!({"prompt_tokens": 100, "completion_tokens": 20})))));
+    all.extend(t.translate(&chunk(
+        json!({}),
+        None,
+        Some(json!({"prompt_tokens": 100, "completion_tokens": 20})),
+    )));
     all.extend(t.finish());
 
     assert_eq!(
         types(&all),
         vec![
             "response.created",
-            "response.output_item.added",     // message
+            "response.output_item.added", // message
             "response.content_part.added",
-            "response.output_text.delta",     // 你
-            "response.output_text.delta",     // 好
+            "response.output_text.delta", // 你
+            "response.output_text.delta", // 好
             "response.output_text.done",
             "response.content_part.done",
             "response.output_item.done",
@@ -86,17 +90,17 @@ fn reasoning_and_text_interleaved() {
         types(&all),
         vec![
             "response.created",
-            "response.output_item.added",              // reasoning (rs_0)
-            "response.reasoning_summary_text.delta",   // think
-            "response.reasoning_summary_text.delta",   //  more
-            "response.output_item.added",              // message (msg_1)
+            "response.output_item.added",            // reasoning (rs_0)
+            "response.reasoning_summary_text.delta", // think
+            "response.reasoning_summary_text.delta", //  more
+            "response.output_item.added",            // message (msg_1)
             "response.content_part.added",
             "response.output_text.delta",
             "response.reasoning_summary_text.done",
-            "response.output_item.done",               // reasoning done
+            "response.output_item.done", // reasoning done
             "response.output_text.done",
             "response.content_part.done",
-            "response.output_item.done",               // message done
+            "response.output_item.done", // message done
             "response.completed",
         ]
     );
@@ -137,7 +141,10 @@ fn tool_calls_fragmented_with_orphan_first_block() {
     let ty = types(&all);
     assert!(ty.contains(&"response.function_call_arguments.delta".to_string()));
     // open 后 delta 两次 + done
-    let added_pos = ty.iter().position(|t| *t == "response.output_item.added").unwrap();
+    let added_pos = ty
+        .iter()
+        .position(|t| *t == "response.output_item.added")
+        .unwrap();
     assert_eq!(all[added_pos]["item"]["type"], json!("function_call"));
     let done_positions: Vec<usize> = ty
         .iter()
@@ -147,10 +154,7 @@ fn tool_calls_fragmented_with_orphan_first_block() {
         .collect();
     assert_eq!(done_positions.len(), 1);
     // 累积参数完整
-    assert_eq!(
-        all[done_positions[0]]["arguments"],
-        json!("{\"a\":1}")
-    );
+    assert_eq!(all[done_positions[0]]["arguments"], json!("{\"a\":1}"));
     // finish_reason 触发 close（done 事件先于 completed）
     let completed_pos = ty.iter().position(|t| *t == "response.completed").unwrap();
     assert!(done_positions[0] < completed_pos);
@@ -198,12 +202,24 @@ fn done_event_content_matches_python_shape() {
     let _ = t.translate(&chunk(json!({"content": "abc"}), None, None));
     let all = t.finish();
     let ty = types(&all);
-    let text_done = all[ty.iter().position(|t| *t == "response.output_text.done").unwrap()].clone();
+    let text_done = all[ty
+        .iter()
+        .position(|t| *t == "response.output_text.done")
+        .unwrap()]
+    .clone();
     assert_eq!(text_done["text"], json!("abc"));
     assert_eq!(text_done["content_index"], json!(0));
-    let part_done = all[ty.iter().position(|t| *t == "response.content_part.done").unwrap()].clone();
+    let part_done = all[ty
+        .iter()
+        .position(|t| *t == "response.content_part.done")
+        .unwrap()]
+    .clone();
     assert_eq!(part_done["part"]["text"], json!("abc"));
-    let item_done = all[ty.iter().position(|t| *t == "response.output_item.done").unwrap()].clone();
+    let item_done = all[ty
+        .iter()
+        .position(|t| *t == "response.output_item.done")
+        .unwrap()]
+    .clone();
     assert_eq!(item_done["item"]["status"], json!("completed"));
     assert_eq!(item_done["item"]["role"], json!("assistant"));
 }
@@ -215,7 +231,11 @@ fn usage_tail_after_finish_reason_lands_in_completed() {
     let _ = t.translate(&chunk(json!({"content": "x"}), None, None));
     let _ = t.translate(&chunk(json!({}), Some("stop"), None));
     // usage 尾块（choices 空）：仅更新 usage，无事件
-    let evs = t.translate(&chunk(json!({}), None, Some(json!({"prompt_tokens": 100, "completion_tokens": 20}))));
+    let evs = t.translate(&chunk(
+        json!({}),
+        None,
+        Some(json!({"prompt_tokens": 100, "completion_tokens": 20})),
+    ));
     assert!(evs.is_empty());
     let all = t.finish();
     let completed = all.last().unwrap();

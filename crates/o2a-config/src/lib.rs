@@ -1,5 +1,4 @@
-//! o2a-config：配置模型与加载（对齐 Python `o2a/base.py` + `o2a/config.py` 行为）。
-//!
+//! o2a-config：配置模型与加载。
 //! 模块划分：
 //! - [`paths`]：O2A_CONFIG / O2A_AUTH / O2A_PRICING / O2A_PLANS 路径解析、URL 归一化
 //! - [`model`]：Account / Service 数据模型与 mode 推导
@@ -18,12 +17,12 @@ pub mod paths;
 pub use load::{
     ensure_service_ids, load_accounts_at, load_auth_from, load_config, load_config_at,
     new_service_id, parse_accounts, parse_openai_api, parse_service_enabled, resolve_api_key,
-    resolve_entry_settings, resolve_retry_settings, resolve_stats_settings,
-    DEFAULT_ENTRY_PORT, EntrySettings, RetrySettings, StatsSettings,
+    resolve_entry_settings, resolve_retry_settings, resolve_stats_settings, EntrySettings,
+    RetrySettings, StatsSettings, DEFAULT_ENTRY_PORT,
 };
 pub use model::{
-    normalize_pricing_value, Account, AccountKind, ClientKind, DispatchMode, ModelsMap,
-    ModelPolicy, OpenaiApi, PricingMode, Service, ThinkingMode, UpstreamApi,
+    normalize_pricing_value, Account, AccountKind, ClientKind, DispatchMode, ModelPolicy,
+    ModelsMap, OpenaiApi, PricingMode, Service, ThinkingMode, UpstreamApi,
 };
 pub use paths::{
     normalize_openai_url, resolve_auth_path, resolve_config_path, resolve_plans_path,

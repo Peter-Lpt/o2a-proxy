@@ -1,5 +1,4 @@
 //! 求值：从 desktop/src-tauri/src/pricing.rs 逐字提取。
-//!
 //! modifier 管道（discount / batch / schedule / context_tier / free_quota /
 //! cumulative_tier）+ components × 用量 → total。
 
@@ -25,9 +24,7 @@ pub fn evaluate(
     let Some((comps_raw, modifiers)) = entry_to_v2(entry) else {
         return 0.0;
     };
-    let get = |k: &str| -> f64 {
-        comps_raw.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0)
-    };
+    let get = |k: &str| -> f64 { comps_raw.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0) };
     let mut input_p = get("input");
     let mut output_p = get("output");
     let mut cache_read_p = get("cache_read");
@@ -99,18 +96,14 @@ pub fn evaluate(
                                             }
                                         }
                                     }
-                                } else if let Some(f) =
-                                    w.get("factor").and_then(|v| v.as_f64())
-                                {
+                                } else if let Some(f) = w.get("factor").and_then(|v| v.as_f64()) {
                                     input_p *= f;
                                     output_p *= f;
                                     cache_read_p *= f;
                                     cache_write_p *= f;
                                     request_p *= f;
                                 }
-                            } else if let Some(fb) =
-                                m.get("fallback").and_then(|v| v.as_object())
-                            {
+                            } else if let Some(fb) = m.get("fallback").and_then(|v| v.as_object()) {
                                 for (k, v) in fb {
                                     if let Some(f) = v.as_f64() {
                                         match k.as_str() {
@@ -290,7 +283,9 @@ pub fn resolve_cost(
     service_id: &str,
     ctx: Option<&Value>,
 ) -> f64 {
-    let ts = ctx.and_then(|c| c.get("timestamp")).and_then(|v| v.as_str());
+    let ts = ctx
+        .and_then(|c| c.get("timestamp"))
+        .and_then(|v| v.as_str());
     if let Some(entry) = resolve_entry_at(pricing, model, account_keys, service_id, ts) {
         return evaluate(entry, input, read, write, output, 0, ctx);
     }

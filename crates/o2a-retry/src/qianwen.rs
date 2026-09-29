@@ -1,5 +1,4 @@
 //! 千问AI(公有云平台 / DashScope compatible-mode)上游错误的重试判定实现。
-//!
 //! 判据表依据平台错误文档 429 章节:Throttling.RateQuota / AllocationQuota / BurstRate /
 //! Concurrency 等自愈型限流值得退避重试;CommodityNotPurchased / *BillOverdue / 免费额度
 //! 耗尽等计费资源型重试必失败。以分类函数形式注入通用核心(`o2a_retry::retry_upstream`)。
@@ -21,7 +20,11 @@ pub fn classify(status: StatusCode, code: &str, message: &str) -> Retry {
     let m = message.to_ascii_lowercase();
 
     // --- 计费/资源型(先判,重试无意义) ---
-    for k in ["commoditynotpurchased", "prepaidbilloverdue", "postpaidbilloverdue"] {
+    for k in [
+        "commoditynotpurchased",
+        "prepaidbilloverdue",
+        "postpaidbilloverdue",
+    ] {
         if c.contains(k) {
             return Retry::Permanent("billing/order error; fix account before retry");
         }
@@ -46,17 +49,24 @@ pub fn classify(status: StatusCode, code: &str, message: &str) -> Retry {
     if c.contains("allocation") || c.contains("insufficientquota") {
         return Retry::Retryable(Category::Tpm);
     }
-    if c.contains("ratelimit") || c.contains("limitrequests") || c.contains("resourceexhausted")
-        || c.contains("ratequota") || c.contains("throttling") || c.contains("toomanyrequests")
+    if c.contains("ratelimit")
+        || c.contains("limitrequests")
+        || c.contains("resourceexhausted")
+        || c.contains("ratequota")
+        || c.contains("throttling")
+        || c.contains("toomanyrequests")
     {
         return Retry::Retryable(Category::Rps);
     }
     if c.contains("quota") || c.contains("capacity") {
         return Retry::Retryable(Category::Quota);
     }
-    if m.contains("too many requests") || m.contains("rate limit")
-        || m.contains("try again") || m.contains("retry")
-        || m.contains("temporarily rate-limited") || m.contains("batch requests")
+    if m.contains("too many requests")
+        || m.contains("rate limit")
+        || m.contains("try again")
+        || m.contains("retry")
+        || m.contains("temporarily rate-limited")
+        || m.contains("batch requests")
         || m.contains("increased too quickly")
     {
         return Retry::Retryable(Category::Rps);
@@ -113,7 +123,11 @@ mod tests {
 
     #[test]
     fn permanent_429_codes_and_messages() {
-        for code in ["CommodityNotPurchased", "PrepaidBillOverdue", "PostpaidBillOverdue"] {
+        for code in [
+            "CommodityNotPurchased",
+            "PrepaidBillOverdue",
+            "PostpaidBillOverdue",
+        ] {
             assert!(!retryable(code, ""), "code should be permanent: {code}");
         }
         for msg in [
@@ -137,7 +151,11 @@ mod tests {
             Retry::Retryable(Category::BurstRate)
         );
         assert_eq!(
-            classify(StatusCode::TOO_MANY_REQUESTS, "Throttling.AllocationQuota", ""),
+            classify(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Throttling.AllocationQuota",
+                ""
+            ),
             Retry::Retryable(Category::Tpm)
         );
         assert_eq!(

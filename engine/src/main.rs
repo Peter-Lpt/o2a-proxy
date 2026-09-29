@@ -1,10 +1,7 @@
 //! o2a-engine：o2a-proxy 的 Rust 引擎二进制（M2 骨架）。
-//!
 //! 行为基准：Python `o2a/engine.py` 的 serve / _start_service_app / handle_get /
 //! _check_auth / _task_* / 热重载 / 父进程 watchdog（见 docs/rust-rewrite.md §3/§4/§11）。
-//! M3/M4 将填充 POST 代理分发（claude/codex/direct，当前 501 占位）。
-//!
-//! CLI（对齐 Python `python -m o2a`）：
+//! CLI：
 //!   o2a-engine [--service <id|comment|port>] [--config <路径|目录>] [--auth <路径|目录>]
 //!   o2a-engine --entry [--entry-port <N>] [--entry-accounts a,b]
 //!       统一入口（聚合）：单监听按模型名选服务；账号列表限定参与聚合的账号（缺省 = 全部）
@@ -14,21 +11,22 @@ mod claude;
 mod codex;
 mod direct;
 mod entry;
+#[cfg(test)]
+mod entry_tests;
 mod handlers;
+#[cfg(test)]
+mod m4_tests;
+mod m5_quota;
 mod proxy;
+#[cfg(test)]
+mod proxy_tests;
 mod reload;
 mod sse_pump;
 mod state;
 mod stats_sink;
 #[cfg(test)]
-mod m4_tests;
-mod m5_quota;
-#[cfg(test)]
-mod entry_tests;
-#[cfg(test)]
-mod proxy_tests;
-#[cfg(test)]
 mod tests;
+mod upstream;
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -55,7 +53,7 @@ struct Args {
     parent: Option<i32>,
 }
 
-/// 逐对扫描参数（对齐 Python main() 的 argv 索引扫描；未知参数忽略）。
+/// 逐对扫描参数。
 fn parse_args(argv: Vec<String>) -> Args {
     let mut args = Args::default();
     let mut it = argv.into_iter();
@@ -86,9 +84,9 @@ fn parse_args(argv: Vec<String>) -> Args {
 }
 
 fn init_logging() {
-    use tracing_subscriber::{fmt, EnvFilter};
     use tracing_subscriber::fmt::format::Writer as FmtWriter;
     use tracing_subscriber::fmt::FormatFields;
+    use tracing_subscriber::{fmt, EnvFilter};
     // 日志行格式对齐 Python logging："2026-09-03 21:40:09 [INFO] 消息"
     // （本地时间、无 ANSI 色码、等级加方括号；tracing 的 WARN 映射为 WARNING）
     struct PyFormat;
@@ -107,13 +105,20 @@ fn init_logging() {
                 tracing::Level::WARN => "WARNING".to_string(),
                 other => other.to_string(),
             };
-            write!(w, "{} [{}] ", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), level)?;
+            write!(
+                w,
+                "{} [{}] ",
+                chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+                level
+            )?;
             ctx.format_fields(w.by_ref(), event)?;
             writeln!(w)
         }
     }
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
         .with_target(false)
         .with_ansi(false)
         .event_format(PyFormat)
@@ -135,28 +140,6 @@ pub fn bind_listener_with_reuse(host: &str, port: u16) -> std::io::Result<tokio:
     tokio::net::TcpListener::from_std(socket.into())
 }
 
-#[cfg(test)]
-mod entry_args_tests {
-    use super::parse_args;
-
-    #[test]
-    fn entry_accounts_csv_parses_and_tolerates_gaps() {
-        let a = parse_args(vec![
-            "--entry".to_string(),
-            "--entry-port".to_string(),
-            "11010".to_string(),
-            "--entry-accounts".to_string(),
-            " aliyun , beta ,,  ".to_string(),
-        ]);
-        assert!(a.entry);
-        assert_eq!(a.entry_port, 11010);
-        assert_eq!(a.entry_accounts, vec!["aliyun".to_string(), "beta".to_string()]);
-        // 不传 = 空列表（引擎侧 = 全部账号）
-        let b = parse_args(vec!["--entry".to_string()]);
-        assert!(b.entry_accounts.is_empty());
-    }
-}
-
 /// 按 --entry-accounts 选择参与聚合的服务（服务所属账号按 id 或显示名匹配）；空 = 全部保留。
 /// 匹配不到的账号（已删除/改名）不猜，结果里自然没有它的服务。
 pub fn pick_by_accounts(services: Vec<Service>, wanted: &[String]) -> Vec<Service> {
@@ -164,11 +147,12 @@ pub fn pick_by_accounts(services: Vec<Service>, wanted: &[String]) -> Vec<Servic
         return services;
     }
     let hits = |acc: &o2a_config::Account| wanted.iter().any(|k| k == &acc.id || k == &acc.name);
-    let all: Vec<Service> = services
-        .into_iter()
-        .filter(|s| hits(&s.account))
-        .collect();
-    tracing::info!("[聚合] 参与账号 {} 个 → 服务 {} 个", wanted.len(), all.len());
+    let all: Vec<Service> = services.into_iter().filter(|s| hits(&s.account)).collect();
+    tracing::info!(
+        "[聚合] 参与账号 {} 个 → 服务 {} 个",
+        wanted.len(),
+        all.len()
+    );
     all
 }
 /// 按参与账号过滤配置账号（id 或显示名匹配）；空 = 全部保留。
@@ -364,11 +348,7 @@ async fn serve_all(
             }
         }
     }
-    state
-        .runners
-        .write()
-        .unwrap()
-        .extend(started);
+    state.runners.write().unwrap().extend(started);
 
     // 父进程存活检测。优先用桌面端显式传入的 --parent（PID 在 spawn 前确定），
     // 不受引擎启动耗时影响：此前用启动时 getppid 快照，若父进程在引擎初始化
@@ -433,5 +413,30 @@ fn spawn_sighup_handler(state: Arc<EngineState>) {
             });
         }
         Err(e) => tracing::debug!("[reload] SIGHUP 注册失败（不影响运行）: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod entry_args_tests {
+    use super::parse_args;
+
+    #[test]
+    fn entry_accounts_csv_parses_and_tolerates_gaps() {
+        let a = parse_args(vec![
+            "--entry".to_string(),
+            "--entry-port".to_string(),
+            "11010".to_string(),
+            "--entry-accounts".to_string(),
+            " aliyun , beta ,,  ".to_string(),
+        ]);
+        assert!(a.entry);
+        assert_eq!(a.entry_port, 11010);
+        assert_eq!(
+            a.entry_accounts,
+            vec!["aliyun".to_string(), "beta".to_string()]
+        );
+        // 不传 = 空列表（引擎侧 = 全部账号）
+        let b = parse_args(vec!["--entry".to_string()]);
+        assert!(b.entry_accounts.is_empty());
     }
 }

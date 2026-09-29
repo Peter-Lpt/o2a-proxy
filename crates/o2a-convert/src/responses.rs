@@ -22,10 +22,13 @@ pub fn responses_content_to_text(content: &Value) -> String {
                     Value::Object(obj) => {
                         let t = obj.get("type").and_then(|t| t.as_str()).unwrap_or("");
                         match obj.get("text") {
-                            // "text" 键存在且为字符串值即取（对齐 Python `if "text" in p and isinstance(str)`）
+                            // "text" 键存在且为字符串值即取
                             Some(Value::String(s)) => out.push(s.clone()),
                             _ if t == "input_text" || t == "output_text" => out.push(
-                                obj.get("text").and_then(|t| t.as_str()).unwrap_or("").into(),
+                                obj.get("text")
+                                    .and_then(|t| t.as_str())
+                                    .unwrap_or("")
+                                    .into(),
                             ),
                             _ => {}
                         }
@@ -96,14 +99,8 @@ pub fn responses_to_chat(req: &Value, service: &Service) -> Value {
         };
         chat.insert("model".into(), json!(model));
         // 没带 max_tokens 时用服务默认（不做封顶，透传）
-        let has_max = chat
-            .get("max_tokens")
-            .map(truthy)
-            .unwrap_or(false)
-            || chat
-                .get("max_output_tokens")
-                .map(truthy)
-                .unwrap_or(false);
+        let has_max = chat.get("max_tokens").map(truthy).unwrap_or(false)
+            || chat.get("max_output_tokens").map(truthy).unwrap_or(false);
         if !has_max {
             chat.insert("max_tokens".into(), json!(service.max_tokens));
         }
@@ -168,10 +165,7 @@ pub fn responses_to_chat(req: &Value, service: &Service) -> Value {
         if first_is_system {
             // input 已含 system 角色消息时合并，避免产生两条 system
             // Python：messages[0]["content"] = instructions + "\n\n" + prev（纯字符串拼接）
-            let prev = messages[0]
-                .get("content")
-                .cloned()
-                .unwrap_or(json!(""));
+            let prev = messages[0].get("content").cloned().unwrap_or(json!(""));
             let prev_str = prev.as_str().unwrap_or("").to_string();
             let instr_str = instructions.as_str().unwrap_or("").to_string();
             messages[0]["content"] = if !prev_str.is_empty() {
@@ -208,7 +202,13 @@ pub fn responses_to_chat(req: &Value, service: &Service) -> Value {
         chat["max_tokens"] = json!(service.max_tokens);
     }
     // 白名单透传：temperature/top_p/stream_options/seed/parallel_tool_calls 存在才复制
-    for k in ["temperature", "top_p", "stream_options", "seed", "parallel_tool_calls"] {
+    for k in [
+        "temperature",
+        "top_p",
+        "stream_options",
+        "seed",
+        "parallel_tool_calls",
+    ] {
         if let Some(v) = key(req_obj, k) {
             chat[k] = v.clone();
         }
@@ -579,7 +579,11 @@ impl ResponsesStreamTranslator {
                     Entry::Vacant(e) => {
                         e.insert(ToolState {
                             id: tc.get("id").and_then(|v| v.as_str()).unwrap_or("").into(),
-                            name: fn_obj.get("name").and_then(|v| v.as_str()).unwrap_or("").into(),
+                            name: fn_obj
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .into(),
                             arguments: String::new(),
                             output_index: 0,
                             item_id: String::new(),
@@ -609,8 +613,7 @@ impl ResponsesStreamTranslator {
                             .get_mut(&idx)
                             .expect("tool state 由 ensure_created 建立");
                         state.arguments.push_str(args);
-                        let (item_id, output_index) =
-                            (state.item_id.clone(), state.output_index);
+                        let (item_id, output_index) = (state.item_id.clone(), state.output_index);
                         events.push(json!({
                             "type": "response.function_call_arguments.delta",
                             "item_id": item_id,
@@ -758,4 +761,3 @@ impl ResponsesStreamTranslator {
         resp
     }
 }
-

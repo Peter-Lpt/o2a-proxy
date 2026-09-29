@@ -1,5 +1,4 @@
 //! v1/v2/v3 pricing 归一化：移植自 Python `o2a/pricing/schema.py`。
-//!
 //! 供 `fingerprint` 使用（canonical 化前的归一化层）。求值路径用的是
 //! `entry` 模块的元组形态（desktop 版），两者对 v1 tier 的 components
 //! 推导一致（tiers[0] + 缓存回退比例 0.2/1.0 烘焙）。
@@ -19,12 +18,17 @@ fn v1_context_tier(tiers: &[Value]) -> Vec<Value> {
         let Some(range) = t.get("range").and_then(|v| v.as_str()) else {
             continue;
         };
-        let Some(parsed) = parse_range_py(range) else { continue };
+        let Some(parsed) = parse_range_py(range) else {
+            continue;
+        };
         let mut spec = Map::new();
-        spec.insert("upto".into(), match parsed.1 {
-            Some(u) => json!(u),
-            None => Value::Null,
-        });
+        spec.insert(
+            "upto".into(),
+            match parsed.1 {
+                Some(u) => json!(u),
+                None => Value::Null,
+            },
+        );
         let mut ov = Map::new();
         for (src, dst) in [
             ("input", "input"),
@@ -52,7 +56,11 @@ fn v1_context_tier(tiers: &[Value]) -> Vec<Value> {
 /// 例：0.35 → "0.35"，2.0 → "2"，0.123456789 → "0.123457"，1234567 → "1.23457e+06"。
 fn format_g(v: f64) -> String {
     if v == 0.0 {
-        return if v.is_sign_negative() { "-0".into() } else { "0".into() };
+        return if v.is_sign_negative() {
+            "-0".into()
+        } else {
+            "0".into()
+        };
     }
     let exp = v.abs().log10().floor() as i32;
     if (-4..6).contains(&exp) {
@@ -113,8 +121,15 @@ pub fn parse_range_py(text: &str) -> Option<(i64, Option<i64>)> {
             'g' | 'G' => 1024 * 1024 * 1024,
             _ => 1,
         };
-        let head = if mult > 1 && p.len() > 1 { &p[..p.len() - 1] } else { p };
-        head.trim().parse::<f64>().ok().map(|v| (v * mult as f64) as i64)
+        let head = if mult > 1 && p.len() > 1 {
+            &p[..p.len() - 1]
+        } else {
+            p
+        };
+        head.trim()
+            .parse::<f64>()
+            .ok()
+            .map(|v| (v * mult as f64) as i64)
     };
     let (low_s, high_s) = t.split_once('-')?;
     let low = num(low_s).unwrap_or(0);
@@ -127,15 +142,22 @@ fn v1_tier_to_components(tier: &Value) -> Map<String, Value> {
     let inp = tier.get("input").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let out = tier.get("output").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let has_hit = tier.get("cache_hit").map(|v| !v.is_null()).unwrap_or(false);
-    let has_miss = tier.get("cache_miss").map(|v| !v.is_null()).unwrap_or(false);
+    let has_miss = tier
+        .get("cache_miss")
+        .map(|v| !v.is_null())
+        .unwrap_or(false);
     // Python: tier["cache_hit"] if "cache_hit" in tier else inp*ratio；随后 float(cache_read or 0)
     let cache_read = if has_hit {
-        tier.get("cache_hit").and_then(|v| v.as_f64()).unwrap_or(0.0)
+        tier.get("cache_hit")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
     } else {
         inp * crate::CACHE_READ_RATIO
     };
     let cache_write = if has_miss {
-        tier.get("cache_miss").and_then(|v| v.as_f64()).unwrap_or(0.0)
+        tier.get("cache_miss")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
     } else {
         inp * crate::CACHE_WRITE_RATIO
     };
@@ -189,11 +211,18 @@ pub fn entry_to_v2_entry(entry: &Value) -> Value {
     let mods: Vec<Value>;
     let billing: Value;
 
-    if !entry.get("_explicit_components").is_none_or(|v| v.is_null()) {
+    if !entry
+        .get("_explicit_components")
+        .is_none_or(|v| v.is_null())
+    {
         // 幂等：已归一化条目直接保留显式分量集合，避免默认值被误判为显式声明
         let ex: Vec<String> = entry["_explicit_components"]
             .as_array()
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
             .unwrap_or_default();
         let mut c = default_components();
         if let Some(src) = entry.get("components").and_then(|v| v.as_object()) {
@@ -265,9 +294,7 @@ pub fn entry_to_v2_entry(entry: &Value) -> Value {
             return Value::Object(out);
         }
         // tiers_empty 已判定为 false：tiers 必为非空数组
-        let tiers = entry["tiers"]
-            .as_array()
-            .expect("tiers 非空已在上方判定");
+        let tiers = entry["tiers"].as_array().expect("tiers 非空已在上方判定");
         let t0 = &tiers[0];
         let mut c = v1_tier_to_components(t0);
         let mut ex: Vec<String> = c.keys().cloned().collect();
@@ -300,7 +327,10 @@ pub fn entry_to_v2_entry(entry: &Value) -> Value {
     out.insert("billing".into(), billing);
     out.insert("components".into(), Value::Object(comps));
     out.insert("modifiers".into(), Value::Array(mods));
-    out.insert("_explicit_components".into(), Value::Array(sorted_strings(explicit)));
+    out.insert(
+        "_explicit_components".into(),
+        Value::Array(sorted_strings(explicit)),
+    );
     for (k, v) in provenance(entry) {
         out.insert(k, v);
     }
@@ -311,14 +341,8 @@ fn normalize_scope(scope: Option<&Value>) -> Value {
     let Some(s) = scope.and_then(|v| v.as_object()) else {
         return json!({"service": "*", "account": "*"});
     };
-    let svc = s
-        .get("service")
-        .and_then(|v| v.as_str())
-        .unwrap_or("*");
-    let acc = s
-        .get("account")
-        .and_then(|v| v.as_str())
-        .unwrap_or("*");
+    let svc = s.get("service").and_then(|v| v.as_str()).unwrap_or("*");
+    let acc = s.get("account").and_then(|v| v.as_str()).unwrap_or("*");
     json!({"service": if svc.is_empty() { "*" } else { svc },
            "account": if acc.is_empty() { "*" } else { acc }})
 }
@@ -431,12 +455,20 @@ pub fn validate_pricing_rules(raw: &Value) -> Result<Vec<Value>, String> {
     for r in &norm {
         let svc = r["scope"]["service"].as_str().unwrap_or("*").to_string();
         let acc = r["scope"]["account"].as_str().unwrap_or("*").to_string();
-        let model = r.get("model").and_then(|v| v.as_str()).unwrap_or("*").to_string();
+        let model = r
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("*")
+            .to_string();
         let cur = r
             .get("currency")
             .and_then(|v| v.as_str())
             .map(String::from)
-            .or_else(|| raw.get("currency").and_then(|v| v.as_str()).map(String::from))
+            .or_else(|| {
+                raw.get("currency")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            })
             .unwrap_or_else(|| DEFAULT_CURRENCY.to_string());
         let key = (svc, acc, model, cur);
         if let Some(bucket) = buckets.iter_mut().find(|(k, _)| *k == key) {
@@ -486,10 +518,16 @@ pub fn normalize_pricing(raw: &Value) -> Result<Value, String> {
 
     let mut models = Map::new();
     for (provider, pv) in obj {
-        if provider.starts_with('_') || provider == "accounts" || provider == "services" || provider == "rules" {
+        if provider.starts_with('_')
+            || provider == "accounts"
+            || provider == "services"
+            || provider == "rules"
+        {
             continue;
         }
-        let Some(pdict) = pv.as_object() else { continue };
+        let Some(pdict) = pv.as_object() else {
+            continue;
+        };
         let provider_source = pdict.get("source").and_then(|v| v.as_str());
         let provider_updated = pdict
             .get("last_updated")
@@ -576,7 +614,8 @@ mod tests {
 
     #[test]
     fn v1_normalizes_with_baked_ratios() {
-        let raw = json!({"dashscope": {"models": {"q": {"tiers": [{"input": 2.0, "output": 8.0}]}}}});
+        let raw =
+            json!({"dashscope": {"models": {"q": {"tiers": [{"input": 2.0, "output": 8.0}]}}}});
         let norm = normalize_pricing(&raw).unwrap();
         let e = &norm["models"]["q"];
         assert_eq!(e["components"]["input"], 2.0);
@@ -598,7 +637,8 @@ mod tests {
 
     #[test]
     fn discount_note_matches_python_g_format() {
-        let e = entry_to_v2_entry(&json!({"tiers": [{"input": 1.0, "output": 4.0}], "discount": 0.35}));
+        let e =
+            entry_to_v2_entry(&json!({"tiers": [{"input": 1.0, "output": 4.0}], "discount": 0.35}));
         let m = &e["modifiers"][0];
         assert_eq!(m["type"], "discount");
         assert_eq!(m["note"], "discount:0.35");

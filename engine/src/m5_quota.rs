@@ -1,6 +1,5 @@
 //! M5：/quota 与 /pricing-meta 端点（对齐 Python engine.py 的
 //! `_quota_snapshot` / `_plan_for_account` / handle_get 对应分支）。
-//!
 //! - /quota：统计禁用检查 → 账号解析（load_config 现读，热重载即时生效）→
 //!   引擎级 TTLCache(60) → 注册表适配器（降级链由 crate 内实现）→ plan 注入
 //! - /pricing-meta：pricing.json / plans.json 指纹与概览（§4.2 字段逐一对齐）
@@ -34,7 +33,7 @@ pub async fn handle_quota(st: &ServiceState, query: Option<&str>) -> Response {
     }
     // Python `request.query.get("account") or service.account.id`：空串按缺省回退
     let account_id = {
-        let svc = st.service.read().unwrap();
+        let svc = st.service.read().unwrap_or_else(|e| e.into_inner());
         let qp = crate::handlers::query_params(query);
         qp.get("account")
             .filter(|s| !s.is_empty())
@@ -75,7 +74,10 @@ pub async fn quota_snapshot(
     else {
         return json!({"error": format!("account not found: {account_id}")});
     };
-    let mut ctx = QuotaContext::new(effective_stats_dir().to_string_lossy().to_string(), acc.clone());
+    let mut ctx = QuotaContext::new(
+        effective_stats_dir().to_string_lossy().to_string(),
+        acc.clone(),
+    );
     if let Some(c) = client {
         ctx = ctx.with_session(c.clone());
     }
@@ -110,7 +112,10 @@ pub async fn quota_snapshot(
 ///
 /// 返回 (plan_name, plan)；无 plan 声明或套餐目录缺失时对应项为 None。
 /// Python 对非字符串 plan 值做 str() 强转后查目录，此处仅接受字符串（配置约定为字符串）。
-fn plan_for_account(account_id: &str, config_path: Option<&Path>) -> (Option<String>, Option<Value>) {
+fn plan_for_account(
+    account_id: &str,
+    config_path: Option<&Path>,
+) -> (Option<String>, Option<Value>) {
     let services = o2a_config::load_config();
     let plan_name = services
         .iter()
@@ -170,12 +175,15 @@ pub fn handle_pricing_meta(st: &ServiceState) -> Response {
         },
     };
     // currency: raw.currency → raw._meta.currency → "CNY"（or 链，falsy 穿透）
-    let currency = [raw.get("currency"), raw.get("_meta").and_then(|m| m.get("currency"))]
-        .into_iter()
-        .flatten()
-        .find(|v| py_truthy(v))
-        .cloned()
-        .unwrap_or(json!("CNY"));
+    let currency = [
+        raw.get("currency"),
+        raw.get("_meta").and_then(|m| m.get("currency")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|v| py_truthy(v))
+    .cloned()
+    .unwrap_or(json!("CNY"));
     // Python 归一化失败（v3 rules 重叠）会异常冒泡 → 500
     let fingerprint = match o2a_pricing::pricing_fingerprint(&raw, "") {
         Ok(f) => f,
@@ -211,12 +219,17 @@ pub fn handle_pricing_meta(st: &ServiceState) -> Response {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::sync::Arc;
     use crate::handlers::build_router;
     use crate::state::EngineState;
+    use std::sync::Arc;
     /// env 触碰测试串行化（O2A_CONFIG / CACHE_STATS_* 为进程级全局）。
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    const ENV_KEYS: [&str; 4] = ["O2A_CONFIG", "O2A_PRICING", "O2A_PLANS", "CACHE_STATS_ENABLED"];
+    const ENV_KEYS: [&str; 4] = [
+        "O2A_CONFIG",
+        "O2A_PRICING",
+        "O2A_PLANS",
+        "CACHE_STATS_ENABLED",
+    ];
 
     /// 供兄弟测试模块（m4_tests 等）串行化 env 触碰，避免并行竞态。
     pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -320,7 +333,11 @@ pub(crate) mod tests {
         let stats_dir = dir.path().join("stats");
         std::fs::create_dir_all(&stats_dir).unwrap();
         let config_path = dir.path().join("config.json");
-        Fixture { _dir: dir, stats_dir, config_path }
+        Fixture {
+            _dir: dir,
+            stats_dir,
+            config_path,
+        }
     }
 
     /// 起 EngineState + 直连 Router 的服务（真实端口），返回 (端口, ServiceState, EngineState)。
@@ -342,7 +359,9 @@ pub(crate) mod tests {
             )),
             None => Arc::new(ServiceState::new(svc, Some(Arc::downgrade(&engine)))),
         };
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
         let port = listener.local_addr().unwrap().port();
         let router = build_router(st.clone());
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -419,18 +438,15 @@ pub(crate) mod tests {
         guard.remove("CACHE_STATS_ENABLED");
         let fx = write_fixture(false);
         // 手填额度 → manual 适配器（请求数刻度），窗口内计数来自 stats JSONL
-        let config: Value = serde_json::from_str(
-            &std::fs::read_to_string(&fx.config_path).unwrap(),
-        )
-        .unwrap();
+        let config: Value =
+            serde_json::from_str(&std::fs::read_to_string(&fx.config_path).unwrap()).unwrap();
         let mut config = config;
-        config["accounts"][0]["quota"] = json!({"limit": 10, "unit": "requests", "period": "month"});
+        config["accounts"][0]["quota"] =
+            json!({"limit": 10, "unit": "requests", "period": "month"});
         std::fs::write(&fx.config_path, config.to_string()).unwrap();
         std::fs::write(
-            fx.stats_dir.join(format!(
-                "{}.jsonl",
-                chrono::Local::now().format("%Y-%m-%d")
-            )),
+            fx.stats_dir
+                .join(format!("{}.jsonl", chrono::Local::now().format("%Y-%m-%d"))),
             format!("{}\n", today_record("acc-1")),
         )
         .unwrap();
@@ -446,12 +462,13 @@ pub(crate) mod tests {
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new()
             .append(true)
-            .open(fx.stats_dir.join(format!(
-                "{}.jsonl",
-                chrono::Local::now().format("%Y-%m-%d")
-            )))
+            .open(
+                fx.stats_dir
+                    .join(format!("{}.jsonl", chrono::Local::now().format("%Y-%m-%d"))),
+            )
             .unwrap();
-        f.write_all(format!("{}\n", today_record("acc-1")).as_bytes()).unwrap();
+        f.write_all(format!("{}\n", today_record("acc-1")).as_bytes())
+            .unwrap();
         let (_, body) = get(port, "/quota?account=acc-1").await;
         assert_eq!(body["windows"][0]["used"].as_f64().unwrap(), 1.0);
 
@@ -548,10 +565,14 @@ pub(crate) mod tests {
         assert_eq!(body["plans_fingerprint"].as_str().unwrap().len(), 64);
         // 指纹与 o2a-pricing crate 自身（已被 Python 实测对齐的 fixture 单测覆盖）一致
         let raw: Value = serde_json::from_str(
-            &std::fs::read_to_string(fx.config_path.parent().unwrap().join("pricing.json")).unwrap(),
+            &std::fs::read_to_string(fx.config_path.parent().unwrap().join("pricing.json"))
+                .unwrap(),
         )
         .unwrap();
-        assert_eq!(body["fingerprint"], o2a_pricing::pricing_fingerprint(&raw, "").unwrap());
+        assert_eq!(
+            body["fingerprint"],
+            o2a_pricing::pricing_fingerprint(&raw, "").unwrap()
+        );
     }
 
     #[tokio::test]

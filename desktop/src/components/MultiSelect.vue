@@ -17,11 +17,26 @@
       <Icon name="chevron-down" :size="12" :class="{ flip: open }" />
     </button>
 
+
     <div v-if="open" class="sb-mask" @mousedown="close"></div>
 
-    <div v-if="open" class="ms2-menu" :style="menuStyle" role="listbox" aria-multiselectable="true">
+    <div
+      v-if="open"
+      class="ms2-menu"
+      :style="menuStyle"
+      role="listbox"
+      aria-multiselectable="true"
+      @keydown.esc.stop="close"
+    >
       <div class="ms2-search">
-        <input v-model="query" type="text" placeholder="搜索模型…" spellcheck="false" autocomplete="off" />
+        <input
+          v-model="query"
+          type="text"
+          placeholder="搜索模型…"
+          spellcheck="false"
+          autocomplete="off"
+          @keydown.esc.stop="close"
+        />
       </div>
       <div class="ms2-actions">
         <button type="button" class="link-btn" @click="selectAll">全选</button>

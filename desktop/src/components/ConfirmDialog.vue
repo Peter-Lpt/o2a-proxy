@@ -1,6 +1,14 @@
 <template>
   <div v-if="open" class="cd-mask" @mousedown.self="onCancel">
-    <div class="cd-box" role="alertdialog" aria-modal="true" :aria-label="title">
+    <div
+      ref="boxEl"
+      class="cd-box"
+      role="alertdialog"
+      aria-modal="true"
+      :aria-label="title"
+      tabindex="-1"
+      @keydown.esc.stop="onCancel"
+    >
       <div class="cd-title">{{ title }}</div>
       <div class="cd-msg">{{ message }}</div>
       <div class="cd-actions">
@@ -12,13 +20,27 @@
 </template>
 
 <script setup lang="ts">
-defineProps<{
+import { nextTick, ref, watch } from "vue";
+
+const props = defineProps<{
   open: boolean;
   title: string;
   message: string;
   okText?: string;
 }>();
 const emit = defineEmits<{ (e: "confirm"): void; (e: "cancel"): void }>();
+
+const boxEl = ref<HTMLElement | null>(null);
+// 弹层拿到焦点后 Esc 才能落在它身上（否则焦点在面板上，Esc 会被面板的全局处理吃掉）
+watch(
+  () => props.open,
+  async (v) => {
+    if (v) {
+      await nextTick();
+      boxEl.value?.focus();
+    }
+  }
+);
 
 function onOk() {
   emit("confirm");

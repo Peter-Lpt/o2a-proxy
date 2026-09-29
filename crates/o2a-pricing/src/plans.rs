@@ -1,9 +1,7 @@
 //! 套餐/计划目录：移植自 Python `o2a/pricing/plans.py`。
-//!
 //! plans.json 独立于 pricing.json，支持版本化。Plan 是账号能力（不是模型单价），
 //! 通过 services[].pricing.plan 与 account.quota_source 关联；QuotaAdapter 只产出
 //! 统一快照，本模块负责补全套餐余量与额度定义。
-//!
 //! 路径解析差异：Python 默认 `PROJECT_ROOT/plans.json`；crate 无法感知项目根，
 //! `load_plans` 接受显式 path（引擎按 §3.1 规则解析后传入），None 时回退当前
 //! 目录 `plans.json`。

@@ -12,7 +12,11 @@ mod common;
 use common::make_service;
 
 fn claude_service() -> Service {
-    make_service("https://api.example.com/v1", "qwen-plus", ThinkingMode::None)
+    make_service(
+        "https://api.example.com/v1",
+        "qwen-plus",
+        ThinkingMode::None,
+    )
 }
 
 // ---------- system 提取 ----------
@@ -68,9 +72,15 @@ fn tool_result_interleaved_text_flush() {
     let msgs = out["messages"].as_array().unwrap();
     assert_eq!(msgs.len(), 5);
     assert_eq!(msgs[0], json!({"role": "user", "content": "before"}));
-    assert_eq!(msgs[1], json!({"role": "tool", "tool_call_id": "t1", "content": "res1"}));
+    assert_eq!(
+        msgs[1],
+        json!({"role": "tool", "tool_call_id": "t1", "content": "res1"})
+    );
     assert_eq!(msgs[2], json!({"role": "user", "content": "mid"}));
-    assert_eq!(msgs[3], json!({"role": "tool", "tool_call_id": "t2", "content": "res2"}));
+    assert_eq!(
+        msgs[3],
+        json!({"role": "tool", "tool_call_id": "t2", "content": "res2"})
+    );
     assert_eq!(msgs[4], json!({"role": "user", "content": "after"}));
 }
 
@@ -115,7 +125,10 @@ fn assistant_tool_use_merge() {
     assert_eq!(m["content"], json!("let me check"));
     assert_eq!(m["tool_calls"][0]["id"], json!("t1"));
     assert_eq!(m["tool_calls"][0]["function"]["name"], json!("get_weather"));
-    assert_eq!(m["tool_calls"][0]["function"]["arguments"], json!(r#"{"city":"BJ"}"#));
+    assert_eq!(
+        m["tool_calls"][0]["function"]["arguments"],
+        json!(r#"{"city":"BJ"}"#)
+    );
 }
 
 #[test]
@@ -130,7 +143,10 @@ fn assistant_tool_use_content_null_when_no_text() {
     });
     let out = convert_request(&req, &svc);
     assert_eq!(out["messages"][0]["content"], json!(null));
-    assert_eq!(out["messages"][0]["tool_calls"][0]["function"]["arguments"], json!("{}"));
+    assert_eq!(
+        out["messages"][0]["tool_calls"][0]["function"]["arguments"],
+        json!("{}")
+    );
 }
 
 // ---------- 空 content 跳过 / 纯 thinking 消息 ----------
@@ -209,8 +225,14 @@ fn tools_and_tool_choice_conversion() {
     });
     let out = convert_request(&req, &svc);
     assert_eq!(out["tools"][0]["type"], json!("function"));
-    assert_eq!(out["tools"][0]["function"]["parameters"], json!({"type": "object", "properties": {}}));
-    assert_eq!(out["tools"][1]["function"]["parameters"], json!({"type": "string"}));
+    assert_eq!(
+        out["tools"][0]["function"]["parameters"],
+        json!({"type": "object", "properties": {}})
+    );
+    assert_eq!(
+        out["tools"][1]["function"]["parameters"],
+        json!({"type": "string"})
+    );
     assert_eq!(
         out["tool_choice"],
         json!({"type": "function", "function": {"name": "f1"}})
@@ -226,7 +248,10 @@ fn tool_choice_any_single_and_multi() {
     req["tools"] = json!([{"name": "only"}]);
     req["tool_choice"] = json!("any");
     let out = convert_request(&req, &svc);
-    assert_eq!(out["tool_choice"], json!({"type": "function", "function": {"name": "only"}}));
+    assert_eq!(
+        out["tool_choice"],
+        json!({"type": "function", "function": {"name": "only"}})
+    );
 
     let mut req = base.clone();
     req["tools"] = json!([{"name": "a"}, {"name": "b"}]);
@@ -284,10 +309,7 @@ fn detect_client_paths_and_payloads() {
     assert_eq!(detect_client("/v1/messages", None), "anthropic");
     assert_eq!(detect_client("/v1/responses", None), "openai");
     assert_eq!(detect_client("/chat/completions", None), "openai");
-    assert_eq!(
-        detect_client("/", Some(&json!({"input": "x"}))),
-        "openai"
-    );
+    assert_eq!(detect_client("/", Some(&json!({"input": "x"}))), "openai");
     assert_eq!(
         detect_client("/", Some(&json!({"max_tokens": 1, "system": "s"}))),
         "anthropic"
@@ -300,7 +322,10 @@ fn detect_client_paths_and_payloads() {
         "anthropic"
     );
     assert_eq!(
-        detect_client("/", Some(&json!({"messages": [{"role": "user", "content": "hi"}]}))),
+        detect_client(
+            "/",
+            Some(&json!({"messages": [{"role": "user", "content": "hi"}]}))
+        ),
         "openai"
     );
     assert_eq!(detect_client("/", None), "openai");
@@ -389,8 +414,8 @@ fn responses_chat_passthrough_branch() {
     assert_eq!(out["messages"][0]["role"], json!("system"));
     assert_eq!(out["stop"], json!(["END"])); // 整包字段保留
     assert_eq!(out["max_tokens"], json!(4096)); // 缺省补服务默认
-    // Python 的 Chat 直通分支不补 stream_options（仅 input 分支才补）；
-    // 客户端自带的字段经整包保留
+                                                // Python 的 Chat 直通分支不补 stream_options（仅 input 分支才补）；
+                                                // 客户端自带的字段经整包保留
     assert_eq!(out.get("stream_options"), None);
 }
 
@@ -417,7 +442,10 @@ fn resolve_mode_matrix() {
     // api 显式：直接按声明推导
     let mut svc = claude_service();
     svc.api = Some(o2a_config::OpenaiApi::AnthropicMessages);
-    assert_eq!(o2a_convert::resolve_mode(&svc, "/v1/messages", None), Some(D::Claude));
+    assert_eq!(
+        o2a_convert::resolve_mode(&svc, "/v1/messages", None),
+        Some(D::Claude)
+    );
 
     // client=auto：按路径识别 + 账号端点判定
     let mut svc = claude_service();
@@ -429,12 +457,18 @@ fn resolve_mode_matrix() {
     // anthropic 端点 → direct
     let mut svc2 = claude_service();
     svc2.account.anthropic_url = "https://api.anthropic.com/v1/messages".into();
-    assert_eq!(o2a_convert::resolve_mode(&svc2, "/v1/messages", None), Some(D::Direct));
+    assert_eq!(
+        o2a_convert::resolve_mode(&svc2, "/v1/messages", None),
+        Some(D::Direct)
+    );
     // openai 客户端 + 纯 anthropic 账号 → None（不支持）
     let mut svc3 = claude_service();
     svc3.account.openai_url = String::new();
     svc3.account.anthropic_url = "https://api.anthropic.com/v1/messages".into();
-    assert_eq!(o2a_convert::resolve_mode(&svc3, "/chat/completions", None), None);
+    assert_eq!(
+        o2a_convert::resolve_mode(&svc3, "/chat/completions", None),
+        None
+    );
 }
 
 // ---------- chat_to_responses_json ----------

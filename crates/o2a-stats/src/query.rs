@@ -1,5 +1,4 @@
-//! 账号级归并（对齐 Python stats.get_account_summary）。
-//!
+//! 账号级归并。
 //! Python 经 load_config 找账号下服务；Rust 无配置访问权，由调用方
 //! （engine）传入账号下的服务列表。
 
@@ -38,7 +37,7 @@ fn instance(env: &StatsEnv, svc: &ServiceSummaryRef, account_id: &str) -> CacheS
     })
 }
 
-/// 数值求和并保持整数类型（对齐 Python int+int=int / float 参与即 float）。
+/// 数值求和并保持整数类型。
 fn sum_vals(a: &Value, b: &Value) -> Value {
     match (a.as_i64(), b.as_i64()) {
         (Some(x), Some(y)) => json!(x + y),
@@ -73,7 +72,12 @@ pub fn get_account_summary(
         let mut days: Vec<Value> = Vec::new();
         for svc in services {
             let s = instance(env, svc, account_id).get_summary("all");
-            for d in s.get("days").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+            for d in s
+                .get("days")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default()
+            {
                 if let Some(dt) = d.get("daily_total") {
                     for k in AGG_KEYS {
                         total[k] = sum_vals(&total[k], &dt[k]);
@@ -117,20 +121,41 @@ pub fn get_account_summary(
                 agg_daily[k] = sum_vals(&agg_daily[k], &daily[k]);
             }
         }
-        for h in s.get("hours").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
-            let hid = h.get("hour").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        for h in s
+            .get("hours")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let hid = h
+                .get("hour")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             let cur = hours.get(&hid).cloned();
             match cur {
                 Some(mut c) => {
-                    for k in ["requests", "total_input_tokens", "total_cache_read_tokens",
-                              "total_cache_write_tokens", "total_output_tokens", "total_cost"] {
+                    for k in [
+                        "requests",
+                        "total_input_tokens",
+                        "total_cache_read_tokens",
+                        "total_cache_write_tokens",
+                        "total_output_tokens",
+                        "total_cost",
+                    ] {
                         c[k] = sum_vals(&c[k], &h[k]);
                     }
                     // Python 近似口径：重复小时命中率取两者平均
-                    c["avg_cache_hit_rate"] = json!((c["avg_cache_hit_rate"].as_f64().unwrap_or(0.0)
-                        + h["avg_cache_hit_rate"].as_f64().unwrap_or(0.0)) / 2.0);
-                    c["avg_cache_coverage"] = json!((c["avg_cache_coverage"].as_f64().unwrap_or(0.0)
-                        + h["avg_cache_coverage"].as_f64().unwrap_or(0.0)) / 2.0);
+                    c["avg_cache_hit_rate"] = json!(
+                        (c["avg_cache_hit_rate"].as_f64().unwrap_or(0.0)
+                            + h["avg_cache_hit_rate"].as_f64().unwrap_or(0.0))
+                            / 2.0
+                    );
+                    c["avg_cache_coverage"] = json!(
+                        (c["avg_cache_coverage"].as_f64().unwrap_or(0.0)
+                            + h["avg_cache_coverage"].as_f64().unwrap_or(0.0))
+                            / 2.0
+                    );
                     hours[&hid] = c;
                 }
                 None => {
@@ -141,7 +166,10 @@ pub fn get_account_summary(
     }
     let denom_hit = agg_daily["total_cache_read_tokens"].as_f64().unwrap_or(0.0)
         + agg_daily["total_input_tokens"].as_f64().unwrap_or(0.0);
-    let denom_cov = denom_hit + agg_daily["total_cache_write_tokens"].as_f64().unwrap_or(0.0);
+    let denom_cov = denom_hit
+        + agg_daily["total_cache_write_tokens"]
+            .as_f64()
+            .unwrap_or(0.0);
     agg_daily["avg_cache_hit_rate"] = json!(if denom_hit > 0.0 {
         agg_daily["total_cache_read_tokens"].as_f64().unwrap_or(0.0) / denom_hit
     } else {
@@ -152,8 +180,10 @@ pub fn get_account_summary(
     } else {
         0.0
     });
-    let mut hour_list: Vec<(String, Value)> =
-        hours.as_object().map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
+    let mut hour_list: Vec<(String, Value)> = hours
+        .as_object()
+        .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
     hour_list.sort_by(|a, b| a.0.cmp(&b.0));
     json!({
         "period": period,

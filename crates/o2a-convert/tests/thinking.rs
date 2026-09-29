@@ -3,8 +3,8 @@
 use o2a_config::ThinkingMode;
 use o2a_convert::budget_to_effort;
 use o2a_convert::{
-    apply_reasoning_to_chat, apply_thinking_to_chat, convert_request,
-    infer_thinking_style, responses_to_chat,
+    apply_reasoning_to_chat, apply_thinking_to_chat, convert_request, infer_thinking_style,
+    responses_to_chat,
 };
 use serde_json::json;
 
@@ -63,7 +63,11 @@ fn infer_style_by_url() {
     );
     // 模型名推断
     assert_eq!(
-        infer_thinking_style(&make_service("https://api.example.com/v1", "qwen3-max", Auto)),
+        infer_thinking_style(&make_service(
+            "https://api.example.com/v1",
+            "qwen3-max",
+            Auto
+        )),
         EnableThinking
     );
     assert_eq!(
@@ -84,9 +88,16 @@ fn thinking_passthrough_keeps_budget() {
     apply_thinking_to_chat(
         &mut chat,
         Some(&json!({"type": "enabled", "budget_tokens": 32000})),
-        &make_service("https://api.example.com/v1", "gpt-x", ThinkingMode::Passthrough),
+        &make_service(
+            "https://api.example.com/v1",
+            "gpt-x",
+            ThinkingMode::Passthrough,
+        ),
     );
-    assert_eq!(chat, json!({"thinking": {"type": "enabled", "budget_tokens": 32000}}));
+    assert_eq!(
+        chat,
+        json!({"thinking": {"type": "enabled", "budget_tokens": 32000}})
+    );
 }
 
 #[test]
@@ -95,7 +106,11 @@ fn thinking_passthrough_disabled() {
     apply_thinking_to_chat(
         &mut chat,
         Some(&json!({"type": "disabled"})),
-        &make_service("https://api.example.com/v1", "gpt-x", ThinkingMode::Passthrough),
+        &make_service(
+            "https://api.example.com/v1",
+            "gpt-x",
+            ThinkingMode::Passthrough,
+        ),
     );
     assert_eq!(chat, json!({"thinking": {"type": "disabled"}}));
 }
@@ -104,10 +119,18 @@ fn thinking_passthrough_disabled() {
 fn thinking_effort_mapping() {
     let svc = || make_service("https://api.example.com/v1", "gpt-x", ThinkingMode::Effort);
     let mut chat = json!({});
-    apply_thinking_to_chat(&mut chat, Some(&json!({"type": "enabled", "budget_tokens": 32000})), &svc());
+    apply_thinking_to_chat(
+        &mut chat,
+        Some(&json!({"type": "enabled", "budget_tokens": 32000})),
+        &svc(),
+    );
     assert_eq!(chat, json!({"reasoning_effort": "high"}));
     let mut chat = json!({});
-    apply_thinking_to_chat(&mut chat, Some(&json!({"type": "enabled", "budget_tokens": 1024})), &svc());
+    apply_thinking_to_chat(
+        &mut chat,
+        Some(&json!({"type": "enabled", "budget_tokens": 1024})),
+        &svc(),
+    );
     assert_eq!(chat, json!({"reasoning_effort": "low"}));
     // enabled 无预算 → medium 兜底（显式开启思考）
     let mut chat = json!({});
@@ -125,9 +148,19 @@ fn thinking_effort_mapping() {
 
 #[test]
 fn thinking_enable_thinking_bool() {
-    let svc = || make_service("https://api.example.com/v1", "gpt-x", ThinkingMode::EnableThinking);
+    let svc = || {
+        make_service(
+            "https://api.example.com/v1",
+            "gpt-x",
+            ThinkingMode::EnableThinking,
+        )
+    };
     let mut chat = json!({});
-    apply_thinking_to_chat(&mut chat, Some(&json!({"type": "enabled", "budget_tokens": 32000})), &svc());
+    apply_thinking_to_chat(
+        &mut chat,
+        Some(&json!({"type": "enabled", "budget_tokens": 32000})),
+        &svc(),
+    );
     assert_eq!(chat, json!({"enable_thinking": true}));
     let mut chat = json!({});
     apply_thinking_to_chat(&mut chat, Some(&json!({"type": "disabled"})), &svc());
@@ -141,7 +174,11 @@ fn thinking_auto_inference() {
     apply_thinking_to_chat(
         &mut chat,
         Some(&json!({"type": "enabled", "budget_tokens": 32000})),
-        &make_service("https://dashscope.aliyuncs.com/compatible-mode/v1", "gpt-x", ThinkingMode::Auto),
+        &make_service(
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "gpt-x",
+            ThinkingMode::Auto,
+        ),
     );
     assert_eq!(chat, json!({"enable_thinking": true}));
     // deepseek → 原样对象（保留 budget，由上游消费）
@@ -151,13 +188,20 @@ fn thinking_auto_inference() {
         Some(&json!({"type": "enabled", "budget_tokens": 32000})),
         &make_service("https://api.deepseek.com", "gpt-x", ThinkingMode::Auto),
     );
-    assert_eq!(chat, json!({"thinking": {"type": "enabled", "budget_tokens": 32000}}));
+    assert_eq!(
+        chat,
+        json!({"thinking": {"type": "enabled", "budget_tokens": 32000}})
+    );
     // 其他网关 → effort 档位
     let mut chat = json!({});
     apply_thinking_to_chat(
         &mut chat,
         Some(&json!({"type": "enabled", "budget_tokens": 32000})),
-        &make_service("https://opencode.ai/zen/v1/chat/completions", "gpt-x", ThinkingMode::Auto),
+        &make_service(
+            "https://opencode.ai/zen/v1/chat/completions",
+            "gpt-x",
+            ThinkingMode::Auto,
+        ),
     );
     assert_eq!(chat, json!({"reasoning_effort": "high"}));
 }
@@ -193,14 +237,22 @@ fn reasoning_to_chat_passthrough_and_bool() {
     apply_reasoning_to_chat(
         &mut chat,
         &json!({"reasoning": {"effort": "high"}}),
-        &make_service("https://api.example.com/v1", "gpt-x", ThinkingMode::Passthrough),
+        &make_service(
+            "https://api.example.com/v1",
+            "gpt-x",
+            ThinkingMode::Passthrough,
+        ),
     );
     assert_eq!(chat, json!({"thinking": {"type": "enabled"}}));
     let mut chat = json!({});
     apply_reasoning_to_chat(
         &mut chat,
         &json!({"reasoning": {"effort": "high"}}),
-        &make_service("https://api.example.com/v1", "gpt-x", ThinkingMode::EnableThinking),
+        &make_service(
+            "https://api.example.com/v1",
+            "gpt-x",
+            ThinkingMode::EnableThinking,
+        ),
     );
     assert_eq!(chat, json!({"enable_thinking": true}));
     // 无 effort → 不动
@@ -262,7 +314,10 @@ fn responses_to_chat_with_reasoning() {
     });
     let out = responses_to_chat(&req, &svc);
     assert_eq!(out["reasoning_effort"], json!("high"));
-    assert_eq!(out["messages"], json!([{"role": "user", "content": "hello"}]));
+    assert_eq!(
+        out["messages"],
+        json!([{"role": "user", "content": "hello"}])
+    );
 }
 
 #[test]

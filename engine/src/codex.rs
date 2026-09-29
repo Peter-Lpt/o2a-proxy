@@ -1,6 +1,5 @@
 //! codex 模式 handler（对齐 Python engine.py `handle_passthrough` /
 //! `handle_openai_stream` / `handle_openai_non_stream`）。
-//!
 //! 三条路径：
 //! - Chat 整包透传（api=openai-completions）：不重建请求体，仅 model 注入
 //! - Responses 整包透传（api=responses + upstream=responses）：usage 从
@@ -22,9 +21,10 @@ use o2a_convert::{chat_to_responses_json, convert_usage, ResponsesStreamTranslat
 use crate::handlers::openai_error_response;
 use crate::proxy::{build_target, stats_meta, upstream_headers};
 use crate::sse_pump::{
-    next_chunk, raw_line, send_stream_error, sse_response, sse_send, split_line, PumpOutcome, SseTx,
+    raw_line, send_openai_stream_error, split_line, sse_response, sse_send, PumpOutcome, SseTx,
 };
-use crate::state::{classify, py_truthy, ServiceState};
+use crate::state::{classify, py_truthy, ServiceState, STREAM_TIMEOUT};
+use crate::upstream::{clip, next_chunk_bounded, read_body_timed, send_timed};
 
 /// codex 请求的统计模型名（对齐 Python：override ? svc.model : req.model or svc.model）。
 fn stats_model(svc: &Service, req: &Value) -> String {
@@ -58,9 +58,9 @@ pub async fn passthrough(
         Ok(p) => p,
         Err(_) => return openai_error_response(StatusCode::BAD_REQUEST, "invalid json"),
     };
-    let model: String;
+
     let mut body = body;
-    if svc.override_model {
+    let model: String = if svc.override_model {
         let cur = payload.get("model").and_then(|v| v.as_str()).unwrap_or("");
         if cur != svc.model {
             if let Some(obj) = payload.as_object_mut() {
@@ -68,7 +68,7 @@ pub async fn passthrough(
             }
             body = serde_json::to_vec(&payload).unwrap_or(body);
         }
-        model = svc.model.clone();
+        svc.model.clone()
     } else {
         let has_model = payload
             .get("model")
@@ -81,12 +81,12 @@ pub async fn passthrough(
             }
             body = serde_json::to_vec(&payload).unwrap_or(body);
         }
-        model = payload
+        payload
             .get("model")
             .and_then(|v| v.as_str())
             .unwrap_or(&svc.model)
-            .to_string();
-    }
+            .to_string()
+    };
 
     let target = target_override.unwrap_or_else(|| build_target(svc, query));
     tracing::info!(
@@ -94,29 +94,24 @@ pub async fn passthrough(
         body.len()
     );
 
-    let up = st
+    let rb = st
         .client
         .post(&target)
         .headers(upstream_headers(svc))
-        .body(body.clone())
-        .send()
-        .await;
-    let up = match up {
+        .body(body.clone());
+    let up = match send_timed(rb).await {
         Ok(r) => r,
-        Err(e) => {
-            let err = e.to_string();
-            tracing::error!("[passthrough] upstream failed: {}", &err[..err.len().min(500)]);
+        Err(fail) => {
+            let msg = fail.message();
+            tracing::error!("[codex] {msg}");
             st.stats.record(
                 svc,
                 &model,
                 &json!({}),
-                Some("upstream request failed"),
+                Some(&msg),
                 stats_meta(req_start, None, 0),
             );
-            return openai_error_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("upstream error: {}", &err[..err.len().min(300)]),
-            );
+            return openai_error_response(fail.status(), &format!("upstream error: {msg}"));
         }
     };
     // 引擎侧自动重试（st.retry.enabled 时）：可重试错误按退避重放；成功则继续正常处理，失败走透传
@@ -126,11 +121,12 @@ pub async fn passthrough(
         let settings = st.retry.clone();
         let outcome = if settings.enabled {
             o2a_retry::retry_upstream(&settings, o2a_retry::qianwen::classify, up, || {
-                st.client
+                let rb = st
+                    .client
                     .post(&target)
                     .headers(upstream_headers(svc))
-                    .body(body.clone())
-                    .send()
+                    .body(body.clone());
+                async move { send_timed(rb).await.map_err(|e| e.message()) }
             })
             .await
         } else {
@@ -142,6 +138,7 @@ pub async fn passthrough(
                 // 原样透传上游错误体，避免丢失 type/code/param（如 429 Retry-After）
                 let status = ex.status;
                 let err = ex.body;
+                tracing::error!("[codex] upstream HTTP {status}: {}", clip(&err, 500));
                 o2a_retry::record_retry_decision(status, &err, o2a_retry::qianwen::classify);
                 let mut resp = openai_error_response(
                     StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
@@ -166,11 +163,31 @@ pub async fn passthrough(
     };
 
     if !stream {
-        let raw = up.bytes().await.unwrap_or_default();
+        // 读失败必须显式失败：不能把上游断流伪装成 200 + 空 body
+        let raw = match read_body_timed(up).await {
+            Ok(b) => b,
+            Err(fail) => {
+                let msg = fail.message();
+                tracing::error!("[codex][passthrough] {msg}");
+                st.stats.record(
+                    svc,
+                    &model,
+                    &json!({}),
+                    Some(&msg),
+                    stats_meta(req_start, None, 0),
+                );
+                return openai_error_response(fail.status(), &format!("upstream error: {msg}"));
+            }
+        };
         // 旁路提取 usage / 任务状态（解析失败不影响原样返回）
         if let Ok(data) = serde_json::from_slice::<Value>(&raw) {
             let converted = convert_usage(data.get("usage"));
-            if converted.get("input_tokens").and_then(|v| v.as_i64()).unwrap_or(0) > 0 {
+            if converted
+                .get("input_tokens")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                > 0
+            {
                 st.stats.record(
                     svc,
                     data.get("model").and_then(|v| v.as_str()).unwrap_or(&model),
@@ -196,7 +213,10 @@ pub async fn passthrough(
         tracing::info!("[passthrough] completed bytes={}", raw.len());
         return (
             StatusCode::OK,
-            [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
             raw,
         )
             .into_response();
@@ -216,7 +236,7 @@ pub async fn passthrough(
         let mut latest_usage: Option<Value> = None;
         let mut finish_reason: Option<String> = None;
         let mut first_chunk_ts: Option<Instant> = None;
-        let _ = pump_passthrough(
+        let outcome = pump_passthrough(
             up,
             &tx,
             responses_usage,
@@ -226,12 +246,17 @@ pub async fn passthrough(
             &task_st,
         )
         .await;
-        // 对齐 Python finally：ClientGone / Error / Done 三路都记统计
+        // 三路收尾都要留记录：读错误与客户端断连不能静默
+        let error = match &outcome {
+            PumpOutcome::Error(msg) => Some(msg.as_str()),
+            PumpOutcome::ClientGone => Some("client disconnected"),
+            PumpOutcome::Completed => None,
+        };
         stats.record(
             &svc_c,
             &model_c,
             latest_usage.as_ref().unwrap_or(&json!({})),
-            None,
+            error,
             stats_meta(
                 req_start,
                 first_chunk_ts,
@@ -264,23 +289,39 @@ async fn pump_passthrough(
     task_st: &Arc<ServiceState>,
 ) -> PumpOutcome {
     let mut line_buf: Vec<u8> = Vec::new();
+    let mut first_seen = false;
+    let mut forwarded = false;
     loop {
-        let chunk = match next_chunk(&mut up).await {
+        let chunk = match next_chunk_bounded(&mut up, first_seen, STREAM_TIMEOUT).await {
             Ok(Some(bytes)) => bytes,
-            Ok(None) => return PumpOutcome::Completed,
-            Err(msg) => {
-                tracing::error!("[passthrough] stream error: {msg}");
-                send_stream_error(tx, &msg).await;
+            Ok(None) => {
+                if !forwarded {
+                    // 200 + 零事件：上游没产出任何东西，不能当成功
+                    let msg = "upstream returned 200 with empty stream".to_string();
+                    tracing::error!("[codex][passthrough] {msg}");
+                    send_openai_stream_error(tx, &msg).await;
+                    return PumpOutcome::Error(msg);
+                }
+                return PumpOutcome::Completed;
+            }
+            Err(fail) => {
+                let msg = fail.message();
+                tracing::error!("[codex][passthrough] upstream failed: {msg}");
+                send_openai_stream_error(tx, &msg).await;
                 return PumpOutcome::Error(msg);
             }
         };
+        first_seen = true;
         line_buf.extend_from_slice(&chunk);
         while let Some(line) = split_line(&mut line_buf) {
             // 逐行原样转发（含非 data 行），对齐 Python stream_write(resp, line)
+            forwarded = true;
             if !raw_line(tx, &line).await {
                 return PumpOutcome::ClientGone; // 客户端断连：静默退出，取消上游
             }
-            let Ok(line) = std::str::from_utf8(&line) else { continue };
+            let Ok(line) = std::str::from_utf8(&line) else {
+                continue;
+            };
             let line = line.trim();
             if !line.starts_with("data:") {
                 continue;
@@ -295,7 +336,9 @@ async fn pump_passthrough(
             if piece.is_empty() {
                 continue;
             }
-            let Ok(chunk) = serde_json::from_str::<Value>(piece) else { continue };
+            let Ok(chunk) = serde_json::from_str::<Value>(piece) else {
+                continue;
+            };
             if responses_usage {
                 // Responses：usage 在 response.completed 事件中
                 if chunk.get("type").and_then(|v| v.as_str()) == Some("response.completed") {
@@ -308,7 +351,11 @@ async fn pump_passthrough(
                     let has_tool = resp
                         .get("output")
                         .and_then(|v| v.as_array())
-                        .map(|a| a.iter().any(|i| i.get("type").and_then(|t| t.as_str()) == Some("function_call")))
+                        .map(|a| {
+                            a.iter().any(|i| {
+                                i.get("type").and_then(|t| t.as_str()) == Some("function_call")
+                            })
+                        })
                         .unwrap_or(false);
                     task_st.task_finish(classify(None, has_tool));
                 }
@@ -357,29 +404,24 @@ pub async fn openai_stream(
     let is_responses = req.get("input").map(py_truthy).unwrap_or(false);
     let model = stats_model(svc, req);
 
-    let up = st
+    let rb = st
         .client
         .post(&target)
         .headers(upstream_headers(svc))
-        .body(chat_body.clone())
-        .send()
-        .await;
-    let up = match up {
+        .body(chat_body.clone());
+    let up = match send_timed(rb).await {
         Ok(r) => r,
-        Err(e) => {
-            let err = e.to_string();
-            tracing::error!("[codex] upstream failed: {}", &err[..err.len().min(500)]);
+        Err(fail) => {
+            let msg = fail.message();
+            tracing::error!("[codex] {msg}");
             st.stats.record(
                 svc,
                 &model,
                 &json!({}),
-                Some("upstream request failed"),
+                Some(&msg),
                 stats_meta(req_start, None, 0),
             );
-            return openai_error_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("upstream error: {}", &err[..err.len().min(300)]),
-            );
+            return openai_error_response(fail.status(), &format!("upstream error: {msg}"));
         }
     };
     // 引擎侧自动重试（st.retry.enabled 时）：可重试错误按退避重放；成功则继续正常处理，失败走透传
@@ -389,11 +431,12 @@ pub async fn openai_stream(
         let settings = st.retry.clone();
         let outcome = if settings.enabled {
             o2a_retry::retry_upstream(&settings, o2a_retry::qianwen::classify, up, || {
-                st.client
+                let rb = st
+                    .client
                     .post(&target)
                     .headers(upstream_headers(svc))
-                    .body(chat_body.clone())
-                    .send()
+                    .body(chat_body.clone());
+                async move { send_timed(rb).await.map_err(|e| e.message()) }
             })
             .await
         } else {
@@ -405,6 +448,7 @@ pub async fn openai_stream(
                 // 原样透传上游错误体，避免丢失 type/code/param（如 429 Retry-After）
                 let status = ex.status;
                 let err = ex.body;
+                tracing::error!("[codex] upstream HTTP {status}: {}", clip(&err, 500));
                 o2a_retry::record_retry_decision(status, &err, o2a_retry::qianwen::classify);
                 let mut resp = openai_error_response(
                     StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
@@ -444,7 +488,7 @@ pub async fn openai_stream(
         let mut first_chunk_ts: Option<Instant> = None;
         let mut had_tool = false;
 
-        pump_openai(
+        let outcome = pump_openai(
             up,
             &tx,
             is_responses,
@@ -456,9 +500,15 @@ pub async fn openai_stream(
             &task_st,
         )
         .await;
+        // 三路收尾都留记录
+        let error = match &outcome {
+            PumpOutcome::Error(msg) => Some(msg.as_str()),
+            PumpOutcome::ClientGone => Some("client disconnected"),
+            PumpOutcome::Completed => None,
+        };
 
         // finally：统计 + Chat 入的任务状态收尾
-        // ClientGone 同样记统计（对齐 Python finally 语义）
+        // ClientGone 同样记统计
         let out_tokens = latest_usage
             .as_ref()
             .and_then(|u| u.get("output_tokens"))
@@ -468,7 +518,7 @@ pub async fn openai_stream(
             &svc_c,
             &model_c,
             latest_usage.as_ref().unwrap_or(&json!({})),
-            None,
+            error,
             stats_meta(req_start, first_chunk_ts, out_tokens),
         );
         if !is_responses {
@@ -495,14 +545,24 @@ async fn pump_openai(
     task_st: &Arc<ServiceState>,
 ) -> PumpOutcome {
     let mut line_buf: Vec<u8> = Vec::new();
+    let mut first_seen = false;
+    let mut forwarded = false;
     loop {
-        let chunk = match next_chunk(&mut up).await {
+        let chunk = match next_chunk_bounded(&mut up, first_seen, STREAM_TIMEOUT).await {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
+                if !forwarded {
+                    // 200 + 零事件：上游什么都没产出
+                    let msg = "upstream returned 200 with empty stream".to_string();
+                    tracing::error!("[codex] {msg}");
+                    send_openai_stream_error(tx, &msg).await;
+                    return PumpOutcome::Error(msg);
+                }
                 // EOF 兜底：补发剩余事件 + response.completed，避免客户端挂起
                 if let Some(tr) = translator {
                     for ev in tr.finish() {
-                        if ev.get("type").and_then(|v| v.as_str()) == Some("response.output_item.added")
+                        if ev.get("type").and_then(|v| v.as_str())
+                            == Some("response.output_item.added")
                             && ev["item"]["type"] == json!("function_call")
                         {
                             *had_tool = true;
@@ -515,19 +575,24 @@ async fn pump_openai(
                 }
                 return PumpOutcome::Completed;
             }
-            Err(msg) => {
-                tracing::error!("[codex] stream error: {msg}");
-                send_stream_error(tx, &msg).await;
+            Err(fail) => {
+                let msg = fail.message();
+                tracing::error!("[codex] upstream failed: {msg}");
+                send_openai_stream_error(tx, &msg).await;
                 return PumpOutcome::Error(msg);
             }
         };
+        first_seen = true;
         line_buf.extend_from_slice(&chunk);
         while let Some(line) = split_line(&mut line_buf) {
-            let Ok(line) = std::str::from_utf8(&line) else { continue };
+            let Ok(line) = std::str::from_utf8(&line) else {
+                continue;
+            };
             let line = line.trim();
             if !is_responses {
                 // Chat 直通：原样转发每行（含非 data 行，对齐 Python stream_write(resp, line)），
                 // 仅旁路抓 usage / finish_reason
+                forwarded = true;
                 if !raw_line(tx, line.as_bytes()).await {
                     return PumpOutcome::ClientGone;
                 }
@@ -566,7 +631,9 @@ async fn pump_openai(
                 *first_chunk_ts = Some(Instant::now());
             }
             let data = line[5..].trim();
-            let Some(tr) = translator.as_deref_mut() else { continue };
+            let Some(tr) = translator.as_deref_mut() else {
+                continue;
+            };
             if data == "[DONE]" {
                 // 流结束：补发 done 事件 + response.completed（幂等，usage 尾块已到达）
                 for ev in tr.finish() {
@@ -585,7 +652,9 @@ async fn pump_openai(
             if data.is_empty() {
                 continue;
             }
-            let Ok(chunk) = serde_json::from_str::<Value>(data) else { continue };
+            let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
             if let Some(u) = chunk.get("usage") {
                 if u.as_object().is_some_and(|o| !o.is_empty()) {
                     *latest_usage = Some(convert_usage(Some(u)));
@@ -596,8 +665,9 @@ async fn pump_openai(
                 let has_tool = chunk["response"]["output"]
                     .as_array()
                     .map(|a| {
-                        a.iter()
-                            .any(|i| i.get("type").and_then(|t| t.as_str()) == Some("function_call"))
+                        a.iter().any(|i| {
+                            i.get("type").and_then(|t| t.as_str()) == Some("function_call")
+                        })
                     })
                     .unwrap_or(false);
                 task_st.task_finish(classify(None, has_tool));
@@ -608,6 +678,7 @@ async fn pump_openai(
                 {
                     *had_tool = true;
                 }
+                forwarded = true;
                 if !sse_send(tx, &ev).await {
                     return PumpOutcome::ClientGone;
                 }
@@ -631,29 +702,24 @@ pub async fn openai_non_stream(
         chat_body.len()
     );
 
-    let up = st
+    let rb = st
         .client
         .post(&target)
         .headers(upstream_headers(svc))
-        .body(chat_body.clone())
-        .send()
-        .await;
-    let up = match up {
+        .body(chat_body.clone());
+    let up = match send_timed(rb).await {
         Ok(r) => r,
-        Err(e) => {
-            let err = e.to_string();
-            tracing::error!("[codex] upstream failed: {}", &err[..err.len().min(500)]);
+        Err(fail) => {
+            let msg = fail.message();
+            tracing::error!("[codex] {msg}");
             st.stats.record(
                 svc,
                 &model,
                 &json!({}),
-                Some("upstream request failed"),
+                Some(&msg),
                 stats_meta(req_start, None, 0),
             );
-            return openai_error_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("upstream error: {}", &err[..err.len().min(300)]),
-            );
+            return openai_error_response(fail.status(), &format!("upstream error: {msg}"));
         }
     };
     // 引擎侧自动重试（st.retry.enabled 时）：可重试错误按退避重放；成功则继续正常处理，失败走透传
@@ -663,11 +729,12 @@ pub async fn openai_non_stream(
         let settings = st.retry.clone();
         let outcome = if settings.enabled {
             o2a_retry::retry_upstream(&settings, o2a_retry::qianwen::classify, up, || {
-                st.client
+                let rb = st
+                    .client
                     .post(&target)
                     .headers(upstream_headers(svc))
-                    .body(chat_body.clone())
-                    .send()
+                    .body(chat_body.clone());
+                async move { send_timed(rb).await.map_err(|e| e.message()) }
             })
             .await
         } else {
@@ -679,6 +746,7 @@ pub async fn openai_non_stream(
                 // 原样透传上游错误体，避免丢失 type/code/param（如 429 Retry-After）
                 let status = ex.status;
                 let err = ex.body;
+                tracing::error!("[codex] upstream HTTP {status}: {}", clip(&err, 500));
                 o2a_retry::record_retry_decision(status, &err, o2a_retry::qianwen::classify);
                 let mut resp = openai_error_response(
                     StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
@@ -701,14 +769,33 @@ pub async fn openai_non_stream(
             }
         }
     };
-    let raw = up.bytes().await.unwrap_or_default();
+    let raw = match read_body_timed(up).await {
+        Ok(b) => b,
+        Err(fail) => {
+            let msg = fail.message();
+            tracing::error!("[codex] {msg}");
+            st.stats.record(
+                svc,
+                &model,
+                &json!({}),
+                Some(&msg),
+                stats_meta(req_start, None, 0),
+            );
+            return openai_error_response(fail.status(), &format!("upstream error: {msg}"));
+        }
+    };
 
     let is_responses = req.get("input").map(py_truthy).unwrap_or(false);
     let parsed = serde_json::from_slice::<Value>(&raw);
     match parsed {
         Ok(data) => {
             let converted = convert_usage(data.get("usage"));
-            if converted.get("input_tokens").and_then(|v| v.as_i64()).unwrap_or(0) > 0 {
+            if converted
+                .get("input_tokens")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                > 0
+            {
                 st.stats.record(
                     svc,
                     &model,
@@ -734,7 +821,10 @@ pub async fn openai_non_stream(
                 st.task_finish(classify(fr, has_tool));
                 return (
                     StatusCode::OK,
-                    [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+                    [(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    )],
                     raw,
                 )
                     .into_response();
@@ -750,12 +840,18 @@ pub async fn openai_non_stream(
             let has_tool = out
                 .get("output")
                 .and_then(|v| v.as_array())
-                .map(|a| a.iter().any(|i| i.get("type").and_then(|t| t.as_str()) == Some("function_call")))
+                .map(|a| {
+                    a.iter()
+                        .any(|i| i.get("type").and_then(|t| t.as_str()) == Some("function_call"))
+                })
                 .unwrap_or(false);
             st.task_finish(classify(None, has_tool));
             (
                 StatusCode::OK,
-                [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+                [(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                )],
                 serde_json::to_vec(&out).unwrap_or_default(),
             )
                 .into_response()
@@ -765,7 +861,10 @@ pub async fn openai_non_stream(
                 // Chat 直通：任何解析异常都原样返回上游响应
                 return (
                     StatusCode::OK,
-                    [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+                    [(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    )],
                     raw,
                 )
                     .into_response();
@@ -785,4 +884,3 @@ pub async fn openai_non_stream(
         }
     }
 }
-

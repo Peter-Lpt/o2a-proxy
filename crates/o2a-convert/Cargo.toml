@@ -7,4 +7,5 @@ license.workspace = true
 [dependencies]
 serde_json = { workspace = true }
 o2a-config = { workspace = true }
+tracing = { workspace = true }
 rand = { workspace = true }

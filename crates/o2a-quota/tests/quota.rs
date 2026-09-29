@@ -6,7 +6,15 @@ use std::sync::Arc;
 
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use o2a_config::Account;
-use o2a_quota::adapters::{codex::OpenAICodexAdapter, declarative::DeclarativeQuotaAdapter, local::LocalQuotaAdapter, local_rolling_5h::LocalRolling5hAdapter, opencode_go::{parse_ssr_windows, OpenCodeGoAdapter}, openrouter::OpenRouterAdapter, zai::ZaiAdapter};
+use o2a_quota::adapters::{
+    codex::OpenAICodexAdapter,
+    declarative::DeclarativeQuotaAdapter,
+    local::LocalQuotaAdapter,
+    local_rolling_5h::LocalRolling5hAdapter,
+    opencode_go::{parse_ssr_windows, OpenCodeGoAdapter},
+    openrouter::OpenRouterAdapter,
+    zai::ZaiAdapter,
+};
 use o2a_quota::{
     empty_window, get_snapshot_async, make_snapshot, resolve_adapter_name, window_start, NowFn,
     QuotaAdapter, QuotaContext, QuotaError, Registry, TTLCache,
@@ -44,7 +52,7 @@ fn make_account_at(
     }
 }
 
-fn write_jsonl(stats_dir: &std::path::Path, records: &[( &str, Value )]) {
+fn write_jsonl(stats_dir: &std::path::Path, records: &[(&str, Value)]) {
     std::fs::create_dir_all(stats_dir).unwrap();
     let mut by_date: std::collections::BTreeMap<String, Vec<Value>> = Default::default();
     for (ts, rec) in records {
@@ -128,7 +136,10 @@ fn snapshot_shape() {
         "local_stats",
         Some(json!({"name": "pro"})),
         false,
-        &NaiveDate::from_ymd_opt(2026, 1, 10).unwrap().and_hms_opt(0, 0, 0).unwrap(),
+        &NaiveDate::from_ymd_opt(2026, 1, 10)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap(),
     );
     assert_eq!(snap["adapterId"], "local-rolling-5h");
     assert_eq!(snap["scope"], "account");
@@ -194,7 +205,11 @@ async fn local_month_window() {
             rec("2025-12-31T23:59:00"), // 上月
         ],
     );
-    let c = ctx(&stats_dir, make_account("auto", None), fixed_now(2026, 1, 10, 12, 0, 0));
+    let c = ctx(
+        &stats_dir,
+        make_account("auto", None),
+        fixed_now(2026, 1, 10, 12, 0, 0),
+    );
     let snap = LocalQuotaAdapter.fetch(&c).await.unwrap().unwrap();
     assert_eq!(snap["windows"][0]["kind"], "month");
     assert_eq!(snap["windows"][0]["used"], 1.0);
@@ -249,7 +264,10 @@ fn registry_auto_sniff() {
 fn registry_reserved_names_fallback() {
     let registry = Registry::standard();
     for src in ["anthropic", "zen", "unknown-thing"] {
-        assert_eq!(resolve_adapter_name(&registry, &make_account(src, None)), "local");
+        assert_eq!(
+            resolve_adapter_name(&registry, &make_account(src, None)),
+            "local"
+        );
     }
     let names = o2a_quota::registered_adapters();
     assert!(names.contains(&"codex".to_string()));
@@ -384,7 +402,11 @@ async fn upstream_failure_degrades_to_local() {
     let tmp = tempfile::tempdir().unwrap();
     let mut registry = Registry::standard();
     registry.register(Arc::new(Boom));
-    let c = ctx(&tmp.path().join("stats"), make_account("boom", None), fixed_now(2026, 1, 10, 12, 0, 0));
+    let c = ctx(
+        &tmp.path().join("stats"),
+        make_account("boom", None),
+        fixed_now(2026, 1, 10, 12, 0, 0),
+    );
     let snap = get_snapshot_async(&registry, &c.account, &c, None, true).await;
     let snap = snap.expect("snapshot must exist");
     assert_eq!(snap["adapterId"], "local"); // 降级 local
@@ -406,13 +428,14 @@ fn iter_records_filters_account() {
     let stats_dir = tmp.path().join("stats");
     write_jsonl(&stats_dir, &[rec("2026-01-10T10:00:00")]);
     // 别的账号不计
-    let since = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap();
-    assert!(o2a_quota::stats_util::iter_records(
-        stats_dir.to_str().unwrap(),
-        "acc-other",
-        &since
-    )
-    .is_empty());
+    let since = NaiveDate::from_ymd_opt(2026, 1, 1)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap();
+    assert!(
+        o2a_quota::stats_util::iter_records(stats_dir.to_str().unwrap(), "acc-other", &since)
+            .is_empty()
+    );
 }
 
 // ---------- OpenCode Go SSR / Codex (ChatGPT) 订阅额度 ----------
@@ -465,7 +488,10 @@ fn opencode_go_parse_ssr_reset_chinese() {
       <div data-slot="reset-time">重置于 1 天 2 小时</div>
     </div>
     "#;
-    let now = NaiveDate::from_ymd_opt(2026, 1, 10).unwrap().and_hms_opt(12, 0, 0).unwrap();
+    let now = NaiveDate::from_ymd_opt(2026, 1, 10)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
     let windows = parse_ssr_windows(html, &now);
     assert_eq!(windows[0]["kind"], "monthly");
     assert_eq!(windows[0]["used"], 77.0);
