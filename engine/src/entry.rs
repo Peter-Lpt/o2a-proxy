@@ -302,8 +302,6 @@ pub fn account_direct_service(acct: &Account, top_auth_token: &str) -> Service {
         model_policy: ModelPolicy::Clamp,
         mode_override: None,
         extra_upstream_headers: Vec::new(),
-        via_entry: false,
-        entry: None,
         kind: ServiceKind::Upstream,
         members: Vec::new(),
         providers: Vec::new(),
@@ -2218,22 +2216,20 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Respons
         Ok(s) => s,
         Err(e) => return entry_error(e),
     };
-    // 入站标记：统计同时记入口维度（entry / entry_id / 原始请求名）与老口径 via，
-    // 独立端口直连的记录两者皆无。
-    adapted.via_entry = true;
+    // 转发副本改用**入口自己的身份**：客户端连的是入口，记录里的服务就该是入口。
+    // 账号 / 端点 / 参数 / 计价仍取成员，真正转发与额度归属不变；上游调用、日志与
+    // 统计都跟着这份副本走，于是"入口服务 + 真实成员账号"自然落成一条记录。
+    // 成员名另存一份，只用于路由日志 —— 排查时需要知道这次落在哪个转发单元上。
+    let member = adapted.name.clone();
     let (entry_id, entry_name) = app.identity();
-    adapted.entry = Some(o2a_config::EntryRef {
-        id: entry_id,
-        name: entry_name,
-        requested_model: model.trim().to_string(),
-    });
+    adapted.id = entry_id;
+    adapted.name = entry_name.clone();
     if passthrough {
         // 该名字靠 entry.models 声明放行、不在服务自己的对外名里：跳过服务层模型策略
         // （清服务级 models + 置 Passthrough，理由见 [`passthrough_copy`]），
         // 免得被服务层白名单二次拦下后 clamp 成主模型（别名映射与协议适配照旧生效）。
         passthrough_copy(&mut adapted);
     }
-    let name = adapted.name.clone();
     let body = match &ext {
         Some(ext) => {
             if payload.get("model").and_then(Value::as_str) != Some(ext.as_str()) {
@@ -2248,7 +2244,7 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Respons
     let proto_s = proto.as_str();
     match &ext {
         Some(ext) => tracing::info!(
-            "[ENTRY] {proto_s} model='{model}' → 服务 '{name}' 对外名 '{ext}' mode={} api={}",
+            "[ENTRY] {proto_s} model='{model}' → 入口 '{entry_name}' 转发单元 '{member}' 对外名 '{ext}' mode={} api={}",
             adapted.mode().as_str(),
             adapted
                 .api
@@ -2260,7 +2256,7 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Respons
                 .unwrap_or("auto"),
         ),
         None => tracing::info!(
-            "[ENTRY] {proto_s} model='{model}' → 服务 '{name}'（钉选）mode={}",
+            "[ENTRY] {proto_s} model='{model}' → 入口 '{entry_name}' 转发单元 '{member}'（钉选）mode={}",
             adapted.mode().as_str()
         ),
     }

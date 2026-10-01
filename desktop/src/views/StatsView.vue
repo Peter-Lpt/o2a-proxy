@@ -140,7 +140,7 @@
             <button class="icon-btn" :class="{ spinning: statsLoading }" title="刷新" @click="loadStats()"><Icon name="refresh" :size="12" /></button>
           </div>
         </div>
-        <CalendarHeat v-if="calOpen" :service="statsService" :show-cost="showCost" :model="modelFilter" :via="statsVia" @select="onCalSelect" @quick="onCalQuick">
+        <CalendarHeat v-if="calOpen" :service="statsService" :show-cost="showCost" :model="modelFilter" @select="onCalSelect" @quick="onCalQuick">
           <!-- 右侧留白：模型消耗占比环形图（口径跟随日历「请求 / 费用」维度） -->
           <template #aside="{ dim }">
             <ModelShare :models="stats.byModel || []" :dim="dim" />
@@ -185,11 +185,11 @@
               class="model-stats-total"
               :title="accountMode
                 ? '按参与账号合计（每个账号一行，记录只计一次）'
-                : '按服务合计（每条记录只计一次）；「聚合」行是这些行里经入口转发的那部分，不重复计入'"
+                : '按服务合计（每条记录只计一次）：入口流量是「聚合」那一行，与直连服务行平级，各行相加即总量'"
             >共 {{ fmtNum(breakdownTotal) }} 次</span>
           </div>
           <div class="model-stats-list">
-            <!-- 聚合视图：聚合单位是账号，同一账号下的多个成员服务合并为一行 -->
+            <!-- 聚合视图：聚合单位是账号，同一入口下的账号各一行 -->
             <template v-if="accountMode">
               <div v-for="a in accountStats" :key="a.account" class="ms-row">
                 <span class="m svc" :title="a.accountName">{{ a.accountName }}</span>
@@ -202,19 +202,7 @@
               </div>
             </template>
             <template v-else>
-              <div
-                v-if="entryStatRow"
-                class="ms-row entry-row"
-                :title="'聚合端口：只统计经入口转发的请求。这些请求已分别计入下方成员服务行（各行的「其中经聚合」即此数），所以不重复计入合计'"
-              >
-                <span class="m svc">聚合<span class="svc-port">:{{ entryStatRow.port }}</span></span>
-                <span class="n">{{ fmtNum(entryStatRow.requests) }} 次</span>
-                <span class="n">{{ fmtNum(entryStatRow.errors) }} 错</span>
-                <span class="n">{{ fmtNum(entryStatRow.input + entryStatRow.read + entryStatRow.output) }} tok</span>
-                <span class="n meta-sm">命中 {{ fmtPct(entryStatRow.hitRate) }}</span>
-                <span v-if="entryStatRow.avgDurationMs" class="n meta-sm">{{ fmtMs(entryStatRow.avgDurationMs) }}</span>
-                <span v-if="showCost" class="c">¥{{ fmtCost(entryStatRow.cost) }}</span>
-              </div>
+              <!-- 按服务：入口（聚合）与直连服务同为普通行，不再有父子/子集标注 -->
               <div v-for="s in serviceRows" :key="s.service" class="ms-row">
                 <!-- 行首归因三态：当前配置/运行态里的服务 → 显示监听端口；
                      参与账号（引擎合成的账号直达转发，记录挂在账号显示名下）→ 「账号直达」；
@@ -225,11 +213,6 @@
                 <span class="n" :title="`错误 ${fmtNum(s.errors)} 次`">{{ fmtNum(s.errors) }} 错</span>
                 <span class="n" :title="`${fmtNum(s.input + s.read + s.output)} tok（输入+缓存读+输出）`">{{ fmtNum(s.input + s.read + s.output) }} tok</span>
                 <span class="n meta-sm" :title="`命中率 ${fmtPct(s.hitRate)}`">命中 {{ fmtPct(s.hitRate) }}</span>
-                <span
-                  v-if="Number(s.entryRequests) > 0"
-                  class="n meta-sm"
-                  :title="`该行 ${fmtNum(s.requests)} 次里有 ${fmtNum(s.entryRequests)} 次经聚合入口转发（已计入本行，也计入上方「聚合」行）`"
-                >其中经聚合 {{ fmtNum(s.entryRequests) }}</span>
                 <span v-if="s.avgDurationMs" class="n meta-sm" :title="`平均耗时 ${fmtMs(s.avgDurationMs)}`">{{ fmtMs(s.avgDurationMs) }}</span>
                 <span v-if="showCost" class="c" :title="`费用 ¥${fmtCost(s.cost)}`">¥{{ fmtCost(s.cost) }}</span>
               </div>
@@ -271,7 +254,7 @@ import { computed, ref } from "vue";
 import { fmtCost, fmtNum, fmtPct } from "../api";
 import { hitTier, todayLiveRecords } from "../format";
 import { cfg, selected } from "../stores/config";
-import { anyRunning, entryRunning, entryPortLive, serviceList } from "../stores/services";
+import { anyRunning, entryRunning, serviceList } from "../stores/services";
 import { status } from "../stores/config";
 import {
   calOpen,
@@ -286,7 +269,6 @@ import {
   isAllScope,
   range,
   rangeLabel,
-  entryAgg,
   rangeSelectOptions,
   rangeSelectValue,
   setRange,
@@ -295,7 +277,6 @@ import {
   statsError,
   statsLoading,
   statsService,
-  statsVia,
   onCalSelect,
   onCalQuick,
   onRangeSelect,
@@ -513,25 +494,8 @@ function accountLabel(id: unknown): string {
   return acc?.name || acc?.id || key;
 }
 
-// 聚合行：只统计经入口端口转发的请求（via=entry），与成员服务的直连流量无关；
-// 没有入口流量就不显示（与其他服务一致：不调用不统计）
-const entryStatRow = computed(() => {
-  const agg = entryAgg.value;
-  if (!agg || !Number(agg.requests)) return null;
-  return {
-    service: "聚合",
-    port: entryPortLive.value,
-    requests: Number(agg.requests || 0),
-    errors: Number(agg.errors || 0),
-    input: Number(agg.input || 0),
-    read: Number(agg.read || 0),
-    output: Number(agg.output || 0),
-    cost: Number(agg.cost || 0),
-    hitRate: Number(agg.hitRate || 0),
-    avgDurationMs: Number(agg.avgDurationMs || 0),
-  };
-});
-
+// 按服务：入口（聚合）与直连服务同为普通行（后端 byService 按 service 归并），
+// 不再合成「聚合」行、也不再有「其中经聚合」的父子标注：各行相加就是总量。
 // 所选范围的相关文案与同比
 // 历史入口已由日历取代（点两个日期即可），仅保留今日/本月两档
 const prevLabel = computed(() => String(stats.prevLabel || "上期"));
@@ -574,11 +538,9 @@ const chartRead = computed(() => chartData.value.read);
 const chartOutput = computed(() => chartData.value.output);
 const chartHit = computed(() => chartData.value.hit);
 
-// 实时调用跟随模型过滤与聚合作用域：这两层过滤已在 Rust 侧「截断最近 80 条之前」
-// 完成（stores/stats.ts 的 loadLive 把 modelFilter / statsVia 传给后端），
+// 实时调用跟随模型过滤与服务作用域：这两层过滤已在 Rust 侧「截断最近 80 条之前」
+// 完成（stores/stats.ts 的 loadLive 把 modelFilter 与当前服务传给后端），
 // 这里只保留当天过滤这一层展示兜底（跨天残留的旧记录不渲染成当天时刻）。
-// 不再在 JS 里按 via 二次过滤：入口维度还包含"只有 entry_id、没有 via"的新记录，
-// 前端那层会把这些后端判定为入口的稀疏流量重新筛掉，口径与 KPI 打架。
 const livePool = computed(() => todayLiveRecords(liveRecords.value));
 
 const liveSpark = computed(() =>
@@ -729,20 +691,11 @@ const liveSum = computed(() => {
     grid-template-columns: 1fr;
   }
 }
-/* 聚合行与端口角标（按服务列表） */
+/* 服务行端口角标（按服务列表） */
 .svc-port {
   margin-left: 4px;
   font-size: 10px;
   color: var(--muted-2);
   font-variant-numeric: tabular-nums;
-}
-.ms-row.entry-row {
-  border-color: rgba(79, 140, 255, 0.35);
-  background: var(--blue-dim);
-  border-radius: 6px;
-}
-.ms-row.entry-row .m {
-  color: var(--text);
-  font-weight: 600;
 }
 </style>

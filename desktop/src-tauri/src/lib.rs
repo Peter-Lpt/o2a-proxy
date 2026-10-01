@@ -1527,7 +1527,6 @@ async fn get_stats(
     start: Option<String>,
     end: Option<String>,
     model: Option<String>,
-    via: Option<String>,
 ) -> Result<serde_json::Value, String> {
     // 全量读 jsonl + 按月重算费用较重，异步执行 + stats.rs 内部 TTL 缓存
     tauri::async_runtime::spawn_blocking(move || {
@@ -1543,7 +1542,6 @@ async fn get_stats(
             start.as_deref(),
             end.as_deref(),
             model.as_deref().unwrap_or(""),
-            via.as_deref().unwrap_or(""),
         );
         out
     })
@@ -1558,7 +1556,6 @@ async fn get_daily(
     start: String,
     end: String,
     model: Option<String>,
-    via: Option<String>,
 ) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
@@ -1571,7 +1568,6 @@ async fn get_daily(
             &start,
             &end,
             model.as_deref().unwrap_or(""),
-            via.as_deref().unwrap_or(""),
         )
     })
     .await
@@ -1583,7 +1579,6 @@ async fn get_live(
     app: tauri::AppHandle,
     service: String,
     model: Option<String>,
-    via: Option<String>,
 ) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
@@ -1594,7 +1589,6 @@ async fn get_live(
             &service,
             &primary_service(&state),
             model.as_deref().unwrap_or(""),
-            via.as_deref().unwrap_or(""),
         )
     })
     .await

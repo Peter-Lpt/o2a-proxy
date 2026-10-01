@@ -189,17 +189,6 @@ pub fn entry_placeholder_account(name: &str) -> Account {
     }
 }
 
-/// 入口（聚合）身份：入口的稳定 id、显示名，以及客户端原始请求的模型名。
-///
-/// 配置加载恒为 None；仅存在于入口每请求克隆出的 Service 副本上，
-/// 供统计落"这条请求从哪个入口进来、客户端当初要的是哪个名字"。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EntryRef {
-    pub id: String,
-    pub name: String,
-    pub requested_model: String,
-}
-
 /// 服务别名映射：保持插入顺序（/models 列表输出顺序依赖），提供查询辅助。
 #[derive(Debug, Clone, Default)]
 pub struct ModelsMap(pub Vec<(String, String)>);
@@ -274,11 +263,6 @@ pub struct Service {
     /// 引擎每请求计算的运行时归因头（当前：opencode.ai 会话归因 x-opencode-session）。
     /// 配置加载恒为空；仅存在于 handle_proxy 每请求克隆出的 Service 副本上。
     pub extra_upstream_headers: Vec<(String, String)>,
-    /// 运行时标记：本副本由统一入口转发（统计记 via=entry，与独立端口直连区分）。
-    /// 配置加载恒为 false；仅存在于入口每请求克隆出的 Service 副本上。
-    pub via_entry: bool,
-    /// 运行时入口身份（id / 显示名 / 客户端原始模型名）；配置加载恒为 None。
-    pub entry: Option<EntryRef>,
     /// 仅入口：参与聚合的账号（id 或显示名）；空 = 已配置账号全部参与。
     pub members: Vec<String>,
     /// 仅入口：跨账号重名收窄（对外名 → 账号 id 或显示名）。

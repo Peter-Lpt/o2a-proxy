@@ -17,17 +17,14 @@ export const stats = reactive<any>({});
 /** 「全部」或「聚合」都属于"跨服务"作用域（选中具体服务时才收窄）。 */
 export const isAllScope = (s: string) => s === ALL || s === "__entry__";
 
-/// 聚合按入口实体查询：读取端把入口 id 归一为入口维度过滤（等价于旧的 via=entry），
-/// 「全部」视图才查全量。这样聚合与普通服务共用同一条取数路径。
+/// 聚合（统一入口）按入口服务实体查询：经入口的流量就记在入口服务名下
+/// （service=聚合 / service_id=svc-entry），所以聚合与普通服务共用同一条取数路径 ——
+/// 传入口服务 id，后端按 id 或显示名命中那一行；「全部」视图才查全量。
 export const statsService = computed(() => {
   if (selected.value === "__entry__") return entryServiceId.value;
   if (isAllScope(selected.value)) return "";
   return activeSvc.value?.comment || selected.value;
 });
-/** 当前作用域的入站维度标记：聚合视图 = 只统计经入口转发的流量（记录层 via=entry），
- *  其余作用域不过滤。"全部"视图要全量，所以不能用 isAllScope（它含聚合）。
- *  主统计、日历热力图、实时列表共用这一处判定，避免三处各写一遍导致口径打架。 */
-export const statsVia = computed(() => (selected.value === "__entry__" ? "entry" : undefined));
 // 当前所选服务集合是否展示费用（订阅制如 opencode token/code plan 不计价）
 export const showCost = computed(() => stats.showCost !== false);
 export const liveRecords = ref<any[]>([]);
@@ -94,45 +91,26 @@ export const rangeLabel = computed(() => {
 });
 
 
-/** 聚合（统一入口）端口的流量合计：只含经入口转发的请求（记录层 via=entry）。 */
-export const entryAgg = ref<any>(null);
+/** 聚合（统一入口）按入口服务查询：经入口的流量就是入口服务那一行，见 statsService。 */
 
 export async function loadStats() {
   statsLoading.value = true;
   try {
     const c = customRange.value;
     const isCustom = range.value === "custom";
-    // 聚合选中 = 只看经入口转发的流量（记录层 via=entry 过滤，后端全链路生效）
-    const via = statsVia.value;
     const s = await api.getStats(
       statsService.value,
       range.value,
       isCustom && c ? c.start : undefined,
       isCustom && c ? c.end : undefined,
-      modelFilter.value || undefined,
-      via
+      modelFilter.value || undefined
     );
     Object.keys(stats).forEach((k) => delete (stats as any)[k]);
     Object.assign(stats, s || {});
     statsError.value = "";
-    // 聚合行（仅「全部」视图需要；聚合选中时主数据已是 via=entry，不需要单独拉）
-    if (selected.value === ALL) {
-      const e = await api.getStats(
-        "",
-        range.value,
-        isCustom && c ? c.start : undefined,
-        isCustom && c ? c.end : undefined,
-        modelFilter.value || undefined,
-        "entry"
-      );
-      entryAgg.value = e?.rangeAgg || null;
-    } else {
-      entryAgg.value = null;
-    }
   } catch (e: any) {
     // 统计目录缺失/未启用统计时给出可操作提示，不再静默
     statsError.value = "统计读取失败：" + (e || "未知错误") + "。请确认 config.json 已启用 cache_stats_enabled 且统计目录存在";
-    entryAgg.value = null;
   } finally {
     statsLoading.value = false;
   }
@@ -226,13 +204,9 @@ export async function loadQuota(force = false) {
 
 export async function loadLive() {
   try {
-    // 模型过滤与聚合作用域交给后端在「截断最近 80 条之前」完成：
+    // 模型过滤与服务作用域交给后端在「截断最近 80 条之前」完成：
     // 入口流量稀疏时，若前端在截断后的结果里过滤，会整块看不到记录。
-    const d = await api.getLive(
-      statsService.value,
-      modelFilter.value || undefined,
-      statsVia.value
-    );
+    const d = await api.getLive(statsService.value, modelFilter.value || undefined);
     liveRecords.value = d?.records || [];
   } catch (e) {
     liveRecords.value = [];

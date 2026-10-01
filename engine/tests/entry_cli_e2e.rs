@@ -107,6 +107,8 @@ struct Engine {
     port: u16,
     dir: PathBuf,
     token: String,
+    /// 引擎自身的 stdout/stderr（关停日志在这里查，比"端口是否可连"稳）
+    log: PathBuf,
     _tmp: tempfile::TempDir,
 }
 
@@ -185,6 +187,11 @@ fn write_config(
 
 /// 启动引擎：撞端口时换端口重试（动态端口仍有极小概率被别的进程抢走）。
 fn spawn_engine(dir: &Path, port: u16) -> Engine {
+    spawn_engine_service(dir, port, "svc-entry")
+}
+
+/// 启动引擎并按 `--service <id>` 指定要跑的服务（入口或普通服务）。
+fn spawn_engine_service(dir: &Path, port: u16, service_id: &str) -> Engine {
     let bin = env!("CARGO_BIN_EXE_o2a-engine");
     let tmp = tempfile::tempdir().unwrap();
     let log = tmp.path().join("engine.log");
@@ -202,7 +209,7 @@ fn spawn_engine(dir: &Path, port: u16) -> Engine {
         let file = std::fs::File::create(&log).unwrap();
         let child = Command::new(bin)
             .arg("--service")
-            .arg("svc-entry")
+            .arg(service_id)
             .arg("--config")
             .arg(dir.join("config.json"))
             .arg("--auth")
@@ -217,6 +224,7 @@ fn spawn_engine(dir: &Path, port: u16) -> Engine {
                 port: try_port,
                 dir: dir.to_path_buf(),
                 token: "tok-e2e".to_string(),
+                log: log.clone(),
                 _tmp: tmp,
             };
         }
@@ -316,6 +324,23 @@ fn service(id: &str, listen: u16, models: &[&str]) -> Value {
     })
 }
 
+/// 与 [`service`] 同形，但绑定指定账号（一个入口下挂多个账号时用）。
+fn service_with_account(account: &str, id: &str, listen: u16, models: &[&str]) -> Value {
+    let mut s = service(id, listen, models);
+    s["account"] = json!(account);
+    s
+}
+
+/// 指定 id 的账号（[`account`] 固定 acc-1）。
+fn account_of(id: &str, name: &str, openai_url: &str) -> Value {
+    json!({
+        "id": id,
+        "name": name,
+        "api_key": "sk-x",
+        "openai_url": openai_url,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // 用例
 // ---------------------------------------------------------------------------
@@ -368,21 +393,118 @@ fn entry_service_serves_and_records_request_shape() {
     assert_eq!(code, 200, "{body}");
     assert_eq!(body["choices"][0]["message"]["content"], "ok");
 
-    // 落盘记录：入口维度 + 账号快照 + 转发单元种类 + 老口径 via
+    // 落盘记录：服务 = 客户端实际连的入口身份，账号 = 真正转发的成员账号
     let recs = engine.records();
     assert_eq!(recs.len(), 1, "一条请求应落一条记录: {recs:?}");
     let rec = &recs[0];
-    assert_eq!(rec["service"], "svc-1");
+    assert_eq!(rec["service"], "聚合", "入口流量应记在入口名下: {rec}");
+    assert_eq!(rec["service_id"], "svc-entry");
     assert_eq!(rec["account"], "acc-1");
     assert_eq!(rec["account_name"], "a1");
-    assert_eq!(rec["member_kind"], "service");
-    assert_eq!(rec["entry_id"], "svc-entry");
-    assert_eq!(rec["via"], "entry");
     assert_eq!(rec["input_tokens"], 11);
     assert_eq!(rec["output_tokens"], 3);
+    // 旁挂维度不再写入：一条记录只表达"服务 + 账号"
+    for key in ["via", "entry", "entry_id", "member_kind", "requested_model"] {
+        assert!(rec.get(key).is_none(), "新记录不应出现 {key}: {rec}");
+    }
 
     // 假上游确实收到了这次转发
     assert_eq!(mock.hits.lock().unwrap().len(), 1);
+}
+
+/// 同一个入口下两个账号：两笔请求分别记在各自账号上，服务身份都是入口。
+///
+/// 入口流量的 service_id 全是入口 id，所以注册表键必须带账号维度：否则两个账号
+/// 争抢服务 id 这一个槽位，实例随账号切换被顶掉（记录靠"身份变化即换实例"兜底
+/// 仍能写对，但每笔请求都要重建定价/月累计缓存）。这里从落盘 JSONL 按账号分组验证。
+#[test]
+fn entry_records_two_accounts_under_one_service() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    // 两个账号各自只发布一个模型：m1 唯一属于 acc-1、m2 唯一属于 acc-2，
+    // 避免上游模型列表重叠导致的"裸名歧义"（那条路径另有测试覆盖）。
+    let mock1 = rt.block_on(spawn_mock(&["m1"]));
+    let mock2 = rt.block_on(spawn_mock(&["m2"]));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let port = free_port();
+    write_config(
+        &dir,
+        port,
+        vec![
+            account_of("acc-1", "a1", &mock1.base),
+            account_of("acc-2", "a2", &mock2.base),
+        ],
+        vec![
+            service_with_account("acc-1", "svc-1", free_port(), &["m1"]),
+            service_with_account("acc-2", "svc-2", free_port(), &["m2"]),
+        ],
+        json!({"accounts": ["acc-1", "acc-2"], "models": ["m1", "m2"]}),
+    );
+    let engine = spawn_engine(&dir, port);
+
+    for model in ["m1", "m2"] {
+        let (code, body) = http_post(
+            &rt,
+            &format!("{}/v1/chat/completions", engine.base()),
+            &engine.token,
+            &json!({"model": model, "messages": [{"role": "user", "content": "hi"}]}),
+        );
+        assert_eq!(code, 200, "{model}: {body}");
+    }
+
+    // 读侧直接按 JSONL 的 account 分组：两笔记录分属两个账号。
+    let recs = engine.records();
+    assert_eq!(recs.len(), 2, "两笔请求应落两条记录: {recs:?}");
+    let mut by_account: std::collections::BTreeMap<String, Vec<&Value>> = Default::default();
+    for rec in &recs {
+        assert_eq!(rec["service"], "聚合", "服务身份应是入口: {rec}");
+        assert_eq!(rec["service_id"], "svc-entry", "服务身份应是入口: {rec}");
+        by_account
+            .entry(rec["account"].as_str().unwrap_or("").to_string())
+            .or_default()
+            .push(rec);
+    }
+    assert_eq!(by_account.len(), 2, "两笔记录应分属两个账号: {recs:?}");
+    assert_eq!(by_account["acc-1"].len(), 1, "{recs:?}");
+    assert_eq!(by_account["acc-2"].len(), 1, "{recs:?}");
+    assert_eq!(by_account["acc-1"][0]["account_name"], "a1");
+    assert_eq!(by_account["acc-2"][0]["account_name"], "a2");
+}
+
+/// 直连（非入口）服务的记录形状不变：service / service_id 就是这条服务自己。
+#[test]
+fn direct_service_record_keeps_own_identity() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mock = rt.block_on(spawn_mock(&["m1"]));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    // 普通服务自己的监听端口（入口服务不启动，这里只跑 svc-1）
+    let svc_port = free_port();
+    write_config(
+        &dir,
+        free_port(),
+        vec![account(&mock.base, json!({}))],
+        vec![service("svc-1", svc_port, &["m1"])],
+        json!({}),
+    );
+    let engine = spawn_engine_service(&dir, svc_port, "svc-1");
+
+    let (code, body) = http_post(
+        &rt,
+        &format!("{}/v1/chat/completions", engine.base()),
+        &engine.token,
+        &json!({"model": "m1", "messages": [{"role": "user", "content": "hi"}]}),
+    );
+    assert_eq!(code, 200, "{body}");
+
+    let recs = engine.records();
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(recs[0]["service"], "svc-1");
+    assert_eq!(recs[0]["service_id"], "svc-1");
+    assert_eq!(recs[0]["account"], "acc-1");
+    for key in ["via", "entry", "entry_id", "member_kind", "requested_model"] {
+        assert!(recs[0].get(key).is_none(), "不应出现 {key}: {}", recs[0]);
+    }
 }
 
 /// 热重载走服务 diff：白名单更新 + 端口真正换绑。
@@ -589,9 +711,14 @@ fn entry_shuts_down_gracefully_on_sigterm() {
         Some(0),
         "应走优雅关闭（默认处置的信号终止会得到 None/143）"
     );
+    // 日志确认是"收到 SIGTERM 后主动关闭"，而不是被默认处置杀掉后碰巧退出码为 0。
+    // （这里刻意不探测端口是否可连：并行跑测试时动态端口可能立刻被另一个用例占上，
+    //   那个断言本身会偶发失败，端口释放由仓库外的端到端脚本覆盖。）
+    let text = std::fs::read_to_string(&engine.log).unwrap_or_default();
     assert!(
-        std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
-        "端口应已释放"
+        text.contains("收到 SIGTERM"),
+        "日志应有优雅关闭记录：{}",
+        tail(&text, 400)
     );
     // 进程已回收，避免 Drop 再 kill
     let _ = engine.child.wait();
@@ -682,8 +809,9 @@ fn entry_works_when_declared_as_a_service() {
     assert_eq!(code, 200, "{body}");
     let recs = engine.records();
     assert_eq!(recs.len(), 1, "{recs:?}");
-    assert_eq!(recs[0]["entry_id"], "svc-entry");
-    assert_eq!(recs[0]["service"], "svc-1");
+    assert_eq!(recs[0]["service"], "聚合");
+    assert_eq!(recs[0]["service_id"], "svc-entry");
+    assert_eq!(recs[0]["account"], "acc-1");
 }
 
 /// 根路径给出端点发现；未知 GET 如实 404（不再一律 200 + 摘要）。

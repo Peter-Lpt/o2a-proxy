@@ -651,7 +651,7 @@ export const entryNameCount = computed(() => {
   return m && !wl.includes(m) ? wl.length + 1 : wl.length;
 });
 
-// ---------- 聚合调用概览（只统计经入口端口转发的请求，via=entry） ----------
+// ---------- 聚合调用概览（入口服务名下的请求，按账号拆开） ----------
 export const entryOverview = reactive<{ error: string; rows: any[]; total: any }>({
   error: "",
   rows: [],
@@ -682,25 +682,19 @@ function mergeAggs(rows: any[]): any {
   };
 }
 
-/** 拉取聚合概览：只取 via=entry 的记录 → 按账号汇总（后端 byAccount）→ 合并总计。
- *  账号口径能盖住“参与但没有服务”的账号（引擎合成的账号直达流量），
- *  旧后端不给 byAccount 时回退按参与服务行汇总，保证概览不空白。
+/** 拉取聚合概览：按入口服务查询（记录就记在入口服务名下）→ 按账号汇总（后端 byAccount）
+ *  → 合并总计。账号口径能盖住“参与但没有服务”的账号（引擎合成的账号直达流量）。
  */
 export async function loadEntryOverview() {
   entryOverview.error = "";
   try {
-    const st = await api.getStats("", range.value, undefined, undefined, undefined, "entry");
-    const byAccount: any[] = Array.isArray(st?.byAccount) ? st.byAccount : [];
-    const rows = byAccount.length
-      ? byAccount
-          .map((r: any) => ({
-            ...r,
-            accountName: String(r.accountName || accountById(String(r.account || ""))?.name || r.account || ""),
-          }))
-          .sort((a: any, b: any) => Number(b.requests || 0) - Number(a.requests || 0))
-      : (st?.byService || [])
-          .filter((r: any) => new Set(entryMembers.value).has(String(r.service || "")))
-          .sort((a: any, b: any) => Number(b.requests || 0) - Number(a.requests || 0));
+    const st = await api.getStats(entryServiceId.value, range.value);
+    const rows: any[] = (Array.isArray(st?.byAccount) ? st.byAccount : [])
+      .map((r: any) => ({
+        ...r,
+        accountName: String(r.accountName || accountById(String(r.account || ""))?.name || r.account || ""),
+      }))
+      .sort((a: any, b: any) => Number(b.requests || 0) - Number(a.requests || 0));
     entryOverview.rows = rows;
     entryOverview.total = rows.length ? mergeAggs(rows) : {};
   } catch (e: any) {

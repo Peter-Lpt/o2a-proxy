@@ -514,3 +514,101 @@ fn registry_swaps_instance_when_identity_changes() {
     assert_eq!(rec["cost"], 0.0);
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// 同一服务 id 下不同账号必须各自常驻实例：入口把每条流量都记在入口 id 上，
+/// 若键里没有账号维度，两个账号会争抢同一个槽位 —— 每次切换都要重建实例
+/// （定价 / 月累计缓存被丢弃），且实例身份只能靠"身份变化即换实例"兜底来纠正。
+#[test]
+fn registry_keeps_accounts_apart_under_one_service_id() {
+    let dir = tmp_dir("registry-accounts");
+    let registry = StatsRegistry::new(dir.clone(), 30, None);
+
+    let a1 = registry.get("聚合", "svc-entry", "acc-1", "a1", false);
+    let a1_again = registry.get("聚合", "svc-entry", "acc-1", "a1", false);
+    assert!(
+        std::sync::Arc::ptr_eq(&a1, &a1_again),
+        "同账号同口径复用实例"
+    );
+
+    let a2 = registry.get("聚合", "svc-entry", "acc-2", "a2", false);
+    assert!(
+        !std::sync::Arc::ptr_eq(&a1, &a2),
+        "同服务不同账号不能共用一个实例"
+    );
+
+    // 混入 acc-2 之后再回到 acc-1：必须还是原来那个实例。
+    // 键只按 service_id 时 acc-1 已被 acc-2 顶掉，这里会拿到新实例（本条断言失败）。
+    let a1_back = registry.get("聚合", "svc-entry", "acc-1", "a1", false);
+    assert!(
+        std::sync::Arc::ptr_eq(&a1, &a1_back),
+        "两个账号交替时各自的实例都要常驻（否则每笔请求都重建定价/月累计缓存）"
+    );
+
+    // 计价口径同样要分开：按量与订阅的记录字段不同
+    let sub = registry.get("聚合", "svc-entry", "acc-1", "a1", true);
+    assert!(
+        !std::sync::Arc::ptr_eq(&a1, &sub),
+        "同一账号的按量与订阅计价不能共用一个实例"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 入口（聚合）流量记在入口服务名下、账号是真实转发账号：按账号查询只算自己那份。
+/// 若读取端只按服务过滤，这里两个账号会互相混算（这正是 service+account 过滤要挡住的）。
+#[test]
+fn account_summary_splits_entry_traffic_per_account() {
+    let dir = tmp_dir("entry-account-split");
+    let mk = |account: &str| {
+        CacheStats::new(CacheStatsConfig {
+            stats_dir: dir.to_path_buf(),
+            retention_days: 30,
+            service: "聚合".into(),
+            service_id: "svc-entry".into(),
+            account: account.into(),
+            account_name: format!("{account}-name"),
+            no_cost: true,
+            pricing_path: None,
+        })
+    };
+    let acc1 = mk("acc-1");
+    acc1.record("m", &usage(100, 0, 0, 10), None, None, None, false);
+    acc1.record("m", &usage(200, 0, 0, 20), None, None, None, false);
+    let acc2 = mk("acc-2");
+    acc2.record("m", &usage(50, 0, 0, 5), None, None, None, false);
+
+    // 同一天同一 service_id 下两条账号的记录
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    let text = fs::read_to_string(dir.join(format!("{today}.jsonl"))).unwrap();
+    assert_eq!(text.lines().filter(|l| !l.trim().is_empty()).count(), 3);
+    assert!(
+        text.lines().all(|l| l.contains("\"svc-entry\"")),
+        "三条都记在入口服务名下: {text}"
+    );
+
+    let entry_ref = || {
+        vec![ServiceSummaryRef {
+            name: "聚合".into(),
+            service_id: "svc-entry".into(),
+        }]
+    };
+    let env = StatsEnv {
+        stats_dir: dir.clone(),
+        retention_days: 30,
+        pricing_path: None,
+    };
+    let a1 = get_account_summary(&env, "acc-1", &entry_ref(), "day");
+    assert_eq!(a1["daily_total"]["requests"], 2, "{a1}");
+    assert_eq!(a1["daily_total"]["total_input_tokens"], 300);
+    let a2 = get_account_summary(&env, "acc-2", &entry_ref(), "day");
+    assert_eq!(a2["daily_total"]["requests"], 1, "{a2}");
+    assert_eq!(a2["daily_total"]["total_input_tokens"], 50);
+    // 不存在的账号拿到 0，而不是别人的数字
+    let a9 = get_account_summary(&env, "acc-9", &entry_ref(), "day");
+    assert_eq!(a9["daily_total"]["requests"], 0, "{a9}");
+
+    // 一致性自检按"服务级"计数（汇总文件是服务级合并视图），不会因为多账号误报
+    let report = acc1.check_day_consistency(&today).unwrap();
+    assert_eq!(report.jsonl_records, 3, "服务级计数应含两个账号");
+    assert!(report.is_consistent(), "{report:?}");
+    let _ = fs::remove_dir_all(&dir);
+}

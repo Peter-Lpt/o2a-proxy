@@ -22,8 +22,8 @@ pub use load::{
 };
 pub use model::{
     entry_placeholder_account, normalize_pricing_value, Account, AccountDefaults, AccountKind,
-    ClientKind, DispatchMode, EntryRef, ModelPolicy, ModelsMap, OpenaiApi, PricingMode, Service,
-    ServiceKind, ThinkingMode, UpstreamApi,
+    ClientKind, DispatchMode, ModelPolicy, ModelsMap, OpenaiApi, PricingMode, Service, ServiceKind,
+    ThinkingMode, UpstreamApi,
 };
 pub use paths::{
     normalize_openai_url, resolve_auth_path, resolve_config_path, resolve_plans_path,

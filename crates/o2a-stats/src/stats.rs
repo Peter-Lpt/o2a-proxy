@@ -606,20 +606,12 @@ impl CacheStats {
             rec.insert("error".into(), json!(err));
         }
         if let Some(meta) = meta {
+            // 只透传运行事实数值；服务与账号已是记录的一等字段，不再有入口维度
+            // （via / entry / entry_id / requested_model）与转发单元种类（member_kind）
+            // 这类字符串型旁挂元数据。
             for key in ["duration_ms", "first_token_ms", "output_tokens_per_sec"] {
                 if let Some(v) = meta.get(key).and_then(|x| x.as_f64()) {
                     rec.insert(key.into(), json!(py_round(v, 2)));
-                }
-            }
-            // 字符串型 meta 原样透传：入口维度（via / entry / entry_id /
-            // requested_model）与转发单元种类（member_kind）。
-            for key in ["via", "entry", "entry_id", "requested_model", "member_kind"] {
-                if let Some(v) = meta
-                    .get(key)
-                    .and_then(|x| x.as_str())
-                    .filter(|s| !s.is_empty())
-                {
-                    rec.insert(key.into(), json!(v));
                 }
             }
         }
@@ -795,7 +787,7 @@ impl CacheStats {
             .map(str::trim)
             .filter(|l| !l.is_empty())
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-            .filter(|rec| self.matches_record(rec))
+            .filter(|rec| self.matches_record_service(rec))
             .count() as i64
     }
 
@@ -903,8 +895,27 @@ impl CacheStats {
         }
     }
 
-    /// 记录是否属于本实例（服务 id/名/默认兜底；与 Rust 读取端同一规则）。
+    /// 记录是否属于本实例：**服务 + 账号**。
+    ///
+    /// 入口（聚合）流量记在入口服务名下、账号是真实转发账号，所以同一个 service_id 下会有
+    /// 多个账号的记录；只按服务过滤会把它们混在一起（按账号统计、额度归属都会错）。
+    /// 没有 `account` 字段的历史记录按"归属未知"处理，仍计入（否则会被整体丢弃）。
     pub fn matches_record(&self, rec: &Value) -> bool {
+        if !self.matches_record_service(rec) {
+            return false;
+        }
+        if self.cfg.account.is_empty() {
+            return true;
+        }
+        match rec.get("account").and_then(|v| v.as_str()) {
+            Some(acc) if !acc.is_empty() => acc == self.cfg.account,
+            _ => true,
+        }
+    }
+
+    /// 只按服务维度判定（汇总文件是"服务级"合并视图：入口下多账号写在同一份文件里，
+    /// 一致性自检要拿它跟服务级计数比，所以这里不能带账号过滤）。
+    fn matches_record_service(&self, rec: &Value) -> bool {
         let sid = rec.get("service_id").and_then(|v| v.as_str()).unwrap_or("");
         let rsvc = rec.get("service").and_then(|v| v.as_str()).unwrap_or("");
         if !self.cfg.service_id.is_empty() && sid == self.cfg.service_id {
@@ -1249,7 +1260,7 @@ impl CacheStats {
 }
 
 #[cfg(test)]
-mod via_tests {
+mod meta_tests {
     use super::*;
 
     fn cfg(dir: &std::path::Path) -> CacheStatsConfig {
@@ -1265,14 +1276,27 @@ mod via_tests {
         }
     }
 
+    /// 记录只表达"服务 + 账号"：入口维度（via / entry / entry_id / requested_model）
+    /// 与转发单元种类（member_kind）这类字符串型 meta 不再透传；
+    /// 耗时这类运行事实仍按数值落盘。
     #[test]
-    fn via_meta_is_persisted_into_record() {
+    fn legacy_string_meta_is_not_persisted_into_record() {
         let dir = tempfile::tempdir().unwrap();
         let s = CacheStats::new(cfg(dir.path()));
-        let meta = serde_json::json!({"via": "entry"});
+        let meta = serde_json::json!({
+            "via": "entry",
+            "entry": "聚合",
+            "entry_id": "svc-entry",
+            "requested_model": "acc-1/m",
+            "member_kind": "account",
+            "duration_ms": 12.345,
+        });
         let rec = s.build_record("m", &Usage::default(), None, Some(&meta), None, false);
-        assert_eq!(rec["via"], "entry");
-        // 无 via meta 时不写字段（老记录形状不变）
+        for key in ["via", "entry", "entry_id", "requested_model", "member_kind"] {
+            assert!(rec.get(key).is_none(), "不应透传 {key}: {rec}");
+        }
+        assert_eq!(rec["duration_ms"], 12.35, "运行事实数值仍要落盘: {rec}");
+        // 无 meta 时同样不写这些字段
         let rec = s.build_record("m", &Usage::default(), None, None, None, false);
         assert!(rec.get("via").is_none());
     }

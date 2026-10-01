@@ -186,10 +186,12 @@ fn handle_get(st: &ServiceState, path: &str, query: Option<&str>) -> Response {
             let period = qp.get("period").map(String::as_str).unwrap_or("day");
             let svc = st.service.read().unwrap_or_else(|e| e.into_inner());
             match qp.get("account") {
-                // 账号级聚合：归并该账号下所有服务的 summary（load_config 反查，对齐 Python）
+                // 账号级聚合：归并该账号下所有服务的 summary（load_config 反查，对齐 Python）。
+                // 另外必须带上入口服务：经聚合转发的流量记在入口名下、账号是真实转发账号，
+                // 不带入口就查不到这部分（读取端按「服务 + 账号」过滤，不会串到别的账号）。
                 Some(account_id) => {
                     let services = o2a_config::load_config();
-                    let refs: Vec<o2a_stats::ServiceSummaryRef> = services
+                    let mut refs: Vec<o2a_stats::ServiceSummaryRef> = services
                         .iter()
                         .filter(|s| s.account.id == *account_id)
                         .map(|s| o2a_stats::ServiceSummaryRef {
@@ -197,6 +199,14 @@ fn handle_get(st: &ServiceState, path: &str, query: Option<&str>) -> Response {
                             service_id: s.id.clone(),
                         })
                         .collect();
+                    if let Some(entry) = services.iter().find(|s| s.is_entry()) {
+                        if !refs.iter().any(|r| r.service_id == entry.id) {
+                            refs.push(o2a_stats::ServiceSummaryRef {
+                                name: entry.name.clone(),
+                                service_id: entry.id.clone(),
+                            });
+                        }
+                    }
                     json_response(
                         &o2a_stats::get_account_summary(registry.env(), account_id, &refs, period),
                         StatusCode::OK,
@@ -418,8 +428,6 @@ mod tests {
             model_policy: ModelPolicy::Clamp,
             mode_override: None,
             extra_upstream_headers: Vec::new(),
-            via_entry: false,
-            entry: None,
             kind: ServiceKind::Upstream,
             members: Vec::new(),
             providers: Vec::new(),

@@ -133,8 +133,6 @@ fn service(
         model_policy: o2a_config::ModelPolicy::Clamp,
         mode_override: None,
         extra_upstream_headers: Vec::new(),
-        via_entry: false,
-        entry: None,
         kind: ServiceKind::Upstream,
         members: Vec::new(),
         providers: Vec::new(),

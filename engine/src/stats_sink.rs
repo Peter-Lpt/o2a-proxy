@@ -59,33 +59,9 @@ impl StatsSink for O2aStatsSink {
             .unwrap_or(false);
         let stats = self.stats_for(svc);
 
+        // 元数据只留耗时/吞吐这类运行事实：服务与账号已经是记录的一等字段，
+        // 不再旁挂 via / entry / entry_id / member_kind / requested_model。
         let mut meta_obj = serde_json::Map::new();
-        if svc.via_entry {
-            meta_obj.insert("via".into(), json!("entry"));
-        }
-        // 入口维度：老记录只有 via，新记录再带上入口身份与客户端原始请求名。
-        if let Some(e) = &svc.entry {
-            if !e.name.is_empty() {
-                meta_obj.insert("entry".into(), json!(e.name));
-            }
-            if !e.id.is_empty() {
-                meta_obj.insert("entry_id".into(), json!(e.id));
-            }
-            if !e.requested_model.is_empty() {
-                meta_obj.insert("requested_model".into(), json!(e.requested_model));
-            }
-        }
-        // 转发单元种类：入口为"没有非钉选服务"的账号合成的直达服务用固定 id 前缀标识。
-        meta_obj.insert(
-            "member_kind".into(),
-            json!(
-                if svc.id.starts_with(crate::entry::ACCOUNT_DIRECT_ID_PREFIX) {
-                    "account"
-                } else {
-                    "service"
-                }
-            ),
-        );
         if let Some(d) = meta.duration_ms {
             meta_obj.insert("duration_ms".into(), json!(d));
         }
@@ -126,16 +102,22 @@ mod tests {
     use o2a_config::{Account, ClientKind, ModelsMap, PricingMode, ThinkingMode, UpstreamApi};
     use std::fs;
 
-    fn svc(via_entry: bool) -> Service {
+    fn svc() -> Service {
+        svc_of("svc-1", "svc1", "acc-1", "账号A")
+    }
+
+    /// 造一条转发副本：`id`/`name` 是"客户端连的服务身份"，`account` 是"真正转发用的账号"。
+    /// 入口转发的副本就是这个形状（服务取入口、账号取成员），所以这里也能造出入口形状。
+    fn svc_of(id: &str, name: &str, account_id: &str, account_name: &str) -> Service {
         Service {
-            id: "svc-1".into(),
-            name: "svc1".into(),
+            id: id.into(),
+            name: name.into(),
             kind: o2a_config::ServiceKind::Upstream,
             members: Vec::new(),
             providers: Vec::new(),
             account: Account {
-                id: "acc-1".into(),
-                name: "账号A".into(),
+                id: account_id.into(),
+                name: account_name.into(),
                 api_key: "sk-test".into(),
                 openai_url: String::new(),
                 anthropic_url: String::new(),
@@ -164,13 +146,23 @@ mod tests {
             model_policy: o2a_config::ModelPolicy::Clamp,
             mode_override: None,
             extra_upstream_headers: Vec::new(),
-            via_entry,
-            entry: None,
         }
     }
 
+    /// 统计目录下当天 JSONL 的全部文本（断言字段有无用，不解析行）。
+    fn records_text(dir: &std::path::Path) -> String {
+        let mut text = String::new();
+        for f in fs::read_dir(dir).unwrap().flatten() {
+            text.push_str(&fs::read_to_string(f.path()).unwrap_or_default());
+        }
+        text
+    }
+
+    /// 记录只表达"客户端连的服务 + 真正转发的账号"：入口形状的副本落盘后，
+    /// 服务身份是入口（service / service_id），账号是成员账号；
+    /// via / entry / entry_id / member_kind / requested_model 这些旁挂维度不再出现。
     #[test]
-    fn entry_marked_requests_persist_via_field() {
+    fn record_carries_service_and_account_without_legacy_dimension_keys() {
         // CACHE_STATS_ENABLED 为进程级 env，m5 的 env 测试可能并发改写，串行化
         let _env = crate::m5_quota::tests::env_lock();
         let dir = tempfile::tempdir().unwrap();
@@ -178,71 +170,73 @@ mod tests {
             registry: Arc::new(StatsRegistry::new(dir.path().to_path_buf(), 30, None)),
         };
         let usage = json!({"input_tokens": 1, "output_tokens": 1});
-
-        for via in [false, true] {
-            sink.record(&svc(via), "m-up", &usage, None, StatsMeta::default());
-        }
-        let mut text = String::new();
-        for f in fs::read_dir(dir.path()).unwrap().flatten() {
-            text.push_str(&fs::read_to_string(f.path()).unwrap_or_default());
-        }
-        assert_eq!(
-            text.matches("\"via\":\"entry\"").count(),
-            1,
-            "只有入口转发的记录带 via: {text}"
+        sink.record(
+            &svc_of("svc-entry", "聚合", "acc-1", "账号A"),
+            "m-up",
+            &usage,
+            None,
+            StatsMeta::default(),
         );
+
+        let text = records_text(dir.path());
+        assert!(text.contains("\"service\":\"聚合\""), "{text}");
+        assert!(text.contains("\"service_id\":\"svc-entry\""), "{text}");
+        assert!(text.contains("\"account\":\"acc-1\""), "{text}");
+        assert!(text.contains("\"account_name\":\"账号A\""), "{text}");
+        for key in ["via", "entry", "entry_id", "member_kind", "requested_model"] {
+            assert!(
+                !text.contains(&format!("\"{key}\":")),
+                "记录不应再写 {key}：{text}"
+            );
+        }
     }
 
-    /// 入口维度落盘：入口身份、客户端原始请求名、转发单元种类与账号名快照。
+    /// 直连（非入口）服务的记录形状不变：service / service_id 就是成员服务自己，
+    /// 账号仍是它绑定的账号。
     #[test]
-    fn entry_identity_and_member_kind_persist() {
+    fn direct_service_record_keeps_own_identity() {
         let _env = crate::m5_quota::tests::env_lock();
         let dir = tempfile::tempdir().unwrap();
         let sink = O2aStatsSink {
             registry: Arc::new(StatsRegistry::new(dir.path().to_path_buf(), 30, None)),
         };
         let usage = json!({"input_tokens": 1, "output_tokens": 1});
+        sink.record(&svc(), "m-up", &usage, None, StatsMeta::default());
 
-        let mut adapted = svc(false);
-        adapted.via_entry = true;
-        adapted.entry = Some(o2a_config::EntryRef {
-            id: "svc-entry".to_string(),
-            name: "聚合".to_string(),
-            requested_model: "acc-1/m-up".to_string(),
-        });
-        sink.record(&adapted, "m-up", &usage, None, StatsMeta::default());
+        let text = records_text(dir.path());
+        assert!(text.contains("\"service\":\"svc1\""), "{text}");
+        assert!(text.contains("\"service_id\":\"svc-1\""), "{text}");
+        assert!(text.contains("\"account\":\"acc-1\""), "{text}");
+    }
 
-        // 账号直达：id 带入口合成前缀 → member_kind=account
-        let mut direct = svc(false);
-        direct.id = format!("{}acc-1", crate::entry::ACCOUNT_DIRECT_ID_PREFIX);
-        direct.entry = Some(o2a_config::EntryRef {
-            id: "svc-entry".to_string(),
-            name: "聚合".to_string(),
-            requested_model: "m-up".to_string(),
-        });
-        sink.record(&direct, "m-up", &usage, None, StatsMeta::default());
-
-        let mut text = String::new();
-        for f in fs::read_dir(dir.path()).unwrap().flatten() {
-            text.push_str(&fs::read_to_string(f.path()).unwrap_or_default());
+    /// 同一个入口服务下的两个账号必须分别落账：按账号统计与额度归属都以记录里的
+    /// `account` 为准，两条记录各自带着自己的账号与账号名快照。
+    #[test]
+    fn two_accounts_under_one_entry_land_separately() {
+        let _env = crate::m5_quota::tests::env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let sink = O2aStatsSink {
+            registry: Arc::new(StatsRegistry::new(dir.path().to_path_buf(), 30, None)),
+        };
+        let usage = json!({"input_tokens": 1, "output_tokens": 1});
+        // 同一入口 id/name，两个成员账号
+        for (acc, name) in [("acc-1", "账号A"), ("acc-2", "账号B")] {
+            sink.record(
+                &svc_of("svc-entry", "聚合", acc, name),
+                "m-up",
+                &usage,
+                None,
+                StatsMeta::default(),
+            );
         }
-        assert!(text.contains("\"entry\":\"聚合\""), "{text}");
-        assert!(text.contains("\"entry_id\":\"svc-entry\""), "{text}");
-        assert!(
-            text.contains("\"requested_model\":\"acc-1/m-up\""),
-            "{text}"
-        );
+
+        let text = records_text(dir.path());
+        assert_eq!(text.matches("\"account\":\"acc-1\"").count(), 1, "{text}");
+        assert_eq!(text.matches("\"account\":\"acc-2\"").count(), 1, "{text}");
         assert_eq!(
-            text.matches("\"member_kind\":\"service\"").count(),
-            1,
-            "{text}"
+            text.matches("\"service_id\":\"svc-entry\"").count(),
+            2,
+            "两条记录都应属于入口服务：{text}"
         );
-        assert_eq!(
-            text.matches("\"member_kind\":\"account\"").count(),
-            1,
-            "{text}"
-        );
-        // 账号名快照随记录落盘（账号改名/删除后仍可读）
-        assert!(text.contains("\"account_name\":\"账号A\""), "{text}");
     }
 }

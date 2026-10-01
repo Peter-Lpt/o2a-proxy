@@ -58,6 +58,7 @@ import { hitTier, todayLiveRecords } from "./format";
 import Icon from "./components/Icon.vue";
 import SelectBox from "./components/SelectBox.vue";
 import Spark from "./components/Spark.vue";
+import { entryServiceId } from "./stores/services";
 import { applyTheme, getTheme, watchSystemTheme, type Theme } from "./theme";
 
 const status = ref<any>({ services: [] });
@@ -299,10 +300,10 @@ async function refresh() {
   try {
     status.value = await api.getStatus();
     if (floatService.value === ENTRY_NAME) {
-      // 聚合视图：记录层 via=entry 就是「经入口转发」的权威标志，由后端在
-      // 「截断最近 80 条之前」过滤 —— 入口流量稀疏时，若先取全量再在前端过滤，
-      // 这些记录会被更新的直连记录挤出窗口，列表整块变空。
-      const d = await api.getLive("", undefined, "entry");
+      // 聚合视图：经入口的流量就记在入口服务名下（service=聚合 / service_id=svc-entry），
+      // 所以按入口服务 id 取数即可；过滤由后端在「截断最近 80 条之前」完成 ——
+      // 入口流量稀疏时，若先取全量再在前端过滤，这些记录会被更新的直连记录挤出窗口。
+      const d = await api.getLive(entryServiceId.value);
       records.value = d?.records || [];
     } else {
       const d = await api.getLive(floatService.value);

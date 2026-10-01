@@ -27,9 +27,9 @@ fn tmp_dir(tag: &str) -> PathBuf {
 }
 
 /// 两个"进程"共用同一份配置：同一统计目录、同一服务、同一天。
-/// 注意 StatsRegistry::get 按服务键去重，同一服务只会给出同一个实例，
-/// 因此这里用两次 CacheStats::new 造出两个互不共享内存 Mutex 的实例，
-/// 模拟 `--entry` 与 `--service <id>` 两个进程。
+/// 注意 StatsRegistry::get 按"服务 + 账号 + 计价口径"键去重，同一服务同一账号
+/// 只会给出同一个实例，因此这里用两次 CacheStats::new 造出两个互不共享内存 Mutex
+/// 的实例，模拟 `--entry` 与 `--service <id>` 两个进程。
 fn cfg(dir: &Path) -> CacheStatsConfig {
     CacheStatsConfig {
         stats_dir: dir.to_path_buf(),

@@ -28,12 +28,16 @@ impl StatsRegistry {
         &self.env
     }
 
-    /// 按服务 id / 名字取实例（线程安全懒初始化；键规则对齐 Python get_stats）。
+    /// 按服务 id / 账号 / 计价口径取实例（线程安全懒初始化；键规则对齐 Python get_stats）。
     ///
-    /// 记账身份（服务名 / 账号 / 计价口径）与实例不一致时会**换一个实例**：
-    /// 配置热重载改了服务绑定的账号、账号显示名或计价模式后，新流量必须按新身份记账，
-    /// 否则记录会一直挂着旧账号（按账号统计、额度归属、计价键序都会跟着错），
-    /// 直到进程重启。
+    /// 键必须带**账号**与**计价口径**两个维度：统一入口把自己的 id 写进每条入口流量，
+    /// 只按服务 id 建实例时入口下多个成员账号会争抢同一个槽位 —— 实例随账号切换被反复
+    /// 顶掉，各自按账号常驻的定价/月累计缓存每次重建；记录准确性便全押在下面的身份判等
+    /// 兜底上。订阅制与按量计价共用实例同样会串味。
+    ///
+    /// 记账身份（服务名 / 账号显示名等）与实例不一致时仍然**换一个实例**：
+    /// 配置热重载改了服务绑定的账号显示名后，新流量必须按新身份记账，
+    /// 否则记录会一直挂着旧账号名，直到进程重启。
     pub fn get(
         &self,
         service: &str,
@@ -42,12 +46,19 @@ impl StatsRegistry {
         account_name: &str,
         no_cost: bool,
     ) -> Arc<CacheStats> {
-        let key = if !service_id.is_empty() {
+        let base = if !service_id.is_empty() {
             service_id
         } else if !service.is_empty() {
             service
         } else {
             "default"
+        };
+        // 计价口径进键而非身份判等：按量与订阅的记录字段（no_cost / cost）不同，
+        // 必须各自成实例，否则改口径后旧实例会把两种记录混在一起。
+        let key = if no_cost {
+            format!("{base}#{account}#sub")
+        } else {
+            format!("{base}#{account}")
         };
         let build = || {
             Arc::new(CacheStats::new(CacheStatsConfig {
@@ -62,7 +73,7 @@ impl StatsRegistry {
             }))
         };
         let mut map = self.instances.lock().unwrap();
-        match map.get(key) {
+        match map.get(&key) {
             Some(inst)
                 if inst.identity() == (service, service_id, account, account_name, no_cost) =>
             {
@@ -71,12 +82,12 @@ impl StatsRegistry {
             Some(_) => {
                 // 身份变了：换新实例（定价/月累计缓存随之重建，代价可忽略）
                 let fresh = build();
-                map.insert(key.to_string(), fresh.clone());
+                map.insert(key, fresh.clone());
                 fresh
             }
             None => {
                 let fresh = build();
-                map.insert(key.to_string(), fresh.clone());
+                map.insert(key, fresh.clone());
                 fresh
             }
         }
