@@ -217,6 +217,7 @@ pub fn account_direct_service(acct: &Account, top_auth_token: &str) -> Service {
         mode_override: None,
         extra_upstream_headers: Vec::new(),
         via_entry: false,
+        entry: None,
         kind: ServiceKind::Upstream,
         members: Vec::new(),
         providers: Vec::new(),
@@ -751,6 +752,7 @@ pub async fn build_entry_app(
         engine.clone(),
         engine.entry_cli_members.clone(),
         port,
+        (entry_svc.id.clone(), entry_svc.name.clone()),
     ))
 }
 
@@ -1231,6 +1233,9 @@ pub struct EntryApp {
     inner: RwLock<Arc<EntryState>>,
     reload: Option<ReloadCtx>,
     port: u16,
+    /// 入口身份（服务 id + 显示名）：统计落 entry 维度、日志与响应标注用。
+    /// 重载时按磁盘上的入口服务刷新（id 稳定，名称可改）。
+    identity: RwLock<(String, String)>,
 }
 
 struct ReloadCtx {
@@ -1247,27 +1252,40 @@ impl EntryApp {
             inner: RwLock::new(es),
             reload: None,
             port: 0,
+            identity: RwLock::new((String::new(), String::new())),
         })
     }
 
-    /// 可热重载的入口（`serve_entry` 使用）。
+    /// 可热重载的入口（由入口服务装配时使用）。
+    ///
+    /// `identity` = 入口服务的 (id, 显示名)，随请求写入统计的入口维度。
     pub fn new(
         es: Arc<EntryState>,
         engine: Arc<EngineState>,
         accounts: Vec<String>,
         port: u16,
+        identity: (String, String),
     ) -> Arc<Self> {
         let port = if port > 0 { port } else { DEFAULT_ENTRY_PORT };
         Arc::new(Self {
             inner: RwLock::new(es),
             reload: Some(ReloadCtx { engine, accounts }),
             port,
+            identity: RwLock::new(identity),
         })
     }
 
     /// 当前名字表（每请求取一次；重载期间的请求仍走旧表，天然无锁竞争）。
     pub fn state(&self) -> Arc<EntryState> {
         self.inner.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// 入口身份 (id, 显示名)；未命名时 id 兜底。
+    pub fn identity(&self) -> (String, String) {
+        self.identity
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// 按磁盘上的最新 config.json 重建服务状态与名字表并原子切换。
@@ -1292,6 +1310,10 @@ impl EntryApp {
         };
         if entry_cfg.accounts.is_empty() && !ctx.accounts.is_empty() {
             entry_cfg.accounts = ctx.accounts.clone();
+        }
+        if let Some(svc) = &entry_svc {
+            *self.identity.write().unwrap_or_else(|e| e.into_inner()) =
+                (svc.id.clone(), svc.name.clone());
         }
         if entry_cfg.port != self.port {
             tracing::warn!(
@@ -1508,8 +1530,15 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Respons
         Ok(s) => s,
         Err(e) => return entry_error(e),
     };
-    // 入站标记：统计记 via=entry，聚合概览只计入口流量（与独立端口直连区分）
+    // 入站标记：统计同时记入口维度（entry / entry_id / 原始请求名）与老口径 via，
+    // 独立端口直连的记录两者皆无。
     adapted.via_entry = true;
+    let (entry_id, entry_name) = app.identity();
+    adapted.entry = Some(o2a_config::EntryRef {
+        id: entry_id,
+        name: entry_name,
+        requested_model: model.trim().to_string(),
+    });
     if passthrough {
         // 该名字靠 entry.models 声明放行、不在服务自己的对外名里：清掉转发副本的 models，
         // 免得被服务层白名单二次拦下（别名映射与协议适配照旧生效）。

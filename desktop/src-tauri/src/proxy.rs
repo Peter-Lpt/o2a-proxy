@@ -660,7 +660,11 @@ pub fn entry_service_id(state: &AppState) -> String {
 ///
 /// 参与账号由配置的 `entry.accounts`（编译为服务的 members）决定；
 /// 这里不传 `--entry-accounts`，避免把"全部账号参与"固化成启动那一刻的快照。
-fn entry_command_args(entry_id: &str, config: &std::path::Path, auth: &std::path::Path) -> Vec<String> {
+fn entry_command_args(
+    entry_id: &str,
+    config: &std::path::Path,
+    auth: &std::path::Path,
+) -> Vec<String> {
     vec![
         "--service".to_string(),
         entry_id.to_string(),

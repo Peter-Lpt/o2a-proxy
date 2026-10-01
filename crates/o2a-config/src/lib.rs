@@ -22,7 +22,7 @@ pub use load::{
 };
 pub use model::{
     entry_placeholder_account, normalize_pricing_value, Account, AccountKind, ClientKind,
-    DispatchMode, ModelPolicy, ModelsMap, OpenaiApi, PricingMode, Service, ServiceKind,
+    DispatchMode, EntryRef, ModelPolicy, ModelsMap, OpenaiApi, PricingMode, Service, ServiceKind,
     ThinkingMode, UpstreamApi,
 };
 pub use paths::{

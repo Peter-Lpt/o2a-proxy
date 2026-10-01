@@ -63,6 +63,7 @@ fn svc(
         mode_override: None,
         extra_upstream_headers: Vec::new(),
         via_entry: false,
+        entry: None,
         kind: ServiceKind::Upstream,
         members: Vec::new(),
         providers: Vec::new(),
@@ -999,7 +1000,13 @@ async fn hot_reload_rebuilds_name_table_from_disk() {
         .map(|s| Arc::new(ServiceState::new(s, None)))
         .collect();
     let es = Arc::new(EntryState::build(states, &Default::default()));
-    let app = crate::entry::EntryApp::new(es, Arc::new(engine), vec![], 0);
+    let app = crate::entry::EntryApp::new(
+        es,
+        Arc::new(engine),
+        vec![],
+        0,
+        (o2a_config::ENTRY_SERVICE_ID.to_string(), "聚合".to_string()),
+    );
     assert!(app.state().candidates.contains(&"alpha".to_string()));
 
     write(&["alpha", "beta"]);

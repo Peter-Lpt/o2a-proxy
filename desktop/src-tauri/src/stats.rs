@@ -448,10 +448,17 @@ fn read_records(
             let output = rec["output_tokens"].as_i64().unwrap_or(0);
             let account = rec["account"].as_str().unwrap_or("").to_string();
             let ts = rec["timestamp"].as_str().unwrap_or("").to_string();
-            let no_cost = rec["service"]
-                .as_str()
-                .map(|s| no_cost_services.contains(s))
-                .unwrap_or(false);
+            // 计价口径：记录里的快照优先（账号直达等合成单元不在 services[] 里，
+            // 只按服务名判定会把订阅制账号的费用按量重算），缺失时回退旧口径。
+            let no_cost = rec
+                .get("no_cost")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| {
+                    rec["service"]
+                        .as_str()
+                        .map(|s| no_cost_services.contains(s))
+                        .unwrap_or(false)
+                });
             let cum = month_cum
                 .filter(|m| date_str.len() >= 7 && &date_str[..7] == &m.month)
                 .map(|m| m.entries_before(&account, &ts))
@@ -529,6 +536,120 @@ fn matches_service(rec: &Value, service: &str, service_id: &str, primary: &str) 
         Some(s) => s == service,
         None => service == primary,
     }
+}
+
+/// 入口（聚合）身份（id, 显示名）：`services[]` 里 `kind=entry` 的优先（用户可自定义 id），
+/// 否则用顶层 `entry` 块在加载期编译出的固定 id；没有入口配置时为 None。
+fn load_entry_identity(dir: &Path) -> Option<(String, String)> {
+    let p = find_up(dir, "config.json");
+    let cfg = read_json(&p)?;
+    let explicit = cfg
+        .get("services")
+        .and_then(|v| v.as_array())
+        .and_then(|list| {
+            list.iter()
+                .find(|s| s.get("kind").and_then(|k| k.as_str()) == Some("entry"))
+        });
+    if let Some(svc) = explicit {
+        let id = svc
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(o2a_config::ENTRY_SERVICE_ID)
+            .to_string();
+        let name = svc
+            .get("comment")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("聚合")
+            .to_string();
+        return Some((id, name));
+    }
+    let entry = cfg.get("entry")?;
+    let name = entry
+        .get("comment")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("聚合")
+        .to_string();
+    Some((o2a_config::ENTRY_SERVICE_ID.to_string(), name))
+}
+
+/// 记录是否属于该入口：新记录带入口维度（entry_id / entry），老记录只有 via。
+fn record_matches_entry(rec: &Value, entry: &(String, String)) -> bool {
+    if let Some(rid) = rec
+        .get("entry_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        return rid == entry.0;
+    }
+    if let Some(rname) = rec
+        .get("entry")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        return rname == entry.1;
+    }
+    rec.get("via").and_then(|v| v.as_str()) == Some("entry")
+}
+
+/// 把"查询目标就是入口"归一成入口维度过滤：清空服务选择、把 via 标记为 entry。
+/// 这样聚合可以像普通服务一样被选中查询，而不必再靠"全量 + 二次过滤 + 合成行"。
+fn normalize_entry_selector(
+    dir: &Path,
+    service: &str,
+    service_id: &str,
+    via: &str,
+) -> (String, String, String) {
+    if via == "entry" {
+        return (service.to_string(), service_id.to_string(), via.to_string());
+    }
+    let Some((eid, ename)) = load_entry_identity(dir) else {
+        return (service.to_string(), service_id.to_string(), via.to_string());
+    };
+    let hit = (!service_id.is_empty() && service_id == eid)
+        || (!service.is_empty() && (service == ename || service == eid));
+    if hit {
+        (String::new(), String::new(), "entry".to_string())
+    } else {
+        (service.to_string(), service_id.to_string(), via.to_string())
+    }
+}
+
+/// 记录层范围判定：服务选择 + 入站维度（via / 入口维度）。
+fn record_in_scope(
+    rec: &Value,
+    service: &str,
+    service_id: &str,
+    primary: &str,
+    via: &str,
+    entry: &Option<(String, String)>,
+) -> bool {
+    if !matches_service(rec, service, service_id, primary) {
+        return false;
+    }
+    if via.is_empty() {
+        return true;
+    }
+    if rec.get("via").and_then(|v| v.as_str()) == Some(via) {
+        return true;
+    }
+    // 新记录可能只带入口维度（老记录只有 via）：命中同一入口即算入口流量
+    if via == "entry" {
+        return match entry {
+            Some(e) => record_matches_entry(rec, e),
+            None => rec
+                .get("entry_id")
+                .and_then(|v| v.as_str())
+                .map(|s| !s.is_empty())
+                .unwrap_or(false),
+        };
+    }
+    false
 }
 
 /// 模型过滤（空串 = 不过滤）。与 matches_service 一样作用于记录层，
@@ -797,6 +918,10 @@ pub fn get_stats(
     model: &str,
     via: &str,
 ) -> Result<Value, String> {
+    // 查询目标就是入口时归一成入口维度（清服务选择 + via=entry），
+    // 聚合于是可以像普通服务一样被查询，不再需要"全量 + 二次过滤"。
+    let (service_v, service_id_v, via_v) = normalize_entry_selector(dir, service, service_id, via);
+    let (service, service_id, via) = (service_v.as_str(), service_id_v.as_str(), via_v.as_str());
     let key = format!(
         "{}|{}|{}|{}|{}|{}|{}|{}|{}",
         dir.to_string_lossy(),
@@ -841,6 +966,8 @@ fn get_stats_impl(
     let pricing = load_pricing(dir);
     let aliases = load_account_aliases(dir);
     let (svc_total, no_cost_services) = load_services_pricing(dir);
+    // 入口身份：记录层判定"这条请求是否来自入口"用（老记录只有 via）。
+    let entry_identity = load_entry_identity(dir);
     let now = chrono::Local::now();
     let today = now.date_naive();
     let today_str = today.format("%Y-%m-%d").to_string();
@@ -904,9 +1031,8 @@ fn get_stats_impl(
             if in_month { Some(&month_cum) } else { None },
         )
         .into_iter()
-        .filter(|r| matches_service(r, service, service_id, primary))
-        // 入站过滤：聚合概览只统计经入口转发的请求（记录层 via=entry；空 = 不过滤）
-        .filter(|r| via.is_empty() || r.get("via").and_then(|v| v.as_str()) == Some(via))
+        // 服务选择 + 入站维度（via / 入口维度）统一判定；空 = 不过滤
+        .filter(|r| record_in_scope(r, service, service_id, primary, via, &entry_identity))
         {
             if in_cur_range {
                 if let Some(m) = r.get("model").and_then(|v| v.as_str()) {
@@ -1245,6 +1371,10 @@ fn get_live_impl(
     let (_svc_total, no_cost_services) = load_services_pricing(dir);
     let today_str = chrono::Local::now().format("%Y-%m-%d").to_string();
     let month_cum = build_month_cum(dir, &today_str[..7]);
+    // 选中入口时按入口维度过滤（在截断之前，避免稀疏流量被挤出最近若干条）
+    let (service_v, service_id_v, via_v) = normalize_entry_selector(dir, service, service_id, "");
+    let (service, service_id) = (service_v.as_str(), service_id_v.as_str());
+    let entry_identity = load_entry_identity(dir);
     // 按完整时间戳降序取最近 80 条：时间戳是 0 填充 ISO 字符串，字典序即时间序，
     // 不依赖 jsonl 行顺序（写进程时钟抖动/交错时依然严格按时间排序）；
     // 再按 timestamp 的日期段过滤：当天文件里可能残留跨天写入的旧时间戳记录
@@ -1263,7 +1393,7 @@ fn get_live_impl(
             .as_str()
             .unwrap_or("")
             .starts_with(&today_str)
-            && matches_service(r, service, service_id, primary)
+            && record_in_scope(r, service, service_id, primary, &via_v, &entry_identity)
     })
     .collect();
     records.sort_by(|a, b| {
@@ -1307,6 +1437,10 @@ pub fn get_daily(
     let pricing = load_pricing(dir);
     let aliases = load_account_aliases(dir);
     let (_svc_total, no_cost_services) = load_services_pricing(dir);
+    // 选中入口时只统计该入口转发的请求（日历与其余卡片同口径）
+    let (service_v, service_id_v, via_v) = normalize_entry_selector(dir, service, service_id, "");
+    let (service, service_id) = (service_v.as_str(), service_id_v.as_str());
+    let entry_identity = load_entry_identity(dir);
     let s = NaiveDate::parse_from_str(start, "%Y-%m-%d")
         .unwrap_or_else(|_| chrono::Local::now().date_naive());
     let e = NaiveDate::parse_from_str(end, "%Y-%m-%d").unwrap_or(s);
@@ -1333,7 +1467,7 @@ pub fn get_daily(
         let mut tokens = 0i64;
         for r in recs
             .iter()
-            .filter(|r| matches_service(r, service, service_id, primary))
+            .filter(|r| record_in_scope(r, service, service_id, primary, &via_v, &entry_identity))
         {
             req += 1;
             cost += r["cost"].as_f64().unwrap_or(0.0);
@@ -2125,6 +2259,142 @@ mod tests {
         .unwrap();
         assert_eq!(entry["current"]["requests"], 1);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 聚合像普通服务一样被查询：选中入口（显示名或稳定 id）时只统计入口转发的请求，
+    /// 老记录（只有 via）与新记录（带 entry_id）都算入口流量。
+    #[test]
+    fn entry_selector_scopes_to_entry_records() {
+        let dir = std::env::temp_dir().join(format!("o2a_entry_scope_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("cache_stats")).unwrap();
+        let now = chrono::Local::now();
+        let date = now.format("%Y-%m-%d").to_string();
+        let hour = now.format("%H").to_string();
+        let base = |minute: &str| {
+            json!({
+                "timestamp": format!("{date}T{hour}:{minute}:00"),
+                "service": "oc",
+                "service_id": "svc-x",
+                "account": "acc-1",
+                "model": "m1",
+                "input_tokens": 10,
+                "output_tokens": 1,
+                "cost": 0.0,
+            })
+        };
+        let with = |extra: Value| {
+            let mut v = base("10");
+            for (k, val) in extra.as_object().unwrap() {
+                v[k] = val.clone();
+            }
+            format!("{}\n", serde_json::to_string(&v).unwrap())
+        };
+        let mut jsonl = String::new();
+        jsonl.push_str(&with(json!({
+            "entry": "聚合", "entry_id": "svc-entry", "via": "entry", "requested_model": "acc-1/m1",
+        })));
+        jsonl.push_str(&with(json!({"via": "entry"}))); // 老记录：只有 via
+        jsonl.push_str(&with(json!({}))); // 直连
+        fs::write(dir.join("cache_stats").join(format!("{date}.jsonl")), jsonl).unwrap();
+        fs::write(
+            dir.join("config.json"),
+            json!({
+                "cache_stats_dir": "cache_stats",
+                "entry": {"enabled": true, "port": 11010},
+                "services": [{"id": "svc-x", "comment": "oc", "account": "acc-1",
+                              "listen_address": 11011, "model": "m1"}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let stats = dir.join("cache_stats");
+
+        // 入口显示名
+        let by_name = get_stats(&stats, "聚合", "", "聚合", "today", None, None, "", "").unwrap();
+        assert_eq!(
+            by_name["rangeAgg"]["requests"], 2,
+            "入口显示名应只选中入口流量"
+        );
+        // 入口稳定 id
+        let by_id = get_stats(&stats, "", "svc-entry", "", "today", None, None, "", "").unwrap();
+        assert_eq!(by_id["rangeAgg"]["requests"], 2, "入口 id 与显示名等价");
+        // 服务自身（不带入站过滤）仍包含全部三条
+        let by_svc = get_stats(&stats, "oc", "svc-x", "oc", "today", None, None, "", "").unwrap();
+        assert_eq!(by_svc["rangeAgg"]["requests"], 3);
+        // 老口径：空服务 + via=entry
+        let legacy = get_stats(&stats, "", "", "", "today", None, None, "", "entry").unwrap();
+        assert_eq!(legacy["rangeAgg"]["requests"], 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 计价口径以记录里的快照为准：订阅制账号（合成转发单元不在 services[] 里）
+    /// 不会被按 token 重算费用。
+    #[test]
+    fn cost_prefers_record_no_cost_snapshot() {
+        let dir = std::env::temp_dir().join(format!("o2a_entry_nocost_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("cache_stats")).unwrap();
+        fs::write(
+            dir.join("pricing.json"),
+            json!({"deepseek": {"models": {"deepseek-v4-flash": {"tiers": [{"input": 1, "output": 2}]}}}})
+                .to_string(),
+        )
+        .unwrap();
+        // 服务列表里没有这个转发单元的名字：只能靠记录快照识别订阅制
+        fs::write(
+            dir.join("config.json"),
+            json!({
+                "cache_stats_dir": "cache_stats",
+                "services": [{"id": "svc-1", "comment": "paid", "account": "acc-1",
+                              "listen_address": 11011, "model": "deepseek-v4-flash"}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let now = chrono::Local::now();
+        let date = now.format("%Y-%m-%d").to_string();
+        let hour = now.format("%H").to_string();
+        let rec = |name: &str, no_cost: bool| {
+            let mut v = json!({
+                "timestamp": format!("{date}T{hour}:00:00"),
+                "service": name,
+                "account": "acc-2",
+                "account_name": "oc-go",
+                "model": "deepseek-v4-flash",
+                "input_tokens": 1_000_000,
+                "output_tokens": 0,
+                "cost": 0.0,
+            });
+            if no_cost {
+                v["no_cost"] = json!(true);
+            }
+            format!("{}\n", serde_json::to_string(&v).unwrap())
+        };
+        let mut jsonl = rec("oc-go", true); // 订阅制：快照说 0 元
+        jsonl.push_str(&rec("oc-go-paid", false)); // 按量：正常重算
+        fs::write(dir.join("cache_stats").join(format!("{date}.jsonl")), jsonl).unwrap();
+
+        let out = get_stats(
+            &dir.join("cache_stats"),
+            "",
+            "",
+            "",
+            "today",
+            None,
+            None,
+            "",
+            "",
+        )
+        .unwrap();
+        // 两条记录合计：订阅制 0 元 + 按量 1 元/百万 input
+        assert_eq!(out["rangeAgg"]["requests"], 2);
+        assert!(
+            (out["rangeAgg"]["cost"].as_f64().unwrap() - 1.0).abs() < 1e-9,
+            "订阅制记录应保持 0 元，实际 {}",
+            out["rangeAgg"]["cost"]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

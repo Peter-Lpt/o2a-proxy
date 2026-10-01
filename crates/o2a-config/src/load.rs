@@ -919,6 +919,7 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
                 mode_override: None,
                 extra_upstream_headers: Vec::new(),
                 via_entry: false,
+                entry: None,
             });
         }
     }
@@ -974,6 +975,7 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
                 mode_override: None,
                 extra_upstream_headers: Vec::new(),
                 via_entry: false,
+                entry: None,
                 kind: ServiceKind::Upstream,
                 members: Vec::new(),
                 providers: Vec::new(),
@@ -1067,6 +1069,7 @@ pub fn entry_service_from_block(config: &Value) -> Option<Service> {
         mode_override: None,
         extra_upstream_headers: Vec::new(),
         via_entry: false,
+        entry: None,
         members,
         providers,
     })

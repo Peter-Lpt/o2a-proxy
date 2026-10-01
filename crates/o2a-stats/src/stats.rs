@@ -398,6 +398,10 @@ impl CacheStats {
         rec.insert("timestamp".into(), json!(ts));
         rec.insert("service".into(), json!(self.cfg.service));
         rec.insert("account".into(), json!(self.cfg.account));
+        // 账号显示名快照：账号改名/删除后历史记录仍可读（读端优先采信快照）。
+        if !self.cfg.account_name.is_empty() {
+            rec.insert("account_name".into(), json!(self.cfg.account_name));
+        }
         rec.insert("model".into(), json!(model));
         rec.insert(
             "status".into(),
@@ -419,6 +423,10 @@ impl CacheStats {
         if !self.cfg.service_id.is_empty() {
             rec.insert("service_id".into(), json!(self.cfg.service_id));
         }
+        // 计价口径快照：订阅制/免费不记价，读端据此重算（老记录无此字段 = 按量）。
+        if self.cfg.no_cost {
+            rec.insert("no_cost".into(), json!(true));
+        }
         if batch {
             rec.insert("batch".into(), json!(true));
         }
@@ -436,13 +444,16 @@ impl CacheStats {
                     rec.insert(key.into(), json!(py_round(v, 2)));
                 }
             }
-            // 入口入站标记（统一入口转发 vs 独立端口直连），透传字符串型 meta
-            if let Some(via) = meta
-                .get("via")
-                .and_then(|x| x.as_str())
-                .filter(|s| !s.is_empty())
-            {
-                rec.insert("via".into(), json!(via));
+            // 字符串型 meta 原样透传：入口维度（via / entry / entry_id /
+            // requested_model）与转发单元种类（member_kind）。
+            for key in ["via", "entry", "entry_id", "requested_model", "member_kind"] {
+                if let Some(v) = meta
+                    .get(key)
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    rec.insert(key.into(), json!(v));
+                }
             }
         }
         Value::Object(rec)

@@ -63,6 +63,29 @@ impl StatsSink for O2aStatsSink {
         if svc.via_entry {
             meta_obj.insert("via".into(), json!("entry"));
         }
+        // 入口维度：老记录只有 via，新记录再带上入口身份与客户端原始请求名。
+        if let Some(e) = &svc.entry {
+            if !e.name.is_empty() {
+                meta_obj.insert("entry".into(), json!(e.name));
+            }
+            if !e.id.is_empty() {
+                meta_obj.insert("entry_id".into(), json!(e.id));
+            }
+            if !e.requested_model.is_empty() {
+                meta_obj.insert("requested_model".into(), json!(e.requested_model));
+            }
+        }
+        // 转发单元种类：入口为"没有非钉选服务"的账号合成的直达服务用固定 id 前缀标识。
+        meta_obj.insert(
+            "member_kind".into(),
+            json!(
+                if svc.id.starts_with(crate::entry::ACCOUNT_DIRECT_ID_PREFIX) {
+                    "account"
+                } else {
+                    "service"
+                }
+            ),
+        );
         if let Some(d) = meta.duration_ms {
             meta_obj.insert("duration_ms".into(), json!(d));
         }
@@ -141,6 +164,7 @@ mod tests {
             mode_override: None,
             extra_upstream_headers: Vec::new(),
             via_entry,
+            entry: None,
         }
     }
 
@@ -166,5 +190,58 @@ mod tests {
             1,
             "只有入口转发的记录带 via: {text}"
         );
+    }
+
+    /// 入口维度落盘：入口身份、客户端原始请求名、转发单元种类与账号名快照。
+    #[test]
+    fn entry_identity_and_member_kind_persist() {
+        let _env = crate::m5_quota::tests::env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let sink = O2aStatsSink {
+            registry: Arc::new(StatsRegistry::new(dir.path().to_path_buf(), 30, None)),
+        };
+        let usage = json!({"input_tokens": 1, "output_tokens": 1});
+
+        let mut adapted = svc(false);
+        adapted.via_entry = true;
+        adapted.entry = Some(o2a_config::EntryRef {
+            id: "svc-entry".to_string(),
+            name: "聚合".to_string(),
+            requested_model: "acc-1/m-up".to_string(),
+        });
+        sink.record(&adapted, "m-up", &usage, None, StatsMeta::default());
+
+        // 账号直达：id 带入口合成前缀 → member_kind=account
+        let mut direct = svc(false);
+        direct.id = format!("{}acc-1", crate::entry::ACCOUNT_DIRECT_ID_PREFIX);
+        direct.entry = Some(o2a_config::EntryRef {
+            id: "svc-entry".to_string(),
+            name: "聚合".to_string(),
+            requested_model: "m-up".to_string(),
+        });
+        sink.record(&direct, "m-up", &usage, None, StatsMeta::default());
+
+        let mut text = String::new();
+        for f in fs::read_dir(dir.path()).unwrap().flatten() {
+            text.push_str(&fs::read_to_string(f.path()).unwrap_or_default());
+        }
+        assert!(text.contains("\"entry\":\"聚合\""), "{text}");
+        assert!(text.contains("\"entry_id\":\"svc-entry\""), "{text}");
+        assert!(
+            text.contains("\"requested_model\":\"acc-1/m-up\""),
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("\"member_kind\":\"service\"").count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("\"member_kind\":\"account\"").count(),
+            1,
+            "{text}"
+        );
+        // 账号名快照随记录落盘（账号改名/删除后仍可读）
+        assert!(text.contains("\"account_name\":\"账号A\""), "{text}");
     }
 }
