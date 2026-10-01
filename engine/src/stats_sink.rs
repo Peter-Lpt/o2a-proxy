@@ -107,6 +107,9 @@ mod tests {
         Service {
             id: "svc-1".into(),
             name: "svc1".into(),
+            kind: o2a_config::ServiceKind::Upstream,
+            members: Vec::new(),
+            providers: Vec::new(),
             account: Account {
                 id: "acc-1".into(),
                 name: "账号A".into(),

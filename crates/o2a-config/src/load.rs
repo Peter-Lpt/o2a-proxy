@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 use crate::model::{
-    coerce_int, normalize_pricing_value, truthy, Account, ClientKind, ModelPolicy, ModelsMap,
-    OpenaiApi, PricingMode, Service, ThinkingMode, UpstreamApi,
+    coerce_int, entry_placeholder_account, normalize_pricing_value, truthy, Account, ClientKind,
+    ModelPolicy, ModelsMap, OpenaiApi, PricingMode, Service, ServiceKind, ThinkingMode,
+    UpstreamApi,
 };
 use crate::paths::{normalize_openai_url, resolve_auth_path, resolve_config_path};
 
@@ -358,6 +359,10 @@ pub fn resolve_retry_settings(config: &Value) -> RetrySettings {
 /// 统一入口缺省监听端口（handover §0：http://127.0.0.1:11010）。
 pub const DEFAULT_ENTRY_PORT: u16 = 11010;
 
+/// 统一入口（聚合）作为一条服务参与装载时的稳定 id：
+/// 顶层 `entry` 块没有自己的 id，固定值保证改名/重启后统计与热重载仍能对上。
+pub const ENTRY_SERVICE_ID: &str = "svc-entry";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntrySettings {
     /// 入口监听端口（缺省 11010）。
@@ -400,6 +405,25 @@ impl Default for EntrySettings {
             models: Vec::new(),
             model: String::new(),
             override_model: false,
+        }
+    }
+}
+
+impl EntrySettings {
+    /// 由入口服务（`kind: "entry"`）反推入口设置：服务是唯一事实来源，
+    /// 顶层 `entry` 块只在加载期被编译成这条服务。
+    pub fn from_service(svc: &Service) -> Self {
+        Self {
+            port: u16::try_from(svc.port)
+                .ok()
+                .filter(|p| *p > 0)
+                .unwrap_or(DEFAULT_ENTRY_PORT),
+            auth_token: svc.auth_token.clone(),
+            providers: svc.providers.clone(),
+            accounts: svc.members.clone(),
+            models: svc.models.clone(),
+            model: svc.model.clone(),
+            override_model: svc.override_model,
         }
     }
 }
@@ -629,9 +653,13 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
                 .and_then(Value::as_str)
                 .unwrap_or("（未命名）")
                 .to_string();
+            // 服务种类：`kind: "entry"` = 统一入口（聚合），其余为普通上游服务。
+            let kind = ServiceKind::parse(svc.get("kind").and_then(Value::as_str));
 
             let acc_id = svc.get("account").and_then(Value::as_str).unwrap_or("");
             let account = match accounts.get(acc_id) {
+                // 入口不引用账号：凭证来自参与账号，占位账号只为与普通服务共用同一个结构。
+                _ if kind.is_entry() => entry_placeholder_account(&svc_name_for_warn),
                 Some(a) => a.clone(),
                 None => {
                     // 自动迁移：旧格式（services 内嵌 url/key）或引用缺失时按服务生成账号
@@ -789,6 +817,28 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
                 })
                 .unwrap_or_default();
 
+            // 入口（聚合）专属：参与账号与跨账号重名收窄。
+            let members = svc
+                .get("members")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(value_to_string)
+                        .filter(|s| !s.trim().is_empty())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let providers = svc
+                .get("providers")
+                .and_then(Value::as_object)
+                .map(|obj| {
+                    obj.iter()
+                        .filter(|(_, v)| !value_to_string(v).trim().is_empty())
+                        .map(|(k, v)| (k.clone(), value_to_string(v)))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+
             let name = svc
                 .get("comment")
                 .and_then(Value::as_str)
@@ -803,12 +853,19 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
                 });
 
             services.push(Service {
-                id: svc
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string(),
+                id: {
+                    let raw = svc.get("id").and_then(Value::as_str).unwrap_or("").trim();
+                    if !raw.is_empty() {
+                        raw.to_string()
+                    } else if kind.is_entry() {
+                        ENTRY_SERVICE_ID.to_string()
+                    } else {
+                        String::new()
+                    }
+                },
+                kind,
+                members,
+                providers,
                 enabled: parse_service_enabled(svc.get("enabled")),
                 autostart: svc
                     .get("autostart")
@@ -820,8 +877,21 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
                 name,
                 port: svc
                     .get("listen_address")
-                    .map(|v| coerce_int(v, 8317))
-                    .unwrap_or(8317),
+                    .map(|v| {
+                        coerce_int(
+                            v,
+                            if kind.is_entry() {
+                                DEFAULT_ENTRY_PORT as i64
+                            } else {
+                                8317
+                            },
+                        )
+                    })
+                    .unwrap_or(if kind.is_entry() {
+                        DEFAULT_ENTRY_PORT as i64
+                    } else {
+                        8317
+                    }),
                 host: svc
                     .get("listen_host")
                     .and_then(Value::as_str)
@@ -830,9 +900,12 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
                 model: svc
                     .get("model")
                     .and_then(Value::as_str)
-                    .unwrap_or("qwen-plus")
+                    .unwrap_or(if kind.is_entry() { "" } else { "qwen-plus" })
                     .to_string(),
-                override_model: svc.get("override_model").map(truthy).unwrap_or(true),
+                override_model: svc
+                    .get("override_model")
+                    .map(truthy)
+                    .unwrap_or(!kind.is_entry()),
                 max_tokens,
                 api,
                 upstream_api,
@@ -901,10 +974,102 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
                 mode_override: None,
                 extra_upstream_headers: Vec::new(),
                 via_entry: false,
+                kind: ServiceKind::Upstream,
+                members: Vec::new(),
+                providers: Vec::new(),
             });
         }
     }
+
+    // 顶层 `entry` 块 → 一条 kind=entry 的服务：老配置零改动即可让入口走服务装载路径。
+    // `services[]` 里已经有入口时以它为准，不重复合成。
+    if !services.iter().any(|s| s.is_entry()) {
+        if let Some(entry_svc) = entry_service_from_block(&config) {
+            services.push(entry_svc);
+        }
+    }
     services
+}
+
+/// 从顶层 `entry` 块合成入口服务（旧格式兼容入口）。
+///
+/// 字段映射与 [`resolve_entry_settings`] 同口径：
+/// `accounts`→members、`listen`→autostart、`enabled` 缺省 false（与桌面端 `entry_enabled` 一致）。
+pub fn entry_service_from_block(config: &Value) -> Option<Service> {
+    let e = config.get("entry")?.as_object()?;
+    let name = e
+        .get("comment")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("聚合")
+        .to_string();
+    let port = e
+        .get("port")
+        .map(|v| coerce_int(v, DEFAULT_ENTRY_PORT as i64))
+        .filter(|p| *p > 0 && u16::try_from(*p).is_ok())
+        .unwrap_or(DEFAULT_ENTRY_PORT as i64);
+    // 入口缺省不启动（与桌面端 entry_enabled 同口径）；`listen` = 随应用自动监听。
+    let enabled = e.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+    let autostart = e.get("listen").and_then(Value::as_bool).unwrap_or(true);
+    let auth_token = e
+        .get("auth_token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let members = string_list(e.get("accounts"));
+    let models = string_list(e.get("models"));
+    let model = e
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let override_model = e
+        .get("override_model")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let providers: Vec<(String, String)> = e
+        .get("providers")
+        .and_then(Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .map(|(k, v)| (k.trim().to_string(), value_to_string(v).trim().to_string()))
+                .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(Service {
+        id: ENTRY_SERVICE_ID.to_string(),
+        name: name.clone(),
+        kind: ServiceKind::Entry,
+        account: entry_placeholder_account(&name),
+        client: ClientKind::Auto,
+        host: "127.0.0.1".to_string(),
+        port,
+        model,
+        override_model,
+        max_tokens: 4096,
+        api: None,
+        upstream_api: UpstreamApi::OpenaiCompletions,
+        thinking_mode: ThinkingMode::Auto,
+        pricing_mode: PricingMode::Token,
+        pricing_extra: None,
+        pricing_raw: Value::String(String::new()),
+        auth_token,
+        enabled,
+        autostart,
+        models,
+        models_map: ModelsMap::default(),
+        model_policy: ModelPolicy::Clamp,
+        mode_override: None,
+        extra_upstream_headers: Vec::new(),
+        via_entry: false,
+        members,
+        providers,
+    })
 }
 
 fn value_to_string(v: &Value) -> String {
@@ -1010,5 +1175,74 @@ mod tests {
     fn load_auth_missing_file_is_empty() {
         let auth = load_auth_from(Path::new("/nonexistent/auth.json"));
         assert!(auth.is_empty());
+    }
+
+    /// 顶层 `entry` 块 → 一条 kind=entry 的服务：字段映射与设置解析同口径。
+    #[test]
+    fn entry_block_compiles_into_entry_service() {
+        let cfg: Value = serde_json::json!({
+            "entry": {
+                "enabled": true,
+                "listen": false,
+                "port": 19100,
+                "auth_token": " tok ",
+                "accounts": ["acc-1", " acc-2 ", ""],
+                "models": ["m1", "m2", "m1"],
+                "model": "m2",
+                "override_model": false,
+                "providers": {"m1": "acc-1", "bad": ""},
+            }
+        });
+        let svc = entry_service_from_block(&cfg).expect("entry 块应编译出服务");
+        assert_eq!(svc.id, ENTRY_SERVICE_ID);
+        assert_eq!(svc.kind, ServiceKind::Entry);
+        assert!(svc.is_entry());
+        assert_eq!(svc.name, "聚合");
+        assert_eq!(svc.port, 19100);
+        assert_eq!(svc.host, "127.0.0.1");
+        assert_eq!(svc.auth_token, "tok");
+        assert_eq!(svc.members, vec!["acc-1", "acc-2"]);
+        assert_eq!(svc.models, vec!["m1", "m2"]);
+        assert_eq!(svc.model, "m2");
+        assert!(!svc.override_model);
+        assert_eq!(svc.providers, vec![("m1".to_string(), "acc-1".to_string())]);
+        // `listen: false` = 不随应用自动监听；enabled 显式为 true
+        assert!(svc.enabled);
+        assert!(!svc.autostart);
+        // 占位账号：结构要求，不参与计价与额度
+        assert_eq!(svc.account.id, "entry");
+        assert!(!svc.account.valid());
+
+        // 反向：入口设置的默认值与服务字段一致（enabled 缺省不启动）
+        let bare: Value = serde_json::json!({"entry": {}});
+        let svc = entry_service_from_block(&bare).unwrap();
+        assert!(!svc.enabled, "entry 块缺省不启动");
+        assert!(svc.autostart, "listen 缺省 = 随应用监听");
+        assert_eq!(svc.port, DEFAULT_ENTRY_PORT as i64);
+        assert!(svc.members.is_empty());
+        assert!(svc.models.is_empty());
+        assert_eq!(svc.name, "聚合");
+        // 无 entry 块 → 不合成入口服务（老配置一字不变）
+        assert!(entry_service_from_block(&serde_json::json!({"services": []})).is_none());
+    }
+
+    /// 服务字段 → 入口设置往返一致：服务是唯一事实来源。
+    #[test]
+    fn entry_settings_round_trip_from_service() {
+        let cfg: Value = serde_json::json!({
+            "entry": {
+                "port": 19101,
+                "auth_token": "tok",
+                "accounts": ["acc-2"],
+                "models": ["m1"],
+                "model": "m1",
+                "override_model": true,
+                "providers": {"m1": "acc-2"},
+            }
+        });
+        let svc = entry_service_from_block(&cfg).unwrap();
+        let parsed = resolve_entry_settings(&cfg);
+        let from_svc = EntrySettings::from_service(&svc);
+        assert_eq!(from_svc, parsed, "两条解析路径必须给出同一份设置");
     }
 }

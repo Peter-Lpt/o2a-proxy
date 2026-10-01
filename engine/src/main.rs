@@ -188,7 +188,7 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
     let run = if args.entry {
-        run_engine_entry(selected, args.entry_port, args.entry_accounts, args.parent)
+        run_engine_entry(args.entry_port, args.entry_accounts, args.parent)
     } else {
         run_engine(selected, args.service, args.parent)
     };
@@ -212,104 +212,49 @@ fn run_engine(
     rt.block_on(serve_all(services, filter, parent))
 }
 
-/// 统一入口模式：不绑定独立端口，只开一个入口监听（§4.1 目标形态）。
-fn run_engine_entry(
-    services: Vec<Service>,
-    port: u16,
-    accounts: Vec<String>,
-    parent: Option<i32>,
-) -> anyhow::Result<()> {
+/// 统一入口模式：入口本身也是一条服务，这里只负责把命令行参数并进它的字段，
+/// 随后走与普通服务完全相同的启动/状态/关闭路径。
+fn run_engine_entry(port: u16, accounts: Vec<String>, parent: Option<i32>) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(serve_entry(services, port, accounts, parent))
+    rt.block_on(serve_entry(port, accounts, parent))
 }
 
 async fn serve_entry(
-    services: Vec<Service>,
     port: u16,
     accounts: Vec<String>,
     parent_arg: Option<i32>,
 ) -> anyhow::Result<()> {
-    let state = Arc::new(EngineState::new(o2a_config::resolve_config_path(), None)?);
-    // 顶层 entry 块：端口（CLI > config > 11010）/ 凭证覆盖 / 重名提供方指定
-    let cfg_raw: serde_json::Value = std::fs::read_to_string(&state.config_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(serde_json::json!({}));
-    let entry_cfg = o2a_config::resolve_entry_settings(&cfg_raw);
-    let port = if port > 0 { port } else { entry_cfg.port };
-    // 聚合单位 = 账号：config 的 entry.accounts 优先（桌面端勾选、热重载即时生效），
-    // 为空才回退启动参数 --entry-accounts（也空 = 全部账号）。
-    let accounts = if entry_cfg.accounts.is_empty() {
-        accounts
-    } else {
-        entry_cfg.accounts.clone()
-    };
-    let services = pick_by_accounts(services, &accounts);
-    // 参与账号（聚合单位 = 账号）：配置账号按同一口径过滤；没有服务的账号照样参与
-    let all_accounts = pick_accounts(o2a_config::load_accounts_at(&state.config_path), &accounts);
-    let top_token = cfg_raw
-        .get("auth_token")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    // 账号聚合的名字来源：各参与账号的上游 /models（启动即拉，失败回退服务发布名）
-    let upstream = entry::fetch_upstream_names(&all_accounts).await;
-    // 账号直达：没有非钉选服务的账号 → 用它的端点 + 密钥直接转发
-    let directs = entry::account_direct_services(&all_accounts, &services, &top_token);
-    let mut states = Vec::new();
-    for svc in services {
-        tracing::info!(
-            "入口装载: {} mode={} model={}",
-            svc.name,
-            svc.mode().as_str(),
-            svc.model
-        );
-        states.push(state.build_service_state(svc));
+    let mut engine = EngineState::new(o2a_config::resolve_config_path(), None)?;
+    // `--entry-accounts` 仅在配置未指定参与账号时作为兜底。
+    engine.entry_cli_members = accounts.clone();
+    let state = Arc::new(engine);
+    let mut entry_svc = o2a_config::load_config_at(&state.config_path)
+        .into_iter()
+        .find(|s| s.is_entry())
+        .ok_or_else(|| anyhow::anyhow!("config.json 缺少 entry 配置块，无法以入口模式启动"))?;
+    if port > 0 {
+        entry_svc.port = port as i64;
     }
-    for d in directs {
-        tracing::info!("入口装载(账号直达): {}", d.name);
-        states.push(state.build_service_state(d));
-    }
-    let es = Arc::new(entry::EntryState::build_with(
-        states,
-        all_accounts,
-        upstream,
-        &entry_cfg,
-    ));
-    // 重名检测提示（启用门禁在桌面端；引擎侧至少把歧义裸名打出来）
-    // 重名检测提示（启用门禁在桌面端；引擎侧至少把跨账号重名打出来）
-    for (name, accounts) in es.ambiguous_names() {
-        tracing::warn!(
-            "[重名检测] 裸名 '{name}' 由 {} 个账号提供（{}）；入口调用需用 账号名/{name}",
-            accounts.len(),
-            accounts.join(", ")
-        );
-    }
-    let listener = bind_listener_with_reuse("127.0.0.1", port)?;
+    // `--entry` 是显式启动：不受配置里的 enabled 开关影响（该开关是桌面端的自动启动门）。
+    entry_svc.enabled = true;
     tracing::info!(
-        "统一入口启动: http://127.0.0.1:{port} （{} 个服务，{} 个对外名）",
-        es.states.len(),
-        es.candidates.len()
+        "统一入口启动: http://{}:{} （{} 个服务装载中）",
+        entry_svc.host,
+        entry_svc.port,
+        entry_svc.members.len()
     );
+    let handle = state.start_service(entry_svc.clone()).await?;
+    state
+        .runners
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(entry_svc.id.clone(), handle);
     spawn_watchdog(parent_arg);
-    // 可热重载入口：POST /_reload 按磁盘上的最新 config.json 重建名字表（端口不变）
-    let app = entry::EntryApp::new(es, Arc::clone(&state), accounts, port);
-    let router = entry::build_router(app);
-    let (tx, mut rx) = tokio::sync::watch::channel(false);
-    let join = tokio::spawn(async move {
-        let _ = axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
-                let _ = rx.changed().await;
-            })
-            .await;
-    });
     tokio::signal::ctrl_c().await.ok();
     tracing::info!("收到中断信号，关闭统一入口");
-    let _ = tx.send(true);
-    let _ = tokio::time::timeout(Duration::from_secs(5), join).await;
+    state.shutdown_all().await;
     Ok(())
 }
 async fn serve_all(
@@ -317,19 +262,39 @@ async fn serve_all(
     filter: Option<String>,
     parent_arg: Option<i32>,
 ) -> anyhow::Result<()> {
+    // 未显式指定服务时（`o2a-engine` 裸跑）入口不随之启动：入口由 `--service <id>`
+    // 或桌面端单独拉起，避免与独立运行的入口进程抢同一个端口。
+    let explicit_filter = filter.is_some();
     let state = Arc::new(EngineState::new(o2a_config::resolve_config_path(), filter)?);
     let mut started: Vec<(String, state::RunnerHandle)> = Vec::new();
     for svc in services {
+        if svc.is_entry() && !explicit_filter {
+            tracing::info!(
+                "跳过统一入口 '{}'（未显式指定；用 --service {} 或桌面端「聚合」页启动）",
+                svc.name,
+                svc.id
+            );
+            continue;
+        }
         match state.start_service(svc.clone()).await {
             Ok(handle) => {
-                tracing::info!(
-                    "代理启动: http://{}:{} mode={} target={} model={}",
-                    svc.host,
-                    svc.port,
-                    svc.mode().as_str(),
-                    svc.target_url(),
-                    svc.model
-                );
+                if svc.is_entry() {
+                    tracing::info!(
+                        "统一入口启动: http://{}:{} 参与账号 {:?}",
+                        svc.host,
+                        svc.port,
+                        svc.members
+                    );
+                } else {
+                    tracing::info!(
+                        "代理启动: http://{}:{} mode={} target={} model={}",
+                        svc.host,
+                        svc.port,
+                        svc.mode().as_str(),
+                        svc.target_url(),
+                        svc.model
+                    );
+                }
                 if svc.auth_token.is_empty() {
                     tracing::warn!(
                         "[安全] 服务 {} 未配置 auth_token（services[].auth_token 与顶层均未配置），端口 {} 无接入鉴权（可在 config.json 中设置）",

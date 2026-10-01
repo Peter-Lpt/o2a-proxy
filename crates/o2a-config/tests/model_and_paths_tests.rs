@@ -10,8 +10,8 @@ use serde_json::json;
 use o2a_config::{
     load_auth_from, load_config_at, new_service_id, normalize_openai_url, normalize_pricing_value,
     resolve_api_key, resolve_auth_path, resolve_plans_path, resolve_pricing_path, responses_url,
-    Account, ClientKind, DispatchMode, ModelPolicy, OpenaiApi, PricingMode, Service, ThinkingMode,
-    UpstreamApi,
+    Account, ClientKind, DispatchMode, ModelPolicy, OpenaiApi, PricingMode, Service, ServiceKind,
+    ThinkingMode, UpstreamApi, ENTRY_SERVICE_ID,
 };
 
 fn make_account(openai_url: &str, anthropic_url: &str) -> Account {
@@ -53,6 +53,9 @@ fn make_service(account: Account, client: ClientKind) -> Service {
         mode_override: None,
         extra_upstream_headers: Vec::new(),
         via_entry: false,
+        kind: ServiceKind::Upstream,
+        members: Vec::new(),
+        providers: Vec::new(),
     }
 }
 
@@ -453,4 +456,93 @@ fn test_normalize_pricing_value_unit() {
     // 非法字符串 → token
     let (m, _) = normalize_pricing_value(&json!("bogus"));
     assert!(matches!(m, PricingMode::Token));
+}
+
+// ---------- 入口（聚合）作为一条服务装载 ----------
+
+/// 顶层 `entry` 块编译成一条 kind=entry 的服务，与普通服务同列返回；
+/// `services[]` 里已声明入口时以它为准，不重复合成。
+#[test]
+fn test_entry_block_loads_as_entry_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let write = |v: serde_json::Value| fs::write(&path, v.to_string()).unwrap();
+
+    write(json!({
+        "auth_token": "tk",
+        "accounts": [
+            {"id": "acc-1", "name": "a1", "api_key": "k", "openai_url": "http://127.0.0.1:1/v1"},
+        ],
+        "entry": {
+            "enabled": true,
+            "listen": true,
+            "port": 19150,
+            "accounts": ["acc-1"],
+            "models": ["m1"],
+        },
+        "services": [
+            {"id": "svc-1", "comment": "s1", "account": "acc-1", "listen_address": 19151, "model": "m1"},
+        ],
+    }));
+
+    let services = load_config_at(&path);
+    assert_eq!(services.len(), 2, "1 普通服务 + 1 入口服务");
+    let entry = services.iter().find(|s| s.is_entry()).expect("入口服务");
+    assert_eq!(entry.id, ENTRY_SERVICE_ID);
+    assert_eq!(entry.port, 19150);
+    assert_eq!(entry.members, vec!["acc-1"]);
+    assert_eq!(entry.models, vec!["m1"]);
+    assert!(entry.enabled);
+    // 普通服务不受影响
+    let plain = services.iter().find(|s| !s.is_entry()).unwrap();
+    assert_eq!(plain.id, "svc-1");
+    assert_eq!(plain.port, 19151);
+    // 入口不占用账号表：占位账号 id 固定，且不可服务
+    assert_eq!(entry.account.id, "entry");
+    assert!(!entry.account.valid());
+
+    // services[] 显式声明 kind=entry → 以它为准，不再从顶层 entry 块合成
+    write(json!({
+        "auth_token": "tk",
+        "accounts": [
+            {"id": "acc-1", "name": "a1", "api_key": "k", "openai_url": "http://127.0.0.1:1/v1"},
+        ],
+        "entry": {"enabled": true, "port": 19150, "accounts": ["acc-1"]},
+        "services": [
+            {"id": "svc-1", "comment": "s1", "account": "acc-1", "listen_address": 19151, "model": "m1"},
+            {"id": "svc-entry-custom", "kind": "entry", "comment": "聚合2", "listen_address": 19160,
+             "members": ["acc-1"], "models": ["m2"]},
+        ],
+    }));
+    let services = load_config_at(&path);
+    let entries: Vec<_> = services.iter().filter(|s| s.is_entry()).collect();
+    assert_eq!(entries.len(), 1, "入口只应有一条");
+    assert_eq!(entries[0].id, "svc-entry-custom");
+    assert_eq!(entries[0].name, "聚合2");
+    assert_eq!(entries[0].port, 19160);
+    assert_eq!(entries[0].models, vec!["m2"]);
+}
+
+/// 没有 entry 块的老配置：服务列表一字不变（不凭空多出入口）。
+#[test]
+fn test_config_without_entry_block_has_no_entry_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    fs::write(
+        &path,
+        json!({
+            "auth_token": "tk",
+            "accounts": [
+                {"id": "acc-1", "name": "a1", "api_key": "k", "openai_url": "http://127.0.0.1:1/v1"},
+            ],
+            "services": [
+                {"id": "svc-1", "comment": "s1", "account": "acc-1", "listen_address": 19151, "model": "m1"},
+            ],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let services = load_config_at(&path);
+    assert_eq!(services.len(), 1);
+    assert!(!services.iter().any(|s| s.is_entry()));
 }

@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 
 use crate::handlers::build_router;
 use crate::state::ServiceState;
-use o2a_config::{ClientKind, ModelPolicy, ModelsMap};
+use o2a_config::{ClientKind, ModelPolicy, ModelsMap, ServiceKind};
 
 // ---------------------------------------------------------------------------
 // 夹具：mock 上游 + 测试服务
@@ -124,6 +124,9 @@ fn claude_service(id: &str, openai_url: String) -> o2a_config::Service {
         mode_override: None,
         extra_upstream_headers: Vec::new(),
         via_entry: false,
+        kind: ServiceKind::Upstream,
+        members: Vec::new(),
+        providers: Vec::new(),
     }
 }
 

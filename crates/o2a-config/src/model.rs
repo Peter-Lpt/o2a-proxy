@@ -117,6 +117,59 @@ impl Account {
     }
 }
 
+/// 服务种类：普通上游服务 / 统一入口（聚合）。
+///
+/// 两者共用同一份装载、启动、热重载与状态上报代码，仅在路由装配处按种类分派：
+/// 普通服务转发到账号上游，入口按模型名在参与账号之间选路。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServiceKind {
+    /// 独立端口 + 引用账号的上游服务（历史语义）。
+    #[default]
+    Upstream,
+    /// 统一入口（聚合）：一个端口 + 一份凭证，按模型名选服务、按账号聚合。
+    Entry,
+}
+
+impl ServiceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Upstream => "upstream",
+            Self::Entry => "entry",
+        }
+    }
+
+    /// 配置里的写法："entry" = 入口，其余（含缺失）= 普通服务。
+    pub fn parse(v: Option<&str>) -> Self {
+        match v.map(str::trim) {
+            Some("entry") => Self::Entry,
+            _ => Self::Upstream,
+        }
+    }
+
+    pub fn is_entry(self) -> bool {
+        matches!(self, Self::Entry)
+    }
+}
+
+/// 入口（聚合）服务的占位账号：入口本身不直接持有上游凭证，凭证来自参与账号。
+/// 保留该字段是为了与普通服务共用同一个结构；凡涉及计价/额度之处一律按种类分派。
+pub fn entry_placeholder_account(name: &str) -> Account {
+    Account {
+        id: "entry".to_string(),
+        name: if name.trim().is_empty() {
+            "聚合".to_string()
+        } else {
+            name.trim().to_string()
+        },
+        api_key: String::new(),
+        openai_url: String::new(),
+        anthropic_url: String::new(),
+        api: String::new(),
+        quota_source: "none".to_string(),
+        quota: None,
+    }
+}
+
 /// 服务别名映射：保持插入顺序（/models 列表输出顺序依赖），提供查询辅助。
 #[derive(Debug, Clone, Default)]
 pub struct ModelsMap(pub Vec<(String, String)>);
@@ -158,6 +211,8 @@ pub struct Service {
     pub id: String,
     /// 显示名（comment）
     pub name: String,
+    /// 服务种类：普通上游服务 / 统一入口（聚合）
+    pub kind: ServiceKind,
     pub account: Account,
     pub client: ClientKind,
     pub host: String,
@@ -192,6 +247,16 @@ pub struct Service {
     /// 运行时标记：本副本由统一入口转发（统计记 via=entry，与独立端口直连区分）。
     /// 配置加载恒为 false；仅存在于入口每请求克隆出的 Service 副本上。
     pub via_entry: bool,
+    /// 仅入口：参与聚合的账号（id 或显示名）；空 = 已配置账号全部参与。
+    pub members: Vec<String>,
+    /// 仅入口：跨账号重名收窄（对外名 → 账号 id 或显示名）。
+    pub providers: Vec<(String, String)>,
+}
+
+impl Service {
+    pub fn is_entry(&self) -> bool {
+        self.kind.is_entry()
+    }
 }
 
 impl Service {

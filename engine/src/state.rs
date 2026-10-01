@@ -148,6 +148,9 @@ pub struct ServiceState {
     pub stats_registry: Option<Arc<o2a_stats::StatsRegistry>>,
     /// 引擎侧自动重试设置（顶层 `retry` 块；缺省关闭 = 保持透传语义）。
     pub retry: o2a_config::RetrySettings,
+    /// 入口（聚合）运行态：仅 `kind = entry` 的实例持有。
+    /// 热重载按 id 复用本实例、只替换其中的名字表，在途请求与任务计数不受影响。
+    pub entry_app: std::sync::RwLock<Option<Arc<crate::entry::EntryApp>>>,
 }
 
 impl ServiceState {
@@ -213,6 +216,7 @@ impl ServiceState {
             stats: sink,
             stats_registry: None,
             retry: o2a_config::RetrySettings::default(),
+            entry_app: std::sync::RwLock::new(None),
         }
     }
 
@@ -266,6 +270,8 @@ pub struct EngineState {
     pub quota_cache: o2a_quota::base::TTLCache,
     /// 引擎侧自动重试设置（顶层 `retry` 块；缺省关闭 = 保持透传语义）。
     pub retry: o2a_config::RetrySettings,
+    /// 启动参数 `--entry-accounts`：仅在配置未指定参与账号时作为兜底。
+    pub entry_cli_members: Vec<String>,
 }
 
 impl EngineState {
@@ -294,6 +300,7 @@ impl EngineState {
             stats,
             quota_cache: o2a_quota::base::TTLCache::new(60),
             retry: o2a_config::resolve_retry_settings(&cfg_raw),
+            entry_cli_members: Vec::new(),
         })
     }
 
@@ -314,7 +321,7 @@ impl EngineState {
         }
     }
 
-    /// 绑定端口并后台起服务。
+    /// 绑定端口并按服务种类装配路由。
     /// 守卫：监听到非回环地址且没配 auth_token 时拒绝启动——否则同网段任何人都能用
     /// 这个账号的额度，而且面板/账单上看起来就是自己正常使用。
     pub async fn start_service(self: &Arc<Self>, svc: Service) -> anyhow::Result<RunnerHandle> {
@@ -329,8 +336,15 @@ impl EngineState {
         }
         let listener =
             crate::bind_listener_with_reuse(&svc.host, port).map_err(anyhow::Error::from)?;
-        let st = self.build_service_state(svc);
-        let router = crate::handlers::build_router(st.clone());
+        let st = self.build_service_state(svc.clone());
+        // 种类分派：入口按模型名在参与账号之间选路；普通服务转发到账号上游。
+        let router = if svc.is_entry() {
+            let app = crate::entry::build_entry_app(self, &svc).await?;
+            *st.entry_app.write().unwrap_or_else(|e| e.into_inner()) = Some(app.clone());
+            crate::entry::build_router(app)
+        } else {
+            crate::handlers::build_router(st.clone())
+        };
         let (tx, mut rx) = tokio::sync::watch::channel(false);
         let join = tokio::spawn(async move {
             let _ = axum::serve(listener, router)
@@ -375,16 +389,24 @@ pub fn matches_filter(svc: &Service, filter: &str) -> bool {
     svc.id == filter || svc.name == filter || svc.port.to_string() == filter
 }
 
-/// 装载选择（对齐 serve 开头的过滤链）：enabled 且 account.valid，再按 --service 过滤。
+/// 装载选择（对齐 serve 开头的过滤链）：enabled 且具备可用上游，再按 --service 过滤。
+///
+/// 入口（聚合）不引用账号，凭证来自参与账号，故跳过 `account.valid()` 判定，
+/// 与普通服务共用同一条装载/启动/热重载路径。
 pub fn select_services(services: Vec<Service>, filter: Option<&str>) -> Vec<Service> {
     services
         .into_iter()
-        .filter(|s| s.enabled && s.account.valid())
+        .filter(|s| s.enabled && (s.is_entry() || s.account.valid()))
         .filter(|s| match filter {
             Some(f) => matches_filter(s, f),
             None => true,
         })
         .collect()
+}
+
+/// 服务是否具备启动条件（装载选择与热重载共用同一口径）。
+pub fn service_selectable(svc: &Service) -> bool {
+    svc.enabled && (svc.is_entry() || svc.account.valid())
 }
 
 /// 按 id diff（对齐 `diff_services`）：返回 (start_ids, stop_ids, swap_ids)。
@@ -429,7 +451,8 @@ pub fn diff_services(
 mod tests {
     use super::*;
     use o2a_config::{
-        Account, ClientKind, ModelPolicy, ModelsMap, PricingMode, ThinkingMode, UpstreamApi,
+        Account, ClientKind, ModelPolicy, ModelsMap, PricingMode, ServiceKind, ThinkingMode,
+        UpstreamApi,
     };
 
     pub(crate) fn base_service(id: &str, name: &str, model: &str) -> Service {
@@ -467,6 +490,9 @@ mod tests {
             mode_override: None,
             extra_upstream_headers: Vec::new(),
             via_entry: false,
+            kind: ServiceKind::Upstream,
+            members: Vec::new(),
+            providers: Vec::new(),
         }
     }
 
@@ -522,6 +548,25 @@ mod tests {
         assert_eq!(select_services(services.clone(), Some("s3")).len(), 1);
         assert_eq!(select_services(services.clone(), Some("12345")).len(), 1);
         assert!(select_services(services, Some("svc-zz")).is_empty());
+    }
+
+    /// 入口（聚合）不引用账号：占位账号无效也应可装载，且与普通服务同一套过滤。
+    #[test]
+    fn select_services_accepts_entry_without_account() {
+        let mut entry = base_service("svc-entry", "聚合", "");
+        entry.kind = ServiceKind::Entry;
+        entry.account = o2a_config::entry_placeholder_account("聚合");
+        assert!(!entry.account.valid(), "占位账号按定义为无效");
+        assert!(service_selectable(&entry));
+
+        let mut disabled = entry.clone();
+        disabled.enabled = false;
+        assert!(!service_selectable(&disabled));
+
+        let picked = select_services(vec![entry.clone(), disabled], Some("svc-entry"));
+        assert_eq!(picked.len(), 1, "按 id 过滤命中入口");
+        assert!(picked[0].is_entry());
+        assert_eq!(select_services(vec![entry], None).len(), 1);
     }
 
     #[test]

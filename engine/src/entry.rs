@@ -71,7 +71,7 @@ use serde_json::{json, Value};
 
 use o2a_config::{
     Account, AccountKind, ClientKind, DispatchMode, EntrySettings, ModelPolicy, ModelsMap,
-    OpenaiApi, PricingMode, Service, ThinkingMode, UpstreamApi, DEFAULT_ENTRY_PORT,
+    OpenaiApi, PricingMode, Service, ServiceKind, ThinkingMode, UpstreamApi, DEFAULT_ENTRY_PORT,
 };
 
 use crate::auth;
@@ -217,6 +217,9 @@ pub fn account_direct_service(acct: &Account, top_auth_token: &str) -> Service {
         mode_override: None,
         extra_upstream_headers: Vec::new(),
         via_entry: false,
+        kind: ServiceKind::Upstream,
+        members: Vec::new(),
+        providers: Vec::new(),
     }
 }
 
@@ -655,6 +658,100 @@ impl EntryState {
         }
         self.passthrough.get(acct).copied().flatten()
     }
+}
+
+// ---------------------------------------------------------------------------
+// 运行态装配（启动与热重载共用同一条路径）
+// ---------------------------------------------------------------------------
+
+/// 装配入口运行态：参与账号 → 转发单元 → 上游模型名 → 名字表。
+///
+/// - 参与账号：`cfg.accounts` 为空 = 全部已配置账号（动态全集，不做启动快照）
+/// - 转发单元：参与账号下 enabled 的普通服务；没有非钉选服务的账号合成"账号直达"
+/// - 名字来源：各参与账号上游 `/models`（单账号失败回退该账号的服务发布名）
+async fn assemble_entry_state(
+    engine: &Arc<EngineState>,
+    cfg: &EntrySettings,
+) -> anyhow::Result<Arc<EntryState>> {
+    let cfg_raw: Value = std::fs::read_to_string(&engine.config_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({}));
+    let top_token = cfg_raw
+        .get("auth_token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let accounts = crate::pick_accounts(
+        o2a_config::load_accounts_at(&engine.config_path),
+        &cfg.accounts,
+    );
+    // 普通服务（入口自身不参与转发单元的装载），再按参与账号收窄。
+    let services: Vec<Service> =
+        crate::select_services(o2a_config::load_config_at(&engine.config_path), None)
+            .into_iter()
+            .filter(|s| !s.is_entry())
+            .collect();
+    let members = crate::pick_by_accounts(services, &cfg.accounts);
+    let upstream = fetch_upstream_names(&accounts).await;
+    let directs = account_direct_services(&accounts, &members, &top_token);
+
+    let mut states: Vec<Arc<ServiceState>> = Vec::new();
+    for svc in &members {
+        tracing::info!(
+            "入口装载: {} mode={} model={}",
+            svc.name,
+            svc.mode().as_str(),
+            svc.model
+        );
+        states.push(engine.build_service_state(svc.clone()));
+    }
+    for d in directs {
+        tracing::info!("入口装载(账号直达): {}", d.name);
+        states.push(engine.build_service_state(d));
+    }
+    let es = Arc::new(EntryState::build_with(states, accounts, upstream, cfg));
+    // 重名检测提示（启用门禁在桌面端；引擎侧把歧义裸名打出来）
+    for (name, accounts) in es.ambiguous_names() {
+        tracing::warn!(
+            "[重名检测] 裸名 '{name}' 由 {} 个账号提供（{}）；入口调用需用 账号名/{name}",
+            accounts.len(),
+            accounts.join(", ")
+        );
+    }
+    tracing::info!(
+        "[ENTRY] 装配完成：{} 个转发单元 / {} 个对外名",
+        es.states.len(),
+        es.candidates.len()
+    );
+    Ok(es)
+}
+
+/// 由入口服务装配可运行的入口实例（`state::start_service` 调用）。
+///
+/// 入口服务是唯一事实来源：参与账号、白名单、主模型、重名收窄都从它的字段来，
+/// 顶层 `entry` 块只在配置加载期被编译成这条服务。
+pub async fn build_entry_app(
+    engine: &Arc<EngineState>,
+    entry_svc: &Service,
+) -> anyhow::Result<Arc<EntryApp>> {
+    let mut cfg = EntrySettings::from_service(entry_svc);
+    // 启动参数 `--entry-accounts` 仅在配置未指定参与账号时作为兜底。
+    if cfg.accounts.is_empty() && !engine.entry_cli_members.is_empty() {
+        cfg.accounts = engine.entry_cli_members.clone();
+    }
+    let port = cfg.port;
+    let es = assemble_entry_state(engine, &cfg).await?;
+    // 热重载兜底只保留启动参数：配置里的参与账号留空 = 全部账号的动态全集，
+    // 不能把构建时那份配置快照固化下来（否则新增/改名账号永远进不来）。
+    Ok(EntryApp::new(
+        es,
+        engine.clone(),
+        engine.entry_cli_members.clone(),
+        port,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1175,8 +1272,8 @@ impl EntryApp {
 
     /// 按磁盘上的最新 config.json 重建服务状态与名字表并原子切换。
     ///
-    /// 端口绑定不在重载范围（监听 socket 已建立）：`entry.port` 变更只告警，
-    /// 由桌面端停止/重启入口进程落地。
+    /// 端口绑定不在重载范围（监听 socket 已建立）：端口变更只告警，
+    /// 由服务的换端口重启路径落地（`kind = entry` 与普通服务同一套 diff）。
     pub async fn reload(&self) -> anyhow::Result<usize> {
         let Some(ctx) = &self.reload else {
             anyhow::bail!("该入口实例不支持热重载");
@@ -1185,55 +1282,30 @@ impl EntryApp {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_else(|| json!({}));
-        let entry_cfg = o2a_config::resolve_entry_settings(&cfg_raw);
+        // 重载基准 = 磁盘上那条入口服务（顶层 `entry` 块已在加载期编译成服务）。
+        let entry_svc = o2a_config::load_config_at(&ctx.engine.config_path)
+            .into_iter()
+            .find(|s| s.is_entry());
+        let mut entry_cfg = match &entry_svc {
+            Some(svc) => EntrySettings::from_service(svc),
+            None => o2a_config::resolve_entry_settings(&cfg_raw),
+        };
+        if entry_cfg.accounts.is_empty() && !ctx.accounts.is_empty() {
+            entry_cfg.accounts = ctx.accounts.clone();
+        }
         if entry_cfg.port != self.port {
             tracing::warn!(
-                "[ENTRY] entry.port {} → {}：端口变更需重启入口进程（本次仍监听 {}）",
+                "[ENTRY] 端口 {} → {}：端口变更需换端口重启（本次仍监听 {}）",
                 self.port,
                 entry_cfg.port,
                 self.port
             );
         }
-        let top_token = cfg_raw
-            .get("auth_token")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        // 重载基准 = 引擎自己的 config_path（不依赖进程环境变量，测试可复现）
-        let services =
-            crate::select_services(o2a_config::load_config_at(&ctx.engine.config_path), None);
-        // 参与账号：config 的 entry.accounts 优先（UI 勾选经热重载即时生效），
-        // 为空才回退启动参数 --entry-accounts。
-        let wanted: &[String] = if entry_cfg.accounts.is_empty() {
-            &ctx.accounts
-        } else {
-            &entry_cfg.accounts
-        };
-        let services = crate::pick_by_accounts(services, wanted);
-        let accounts = crate::pick_accounts(
-            o2a_config::load_accounts_at(&ctx.engine.config_path),
-            wanted,
-        );
-        // 账号聚合的名字来源：各参与账号的上游 /models（失败的账号回退服务发布名）
-        let upstream = fetch_upstream_names(&accounts).await;
-        // 账号直达：没有非钉选服务的账号用它的端点 + 密钥直接转发
-        let directs = account_direct_services(&accounts, &services, &top_token);
-        let mut states = Vec::new();
-        for svc in services {
-            states.push(ctx.engine.build_service_state(svc));
-        }
-        for d in directs {
-            tracing::info!("[ENTRY] 账号直达装载: {}", d.name);
-            states.push(ctx.engine.build_service_state(d));
-        }
-        let es = Arc::new(EntryState::build_with(
-            states, accounts, upstream, &entry_cfg,
-        ));
+        let es = assemble_entry_state(&ctx.engine, &entry_cfg).await?;
         let n = es.states.len();
         let names = es.candidates.len();
         *self.inner.write().unwrap_or_else(|e| e.into_inner()) = es;
-        tracing::info!("[ENTRY] 热重载完成：{n} 个服务 / {names} 个对外名");
+        tracing::info!("[ENTRY] 热重载完成：{n} 个转发单元 / {names} 个对外名");
         Ok(n)
     }
 }

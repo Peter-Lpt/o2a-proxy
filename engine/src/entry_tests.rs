@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use crate::entry::{EntryState, Route};
 use crate::state::ServiceState;
-use o2a_config::{ClientKind, EntrySettings, ModelPolicy, ModelsMap};
+use o2a_config::{ClientKind, EntrySettings, ModelPolicy, ModelsMap, ServiceKind};
 
 // ---------------------------------------------------------------------------
 // 夹具
@@ -63,6 +63,9 @@ fn svc(
         mode_override: None,
         extra_upstream_headers: Vec::new(),
         via_entry: false,
+        kind: ServiceKind::Upstream,
+        members: Vec::new(),
+        providers: Vec::new(),
     }
 }
 
@@ -1655,4 +1658,77 @@ async fn e2e_account_direct_forwards_to_account_endpoint() {
     let cap = mock.captured.lock().unwrap();
     assert_eq!(cap.len(), 1, "账号直达转发到上游一次");
     assert_eq!(cap[0]["model"], "up-model");
+}
+
+// ---------------------------------------------------------------------------
+// 入口作为一条服务：服务字段驱动名字表，热重载即时生效
+// ---------------------------------------------------------------------------
+
+/// 入口服务的 `members` / `models` 就是名字表的唯一输入：
+/// 参与账号变化与白名单变化都通过同一条装配路径即时生效（不做启动快照）。
+#[tokio::test]
+async fn entry_service_drives_name_table_and_members() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.json");
+    let write = |accounts: &[&str], models: &[&str]| {
+        let mut entry = json!({"enabled": true, "port": 19010, "accounts": accounts});
+        if !models.is_empty() {
+            entry["models"] = json!(models);
+        }
+        let cfg = json!({
+            "auth_token": "tk",
+            "accounts": [
+                {"id": "acc-1", "name": "a1", "api_key": "k", "openai_url": "http://127.0.0.1:1/v1"},
+                {"id": "acc-2", "name": "a2", "api_key": "k", "openai_url": "http://127.0.0.1:1/v1"},
+            ],
+            "entry": entry,
+            "services": [
+                {"id": "svc-a", "comment": "alpha", "account": "acc-1", "listen_address": 11510,
+                 "model": "alpha-main", "override_model": false},
+                {"id": "svc-b", "comment": "beta", "account": "acc-2", "listen_address": 11511,
+                 "model": "beta-main", "override_model": false},
+            ],
+        });
+        std::fs::write(&cfg_path, cfg.to_string()).unwrap();
+    };
+
+    write(&["acc-1"], &[]);
+    let engine = Arc::new(crate::state::EngineState::new(cfg_path.clone(), None).unwrap());
+    let entry_svc = o2a_config::load_config_at(&cfg_path)
+        .into_iter()
+        .find(|s| s.is_entry())
+        .expect("entry 块应编译出入口服务");
+    assert_eq!(entry_svc.id, o2a_config::ENTRY_SERVICE_ID);
+
+    let app = crate::entry::build_entry_app(&engine, &entry_svc)
+        .await
+        .unwrap();
+    assert_eq!(
+        app.state().candidates,
+        vec!["alpha-main".to_string()],
+        "只装载参与账号名下的对外名"
+    );
+
+    // 参与账号增加 → 重载即时生效
+    write(&["acc-1", "acc-2"], &[]);
+    app.reload().await.unwrap();
+    let names = app.state().candidates.clone();
+    assert!(
+        names.contains(&"alpha-main".to_string()) && names.contains(&"beta-main".to_string()),
+        "两个账号的对外名都应出现：{names:?}"
+    );
+
+    // 白名单非空 = 权威对外名集合
+    write(&["acc-1", "acc-2"], &["beta-main"]);
+    app.reload().await.unwrap();
+    assert_eq!(app.state().candidates, vec!["beta-main".to_string()]);
+
+    // 参与账号清空 = 全部账号（动态全集，而不是空聚合）
+    write(&[], &[]);
+    app.reload().await.unwrap();
+    let names = app.state().candidates.clone();
+    assert!(
+        names.contains(&"alpha-main".to_string()) && names.contains(&"beta-main".to_string()),
+        "accounts 留空应等价于全部账号：{names:?}"
+    );
 }

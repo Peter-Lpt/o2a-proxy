@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use o2a_config::load_config_at;
 
-use crate::state::{diff_services, matches_filter, EngineState, ReloadGuard, RunnerHandle};
+use crate::state::{
+    diff_services, matches_filter, service_selectable, EngineState, ReloadGuard, RunnerHandle,
+};
 
 /// 重载入口：并发去重 + 失败回滚（对齐 `_do_reload`，绝不留半加载状态）。
 /// 同一个标志位同时承担 503 语义（Python 的 `_O2A_RELOADING` 即双职）。
@@ -31,7 +33,7 @@ async fn reload_services(state: &Arc<EngineState>) -> anyhow::Result<()> {
     let services = load_config_at(&state.config_path);
     let services: Vec<_> = services
         .into_iter()
-        .filter(|s| s.enabled && s.account.valid())
+        .filter(service_selectable)
         .filter(|s| match &state.filter {
             Some(f) => matches_filter(s, f),
             None => true,
@@ -80,7 +82,23 @@ async fn reload_services(state: &Arc<EngineState>) -> anyhow::Result<()> {
         }
     }
 
-    // 提交：停旧（删除/换端口）→ 换新映射 → 原地替换 service 对象
+    // 入口（聚合）的原地重载：名字表在锁外重建，失败则整体回滚（旧名字表继续服务）。
+    // 与普通服务的 swap 不同点仅在于"换的是路由表而不是上游指向"。
+    let mut rebuilt_entries: HashMap<String, Arc<crate::entry::EntryApp>> = HashMap::new();
+    for sid in &swap_ids {
+        let svc = new.get(sid).expect("diff 保证存在");
+        if !svc.is_entry() {
+            continue;
+        }
+        match crate::entry::build_entry_app(state, svc).await {
+            Ok(app) => {
+                rebuilt_entries.insert(sid.clone(), app);
+            }
+            Err(e) => anyhow::bail!("入口 '{}' 重载失败: {e:#}", svc.name),
+        }
+    }
+
+    // 提交：停旧（删除/换端口）→ 换新映射 → 原地替换 service 对象 / 入口名字表
     {
         let mut runners = state.runners.write().unwrap_or_else(|e| e.into_inner());
         for sid in &stop_ids {
@@ -95,6 +113,10 @@ async fn reload_services(state: &Arc<EngineState>) -> anyhow::Result<()> {
         for sid in &swap_ids {
             if let Some(h) = runners.get(sid) {
                 *h.state.service.write().unwrap_or_else(|e| e.into_inner()) = new[sid].clone();
+                if let Some(app) = rebuilt_entries.get(sid) {
+                    *h.state.entry_app.write().unwrap_or_else(|e| e.into_inner()) =
+                        Some(app.clone());
+                }
             }
         }
     }

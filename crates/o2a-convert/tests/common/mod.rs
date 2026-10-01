@@ -1,6 +1,6 @@
 //! 测试公共构造器（对齐 Python tests 的 `make_service`）。
 
-use o2a_config::{Account, Service, ThinkingMode};
+use o2a_config::{Account, Service, ServiceKind, ThinkingMode};
 
 pub fn make_service(url: &str, model: &str, mode: ThinkingMode) -> Service {
     let acc = Account {
@@ -38,5 +38,8 @@ pub fn make_service(url: &str, model: &str, mode: ThinkingMode) -> Service {
         mode_override: None,
         extra_upstream_headers: Vec::new(),
         via_entry: false,
+        kind: ServiceKind::Upstream,
+        members: Vec::new(),
+        providers: Vec::new(),
     }
 }

@@ -56,7 +56,7 @@ async fn post(port: u16, path: &str) -> (u16, Value) {
     (status, resp.json::<Value>().await.unwrap_or(Value::Null))
 }
 
-use o2a_config::{ClientKind, ModelPolicy, ModelsMap};
+use o2a_config::{ClientKind, ModelPolicy, ModelsMap, ServiceKind};
 
 fn base_service(id: &str, name: &str, model: &str) -> o2a_config::Service {
     o2a_config::Service {
@@ -93,6 +93,9 @@ fn base_service(id: &str, name: &str, model: &str) -> o2a_config::Service {
         mode_override: None,
         extra_upstream_headers: Vec::new(),
         via_entry: false,
+        kind: ServiceKind::Upstream,
+        members: Vec::new(),
+        providers: Vec::new(),
     }
 }
 

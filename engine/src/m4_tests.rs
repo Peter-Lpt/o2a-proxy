@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use crate::handlers::build_router;
 use crate::proxy::StatsMeta;
 use crate::state::ServiceState;
-use o2a_config::{ClientKind, ModelsMap, OpenaiApi, PricingMode, UpstreamApi};
+use o2a_config::{ClientKind, ModelsMap, OpenaiApi, PricingMode, ServiceKind, UpstreamApi};
 
 // ---------------------------------------------------------------------------
 // 夹具：mock 上游（chat / responses / anthropic 三路由）+ 测试服务
@@ -133,6 +133,9 @@ fn service(
         mode_override: None,
         extra_upstream_headers: Vec::new(),
         via_entry: false,
+        kind: ServiceKind::Upstream,
+        members: Vec::new(),
+        providers: Vec::new(),
     }
 }
 
