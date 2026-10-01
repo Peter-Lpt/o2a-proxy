@@ -637,3 +637,50 @@ fn quota_lookup_finds_account_without_any_service() {
         "不存在的账号应报 account not found: {body}"
     );
 }
+
+/// 入口写成 `services[]` 里的一条服务（没有顶层 entry 块）时同样可用：
+/// 装载、路由、记录与 `--service <入口 id>` 启动都不依赖旧的配置形状。
+#[test]
+fn entry_works_when_declared_as_a_service() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mock = rt.block_on(spawn_mock(&["m1"]));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let port = free_port();
+    // 注意：这里不写 entry 块，入口就是 services[] 里的一条 kind=entry
+    let cfg = json!({
+        "auth_token": "tok-e2e",
+        "cache_stats_enabled": true,
+        "cache_stats_dir": dir.join("cache_stats").to_string_lossy(),
+        "accounts": [account(&mock.base, json!({}))],
+        "services": [
+            {"id": "svc-entry", "kind": "entry", "comment": "聚合", "listen_address": port,
+             "enabled": true, "autostart": true, "members": ["acc-1"], "models": ["m1"]},
+            service("svc-1", free_port(), &["m1"]),
+        ],
+    });
+    std::fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+    std::fs::write(dir.join("auth.json"), "{}").unwrap();
+    let engine = spawn_engine(&dir, port);
+
+    let (status, st) = http_get(
+        &rt,
+        &format!("{}/status", engine.base()),
+        Some(&engine.token),
+    );
+    assert_eq!(status, 200, "{st}");
+    assert_eq!(st["entry_id"], "svc-entry");
+    assert_eq!(st["port"], port);
+
+    let (code, body) = http_post(
+        &rt,
+        &format!("{}/v1/chat/completions", engine.base()),
+        &engine.token,
+        &json!({"model": "m1", "messages": [{"role": "user", "content": "hi"}]}),
+    );
+    assert_eq!(code, 200, "{body}");
+    let recs = engine.records();
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(recs[0]["entry_id"], "svc-entry");
+    assert_eq!(recs[0]["service"], "svc-1");
+}

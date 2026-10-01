@@ -280,9 +280,33 @@ export function ensureEntryCfg(c: any) {
   if (typeof e.override_model !== "boolean") e.override_model = false;
 }
 
+/** services[] 里显式声明的入口服务（新写法）；没有则聚合只存在于顶层 entry 块。 */
+export const entryExplicitService = computed<any | null>(() => {
+  const list = (cfg.services || []) as any[];
+  return list.find((s: any) => String(s.kind || "").trim() === "entry") || null;
+});
+
+/** 聚合的配置视图：两种写法都归一成同一份字段，表单只编辑它（保存时同步回显式服务）。 */
 export const entryCfg = computed<any>(() => {
   ensureEntryCfg(cfg);
-  return cfg.entry;
+  const explicit = entryExplicitService.value;
+  if (!explicit) return cfg.entry;
+  const e = cfg.entry;
+  return {
+    ...e,
+    enabled: typeof explicit.enabled === "boolean" ? explicit.enabled : e.enabled,
+    // 服务形状里"随应用自动监听"叫 autostart；配置页沿用 listen 的说法
+    listen: typeof explicit.autostart === "boolean" ? explicit.autostart : e.listen,
+    port: Number(explicit.listen_address) > 0 ? Number(explicit.listen_address) : e.port,
+    auth_token: typeof explicit.auth_token === "string" ? explicit.auth_token : e.auth_token,
+    accounts: Array.isArray(explicit.members) ? explicit.members : e.accounts,
+    models: Array.isArray(explicit.models) ? explicit.models : e.models,
+    model: typeof explicit.model === "string" ? explicit.model : e.model,
+    override_model:
+      typeof explicit.override_model === "boolean" ? explicit.override_model : e.override_model,
+    providers:
+      explicit.providers && typeof explicit.providers === "object" ? explicit.providers : e.providers,
+  };
 });
 
 export const entryRunning = computed(() => !!status.entry?.running);

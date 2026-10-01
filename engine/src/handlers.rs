@@ -73,7 +73,20 @@ async fn handle_any(State(st): State<Arc<ServiceState>>, req: Request) -> Respon
         }
         return json_response(&json!({"status": "pricing reloaded"}), StatusCode::OK);
     }
-    // 4) 重载期间请求明确 503 + Retry-After（/health 保持探活）。
+    // 4) 方法门禁：独立端口只承载 GET 查询与 POST 转发。
+    //    PUT/DELETE/OPTIONS/HEAD 等此前会一路落到下面的代理分发：空 body 被当成一次
+    //    真实转发打给上游（OPTIONS 预检也会变成模型请求），还会写进统计。这里直接
+    //    405 + JSON 错误体，不读 body、不碰上游、不记统计。
+    //    位置在 /_reload、/pricing-reload（POST 管理端点）与 GET 分支之前：放行集合
+    //    只有 GET/POST，既有管理端点与 /health、/models 等 GET 语义都不受影响。
+    if method != Method::POST && method != Method::GET {
+        tracing::warn!("[ENGINE] 不支持的方法 {method} {path}：仅支持 GET/POST，返回 405 不转发");
+        return error_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method not allowed: only GET and POST are supported",
+        );
+    }
+    // 5) 重载期间请求明确 503 + Retry-After（/health 保持探活）。
     //    引擎级标记。
     let engine_reloading = st
         .engine
@@ -90,7 +103,7 @@ async fn handle_any(State(st): State<Arc<ServiceState>>, req: Request) -> Respon
             .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
         return resp;
     }
-    // 5) GET 端点（/quota 含 await，且不应持有 svc 读锁跨 await —— 在 handle_get 之外分流）
+    // 6) GET 端点（/quota 含 await，且不应持有 svc 读锁跨 await —— 在 handle_get 之外分流）
     if method == Method::GET {
         if path == "/quota" {
             return crate::m5_quota::handle_quota(&st, req.uri().query()).await;
@@ -100,7 +113,7 @@ async fn handle_any(State(st): State<Arc<ServiceState>>, req: Request) -> Respon
         }
         return handle_get(&st, &path, req.uri().query());
     }
-    // 6) POST 代理分发（claude 全量；codex/direct M4）
+    // 7) POST 代理分发（claude 全量；codex/direct M4）
     crate::proxy::handle_proxy(st, req).await
 }
 
@@ -286,4 +299,211 @@ pub fn model_entries(svc: &o2a_config::Service) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::http::StatusCode;
+    use serde_json::{json, Value};
+
+    use crate::handlers::build_router;
+    use crate::state::ServiceState;
+    use o2a_config::{ClientKind, ModelPolicy, ModelsMap, ServiceKind};
+
+    /// mock 上游：记录每个到达的请求（"方法 路径"），用于断言方法门禁没有转发。
+    struct MockUpstream {
+        base: String,
+        hits: Arc<Mutex<Vec<String>>>,
+    }
+
+    /// 任意方法都回一份非流式 chat completion。刻意用 `any` 路由：门禁失效时请求
+    /// 会真的打到这里，`hits` 就能把它暴露出来（而不是连接错误之类的间接信号）。
+    async fn spawn_mock() -> MockUpstream {
+        let hits: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let hits_h = hits.clone();
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::any(move |req: axum::extract::Request| {
+                let hits = hits_h.clone();
+                async move {
+                    hits.lock()
+                        .unwrap()
+                        .push(format!("{} {}", req.method(), req.uri()));
+                    axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(
+                            json!({
+                                "id": "chat-1",
+                                "model": "m-main",
+                                "choices": [{"message": {"role": "assistant", "content": "ok"},
+                                             "finish_reason": "stop"}],
+                                "usage": {"prompt_tokens": 3, "completion_tokens": 2},
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        MockUpstream {
+            base: format!("http://{addr}/v1/chat/completions"),
+            hits,
+        }
+    }
+
+    /// anthropic 客户端 + OpenAI 上游 → claude 模式（与 proxy_tests 同一构造口径）。
+    fn service(id: &str, openai_url: String) -> o2a_config::Service {
+        o2a_config::Service {
+            id: id.to_string(),
+            name: id.to_string(),
+            account: o2a_config::Account {
+                id: "acc-1".to_string(),
+                name: "账号A".to_string(),
+                api_key: "sk-test".to_string(),
+                openai_url,
+                anthropic_url: String::new(),
+                api: String::new(),
+                quota_source: "auto".to_string(),
+                quota: None,
+                defaults: Default::default(),
+            },
+            client: ClientKind::Anthropic,
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            model: "m-main".to_string(),
+            override_model: true,
+            max_tokens: 4096,
+            api: None,
+            upstream_api: o2a_config::UpstreamApi::OpenaiCompletions,
+            thinking_mode: o2a_config::ThinkingMode::Auto,
+            pricing_mode: o2a_config::PricingMode::Token,
+            pricing_extra: None,
+            pricing_raw: serde_json::Value::String(String::new()),
+            auth_token: String::new(),
+            enabled: true,
+            autostart: false,
+            models: Vec::new(),
+            models_map: ModelsMap::default(),
+            model_policy: ModelPolicy::Clamp,
+            mode_override: None,
+            extra_upstream_headers: Vec::new(),
+            via_entry: false,
+            entry: None,
+            kind: ServiceKind::Upstream,
+            members: Vec::new(),
+            providers: Vec::new(),
+        }
+    }
+
+    async fn spawn_service(mut svc: o2a_config::Service) -> u16 {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        svc.host = "127.0.0.1".into();
+        svc.port = port as i64;
+        let st = Arc::new(ServiceState::new(svc, None));
+        let router = build_router(st.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        port
+    }
+
+    async fn call(
+        method: &str,
+        port: u16,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut req = reqwest::Client::new().request(
+            reqwest::Method::from_bytes(method.as_bytes()).unwrap(),
+            format!("http://127.0.0.1:{port}{path}"),
+        );
+        if let Some(t) = token {
+            req = req.bearer_auth(t);
+        }
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let resp = req.send().await.unwrap();
+        let status = resp.status();
+        (status, resp.json::<Value>().await.unwrap_or(Value::Null))
+    }
+
+    /// 独立端口的方法门禁：非 GET/POST 一律 405，且不转发到上游；GET /health 与
+    /// POST 转发保持原语义。
+    #[tokio::test]
+    async fn non_get_post_methods_are_405_without_upstream_call() {
+        let mock = spawn_mock().await;
+        let mut svc = service("svc-gate", mock.base.clone());
+        svc.auth_token = "tk-gate".into();
+        let port = spawn_service(svc).await;
+
+        for method in ["PUT", "DELETE", "OPTIONS"] {
+            let (status, body) = call(
+                method,
+                port,
+                "/v1/chat/completions",
+                Some("tk-gate"),
+                Some(json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{method}: {body}");
+            assert_eq!(body["type"], "error", "{method}: {body}");
+            assert_eq!(body["error"]["type"], "api_error", "{method}: {body}");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("method not allowed"),
+                "{method}: {body}"
+            );
+        }
+        // OPTIONS 预检打到 /health 也不放行（GET 豁免只针对 GET 语义）
+        let (status, _) = call("OPTIONS", port, "/health", None, None).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        // 鉴权在门禁之前：无凭证的 PUT 是 401，不会被 405 掩盖
+        let (status, _) = call("PUT", port, "/v1/chat/completions", None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(
+            mock.hits.lock().unwrap().is_empty(),
+            "非 GET/POST 不得转发到上游: {:?}",
+            mock.hits.lock().unwrap()
+        );
+
+        // GET /health：鉴权豁免 + 200，不变
+        let (status, body) = call("GET", port, "/health", None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "ok");
+        assert!(mock.hits.lock().unwrap().is_empty());
+
+        // POST 转发：正常打到上游一次
+        let (status, _) = call(
+            "POST",
+            port,
+            "/v1/chat/completions",
+            Some("tk-gate"),
+            Some(
+                json!({"model": "client-m", "max_tokens": 16, "stream": false,
+                        "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let hits = mock.hits.lock().unwrap().clone();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].starts_with("POST "), "{hits:?}");
+    }
 }

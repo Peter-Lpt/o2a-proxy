@@ -220,7 +220,22 @@ pub fn anthropic_stop_reason(finish_reason: Option<&str>, has_tool_calls: bool) 
 }
 
 /// 将 Anthropic content blocks 转为纯文本字符串（对齐 `_extract_text`）。
+///
+/// 只做提取，丢弃的块在这里逐块告警（公共 API 拿不到角色/下标上下文，只能就块论块）。
+/// `convert_request` 走 [`extract_text_quiet`]：它掌握消息角色、下标与 tool_use_id，
+/// 能给出更准的定位，也避免同一次丢弃被两级告警各报一遍。
 pub fn extract_text(content: &Value) -> String {
+    extract_text_impl(content, true)
+}
+
+/// 与 [`extract_text`] 提取结果完全一致，但不打块级告警。
+/// 供调用方在更合适的位置（消息维度 / tool_result 维度）统一留痕，保证一次内容丢弃
+/// 只产生一条 WARN。
+pub(crate) fn extract_text_quiet(content: &Value) -> String {
+    extract_text_impl(content, false)
+}
+
+fn extract_text_impl(content: &Value, warn_blocks: bool) -> String {
     match content {
         Value::String(s) => s.clone(),
         Value::Array(blocks) => {
@@ -238,14 +253,29 @@ pub fn extract_text(content: &Value) -> String {
                         Some("tool_result") => match obj.get("content") {
                             Some(Value::String(s)) => parts.push(s.clone()),
                             Some(Value::Array(cbs)) => {
-                                for cb in cbs {
-                                    if cb.get("type").and_then(|t| t.as_str()) == Some("text") {
-                                        parts.push(
+                                // tool_result 的 content[] 只取 text：图片（Claude Code 的
+                                // 截图类工具结果正是这个形状）、文档等块会被丢弃，必须留痕，
+                                // 否则"工具结果里少了截图"在日志里完全看不出来。
+                                let tool_id = obj
+                                    .get("tool_use_id")
+                                    .or_else(|| obj.get("id"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                for (i, cb) in cbs.iter().enumerate() {
+                                    match cb.get("type").and_then(|t| t.as_str()) {
+                                        Some("text") => parts.push(
                                             cb.get("text")
                                                 .and_then(|t| t.as_str())
                                                 .unwrap_or("")
                                                 .into(),
-                                        );
+                                        ),
+                                        other => {
+                                            if warn_blocks {
+                                                tracing::warn!(
+                                                    "[convert] tool_result(tool_use_id={tool_id}) 的 content[{i}] block type={other:?} 不产生文本，内容被丢弃"
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -254,7 +284,11 @@ pub fn extract_text(content: &Value) -> String {
                         // 图片/文档/思考块不产出文本。图片与文档是有内容的输入，
                         // 丢掉必须留痕（静默丢内容比报错更难排查）。
                         other => {
-                            if matches!(other, Some("image") | Some("document") | Some("thinking"))
+                            if warn_blocks
+                                && matches!(
+                                    other,
+                                    Some("image") | Some("document") | Some("thinking")
+                                )
                             {
                                 tracing::warn!(
                                     "[convert] content block type={other:?} 不产生文本，内容被丢弃"

@@ -1190,15 +1190,20 @@ fn get_status_impl(state: &AppState) -> Result<serde_json::Value, String> {
         }
         out.push(svc);
     }
-    let entry_enabled = cfg
-        .get("entry")
-        .and_then(|e| e.get("enabled").and_then(|v| v.as_bool()))
+    // 入口按"服务形状"派生（services[] 里的 kind=entry 优先，否则由顶层 entry 块派生），
+    // 下面所有字段都从这一份派生结果取，避免多处各自读配置造成口径漂移。
+    let entry_svc = crate::proxy::entry_service(&cfg);
+    let entry_enabled = entry_svc
+        .as_ref()
+        .and_then(|s| s.get("enabled").and_then(|v| v.as_bool()))
         .unwrap_or(false);
-    let entry_port = cfg
-        .get("entry")
-        .and_then(|e| e.get("port").and_then(|p| p.as_u64()).map(|p| p as u16))
-        .filter(|&p| p > 0)
+    let entry_configured_port = entry_svc
+        .as_ref()
+        .and_then(|s| s.get("listen_address").and_then(|p| p.as_u64()))
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p > 0)
         .unwrap_or(o2a_config::DEFAULT_ENTRY_PORT);
+    let entry_port = entry_configured_port;
     // 聚合（统一入口）伪服务行：进入 services 列表，顶部运行列表 / 悬浮窗自动获得
     let entry_running = crate::proxy::entry_running(state);
     // 运行中先探一次 /status：拿真实监听端口与装载计数，之后一律以运行事实为准
@@ -1223,11 +1228,27 @@ fn get_status_impl(state: &AppState) -> Result<serde_json::Value, String> {
             }
         }
     }
+    // 展示名/启用态/参与账号等都来自派生出的入口服务；`id` 仍用 ENTRY_KEY 作为
+    // 前端选择键（聚合不是 services[] 里的一条时没有稳定位置），真实服务 id 另给 serviceId。
+    let entry_comment = entry_svc
+        .as_ref()
+        .and_then(|s| s.get("comment").and_then(|v| v.as_str()))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("聚合")
+        .to_string();
+    let entry_service_id = entry_svc
+        .as_ref()
+        .and_then(|s| s.get("id").and_then(|v| v.as_str()))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(o2a_config::ENTRY_SERVICE_ID)
+        .to_string();
     let mut entry_row = serde_json::json!({
         "id": crate::proxy::ENTRY_KEY,
-        "name": "聚合",
+        "serviceId": entry_service_id,
+        "kind": "entry",
+        "name": entry_comment,
         "running": entry_running,
-        "enabled": true,
+        "enabled": entry_enabled,
         "port": entry_live_port,
         "host": "127.0.0.1",
         // 前端服务行与顶部标签按 listen_address 取端口（与真实服务同一字段），两处都给全
@@ -1235,7 +1256,7 @@ fn get_status_impl(state: &AppState) -> Result<serde_json::Value, String> {
         "listen_host": "127.0.0.1",
         "mode": "entry",
         "model": "按模型名路由",
-        "comment": "聚合",
+        "comment": entry_comment,
         "isEntry": true,
     });
     // 任务快照（active / active_streams / 装载计数）：服务行与 entry 对象两处都给
@@ -1277,6 +1298,9 @@ fn get_status_impl(state: &AppState) -> Result<serde_json::Value, String> {
         "accounts": accounts_map,
         "entry": {
             "enabled": entry_enabled,
+            "id": entry_service_id,
+            "kind": "entry",
+            "name": entry_comment,
             // 运行中给真实端口，未运行给配置端口（前端展示与探测都以此为准）
             "port": entry_live_port,
             "configPort": entry_port,

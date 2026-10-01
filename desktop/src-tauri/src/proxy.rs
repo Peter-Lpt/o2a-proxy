@@ -575,41 +575,129 @@ pub fn stop_all(state: &AppState) -> Result<(), String> {
 /// 统一入口引擎在 children 表里的 key（区别于服务 id / comment）。
 pub const ENTRY_KEY: &str = "__entry__";
 
-/// 顶层 entry.port（缺省 11010）。
+/// 入口（聚合）统一按"服务形状"派生：桌面端与引擎读的是同一份字段。
+///
+/// 两种配置形状都认：
+/// - `services[]` 里已有 `kind: "entry"`（引擎在加载期会把顶层 `entry` 块编译成这种服务，
+///   用户也可以手写成服务）→ 直接用那一条；
+/// - 只有顶层 `entry` 块 → 按同一字段名派生成服务对象（id 固定 `svc-entry`）。
+///
+/// 返回对象字段：`id` / `kind` / `comment` / `listen_address` / `listen_host` /
+/// `members`（参与账号）/ `models` / `model` / `override_model` / `providers` /
+/// `auth_token` / `enabled` / `autostart`（= 顶层 `listen`）。
+pub fn entry_service(cfg: &serde_json::Value) -> Option<serde_json::Value> {
+    let from_services = cfg
+        .get("services")
+        .and_then(|v| v.as_array())
+        .and_then(|list| {
+            list.iter()
+                .find(|s| s.get("kind").and_then(|k| k.as_str()) == Some("entry"))
+        });
+    if let Some(svc) = from_services {
+        let mut out = svc.clone();
+        normalize_entry_service(&mut out, None);
+        return Some(out);
+    }
+    let e = cfg.get("entry")?.as_object()?;
+    let mut out = serde_json::json!({
+        "id": o2a_config::ENTRY_SERVICE_ID,
+        "kind": "entry",
+        "comment": e.get("comment").and_then(|v| v.as_str()).unwrap_or("聚合"),
+        "listen_address": e.get("port").cloned().unwrap_or(serde_json::json!(o2a_config::DEFAULT_ENTRY_PORT)),
+        "listen_host": "127.0.0.1",
+        "members": e.get("accounts").cloned().unwrap_or(serde_json::json!([])),
+        "models": e.get("models").cloned().unwrap_or(serde_json::json!([])),
+        "model": e.get("model").cloned().unwrap_or(serde_json::json!("")),
+        "override_model": e.get("override_model").cloned().unwrap_or(serde_json::json!(false)),
+        "providers": e.get("providers").cloned().unwrap_or(serde_json::json!({})),
+        "auth_token": e.get("auth_token").cloned().unwrap_or(serde_json::json!("")),
+        "enabled": e.get("enabled").cloned().unwrap_or(serde_json::json!(false)),
+        // 顶层 `listen` 的语义 = 随应用自动监听，对应服务的 autostart
+        "autostart": e.get("listen").cloned().unwrap_or(serde_json::json!(true)),
+    });
+    normalize_entry_service(&mut out, Some(e));
+    Some(out)
+}
+
+/// 统一入口服务对象的字段兜底（缺 id/comment/端口时给默认值，端口非法时回退缺省）。
+fn normalize_entry_service(
+    svc: &mut serde_json::Value,
+    entry_block: Option<&serde_json::Map<String, serde_json::Value>>,
+) {
+    let Some(obj) = svc.as_object_mut() else {
+        return;
+    };
+    let id = obj
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| o2a_config::ENTRY_SERVICE_ID.to_string());
+    obj.insert("id".into(), serde_json::json!(id));
+    obj.insert("kind".into(), serde_json::json!("entry"));
+    if !obj
+        .get("comment")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        obj.insert("comment".into(), serde_json::json!("聚合"));
+    }
+    let port_ok = obj
+        .get("listen_address")
+        .and_then(|p| p.as_u64())
+        .map(|p| p > 0 && p <= 65535)
+        .unwrap_or(false);
+    if !port_ok {
+        // 旧写法可能把端口放在顶层 entry.port（这里已由派生逻辑带入），非法就回退缺省
+        let fallback = entry_block
+            .and_then(|e| e.get("port"))
+            .and_then(|p| p.as_u64())
+            .filter(|p| *p > 0 && *p <= 65535)
+            .unwrap_or(o2a_config::DEFAULT_ENTRY_PORT as u64);
+        obj.insert("listen_address".into(), serde_json::json!(fallback));
+    }
+    if obj.get("members").is_none() {
+        obj.insert("members".into(), serde_json::json!([]));
+    }
+}
+
+/// 入口监听端口（缺省 11010）：来自派生出的入口服务，非法值回退缺省。
 pub fn entry_port(state: &AppState) -> u16 {
     crate::read_config_value(state)
         .ok()
-        .and_then(|c| c.get("entry").cloned())
-        .and_then(|e| e.get("port").and_then(|p| p.as_u64()).map(|p| p as u16))
-        .filter(|&p| p > 0)
+        .and_then(|c| entry_service(&c))
+        .and_then(|s| s.get("listen_address").and_then(|p| p.as_u64()))
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p > 0)
         .unwrap_or(o2a_config::DEFAULT_ENTRY_PORT)
 }
 
-/// 顶层 entry.enabled。
+/// 入口是否启用（`enabled`）。
 pub fn entry_enabled(state: &AppState) -> bool {
-    entry_bool(state, "enabled", false)
+    entry_field_bool(state, "enabled", false)
 }
 
-/// 顶层 entry.listen：聚合是否随应用自动监听端口。
-/// false = 聚合仍作为“构造出来的服务”存在（选择/路由表/重名指定都有效），
-/// 只是不自动占用端口，需要时手动启动。
+/// 是否随应用自动监听端口：服务形状里的 `autostart`（旧写法为顶层 `entry.listen`）。
+/// false = 聚合仍作为一条服务存在（选择/路由表/重名指定都有效），只是不自动占端口。
 pub fn entry_listen(state: &AppState) -> bool {
-    entry_bool(state, "listen", true)
+    entry_field_bool(state, "autostart", true)
 }
 
-fn entry_bool(state: &AppState, key: &str, default: bool) -> bool {
+fn entry_field_bool(state: &AppState, key: &str, default: bool) -> bool {
     crate::read_config_value(state)
         .ok()
-        .and_then(|c| c.get("entry").cloned())
-        .and_then(|e| e.get(key).and_then(|v| v.as_bool()))
+        .and_then(|c| entry_service(&c))
+        .and_then(|s| s.get(key).and_then(|v| v.as_bool()))
         .unwrap_or(default)
 }
 
-/// 聚合页勾选的参与账号（entry.accounts，值为账号 id 或显示名）；空 = 未做限制。
+/// 聚合页勾选的参与账号（派生对象的 `members`，值为账号 id 或显示名）；空 = 未做限制。
 pub fn entry_selected_accounts(cfg: &serde_json::Value) -> Vec<String> {
-    cfg.get("entry")
-        .and_then(|e| e.get("accounts"))
-        .and_then(|v| v.as_array())
+    entry_service(cfg)
+        .and_then(|s| s.get("members").cloned())
+        .and_then(|v| v.as_array().cloned())
         .map(|list| {
             list.iter()
                 .filter_map(|a| a.as_str())
@@ -1307,6 +1395,116 @@ mod tests {
             vec![19110],
             "与配置相同只留一个"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 入口按"服务形状"派生：顶层 entry 块 → 服务字段；services[] 里显式声明的入口优先。
+    #[test]
+    fn entry_service_derives_and_prefers_explicit_service() {
+        // 1) 只有 entry 块：字段按服务形状派生
+        let cfg = serde_json::json!({
+            "entry": {
+                "enabled": true,
+                "listen": false,
+                "port": 19150,
+                "accounts": ["acc-1", " acc-2 ", ""],
+                "models": ["m1"],
+                "model": "m1",
+                "providers": {"m1": "acc-1"},
+            }
+        });
+        let svc = entry_service(&cfg).expect("entry 块应派生出服务形状");
+        assert_eq!(svc["id"], o2a_config::ENTRY_SERVICE_ID);
+        assert_eq!(svc["kind"], "entry");
+        assert_eq!(svc["comment"], "聚合");
+        assert_eq!(svc["listen_address"], 19150);
+        assert_eq!(svc["enabled"], true);
+        assert_eq!(svc["autostart"], false, "listen=false 对应 autostart=false");
+        assert_eq!(svc["members"].as_array().unwrap().len(), 3);
+        assert_eq!(svc["models"][0], "m1");
+        assert_eq!(svc["providers"]["m1"], "acc-1");
+
+        // 2) services[] 里显式声明入口 → 用它，不被 entry 块覆盖
+        let cfg = serde_json::json!({
+            "entry": {"enabled": true, "port": 19150},
+            "services": [
+                {"id": "svc-1", "comment": "普通", "account": "a", "listen_address": 19151, "model": "m"},
+                {"id": "svc-entry-x", "kind": "entry", "comment": "聚合2", "listen_address": 19160,
+                 "members": ["acc-9"]},
+            ],
+        });
+        let svc = entry_service(&cfg).unwrap();
+        assert_eq!(svc["id"], "svc-entry-x");
+        assert_eq!(svc["comment"], "聚合2");
+        assert_eq!(svc["listen_address"], 19160);
+        assert_eq!(svc["members"][0], "acc-9");
+        // 缺 comment / 缺 members 时补默认，不 panic
+        let cfg = serde_json::json!({"services": [{"id": "e1", "kind": "entry"}]});
+        let svc = entry_service(&cfg).unwrap();
+        assert_eq!(svc["comment"], "聚合");
+        assert_eq!(svc["members"].as_array().unwrap().len(), 0);
+        assert_eq!(svc["listen_address"], o2a_config::DEFAULT_ENTRY_PORT);
+
+        // 3) 没有入口配置 → None（不影响老配置）
+        assert!(entry_service(&serde_json::json!({"services": []})).is_none());
+
+        // 4) 非法端口 → 回退缺省
+        let cfg = serde_json::json!({"entry": {"port": 70000}});
+        assert_eq!(
+            entry_service(&cfg).unwrap()["listen_address"],
+            o2a_config::DEFAULT_ENTRY_PORT
+        );
+    }
+
+    /// 入口各项读取统一走派生形状：两种配置形状给出同样的结果。
+    #[test]
+    fn entry_helpers_follow_service_shape() {
+        let root = std::env::temp_dir().join(format!("o2a-entry-shape-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&root);
+        let state = AppState {
+            root: root.clone(),
+            engine_binary: None,
+            settings_file: root.join("settings.json"),
+            persistent_config: false,
+            children: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            shared_float: Mutex::new(String::new()),
+            entry_port_seen: Mutex::new(None),
+        };
+        let write =
+            |v: serde_json::Value| std::fs::write(root.join("config.json"), v.to_string()).unwrap();
+
+        // 旧写法：顶层 entry 块
+        write(
+            serde_json::json!({"entry": {"enabled": true, "listen": false, "port": 19170,
+                                           "accounts": ["acc-1"]}}),
+        );
+        assert_eq!(entry_port(&state), 19170);
+        assert!(entry_enabled(&state));
+        assert!(!entry_listen(&state), "listen=false → 不随应用自动监听");
+        assert_eq!(
+            entry_selected_accounts(
+                &serde_json::from_str::<serde_json::Value>(
+                    &std::fs::read_to_string(root.join("config.json")).unwrap()
+                )
+                .unwrap()
+            ),
+            vec!["acc-1".to_string()]
+        );
+
+        // 新写法：services[] 里的 kind=entry
+        write(
+            serde_json::json!({"entry": {"enabled": false, "port": 19170},
+                                 "services": [{"id": "svc-e", "kind": "entry",
+                                               "listen_address": 19180, "enabled": true,
+                                               "autostart": true, "members": ["acc-2"]}]}),
+        );
+        assert_eq!(entry_port(&state), 19180, "显式入口服务优先");
+        assert!(entry_enabled(&state));
+        assert!(entry_listen(&state));
+        let cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(entry_selected_accounts(&cfg), vec!["acc-2".to_string()]);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

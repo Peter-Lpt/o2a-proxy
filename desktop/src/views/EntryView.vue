@@ -5,6 +5,10 @@
         <div class="fc-h">聚合
         </div>
         <div class="model-hint">聚合单位是<b>账号</b>。</div>
+        <div v-if="entryExplicitService" class="model-hint">
+          当前聚合写在 <code>services[]</code> 里（<code>{{ entryExplicitService.id }}</code>）：
+          本页字段保存后会同步到那条服务，端口与普通服务共用同一套冲突校验。
+        </div>
         <label class="inline"><input v-model="entryCfg.enabled" type="checkbox" /><span>启用聚合（统一入口）<span class="fc-sub">（关闭后不占用入口端口）</span></span></label>
         <label class="inline"><input v-model="entryCfg.listen" type="checkbox" /><span>随应用自动监听端口（关闭则需手动启动）</span></label>
         <div class="grid2">
@@ -279,6 +283,7 @@ import { rangeLabel } from "../stores/stats";
 import {
   entryAccounts,
   entryAccountAll,
+  entryExplicitService,
   entryAccountChoices,
   // 账号级分组（含「没有服务」的账号直达行）与无效勾选清理
   entryAccountGroups as accountGroups,

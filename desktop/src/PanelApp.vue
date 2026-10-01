@@ -186,6 +186,7 @@ import {
   entryNameCount,
   entryPortLive,
   entryRunning,
+  entryServiceId,
   toggleEntryRun,
 } from "./stores/services";
 import { normalizeAccountDefaults } from "./stores/accountDefaults";
@@ -678,6 +679,9 @@ async function loadConfig() {
     migrateAccounts(cfg);
     ensureSvcIds(cfg);
     ensureEntryCfg(cfg);
+    // 聚合若已写成 services[] 里的一条服务，先把它的字段同步进 entry 块：
+    // 配置页显示的就是实际生效的值，之后的编辑在保存时再同步回那条服务。
+    syncEntryFromExplicitService();
     // 配置重载后重新关联选中服务：优先按 id（稳定身份，改名不丢选中），
     // 其次按名称 / 端口（兼容）；找不到则回到“全部”，不静默跳到第一个服务。
     // 聚合选中不受影响（prevEntry 时 prevId/prevName 均为 null，走最后分支）。
@@ -902,7 +906,75 @@ function validateConfig(): string | null {
       return `账号 ${a.name || a.id} 未配置任何端点（OpenAI / Anthropic 至少填一个）`;
     }
   }
+  // 聚合（统一入口）按服务形状校验：它与普通服务共用端口、账号与名字空间
+  const entry = entryAsService();
+  void entry;
+  if (entry) {
+    const comment = String(entry.comment || "聚合").trim() || "聚合";
+    if (seen.has(comment)) {
+      return `聚合的显示名「${comment}」与服务备注重名：聚合也占一个名字空间，请改名其一`;
+    }
+    const port = Number(entry.listen_address);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return "聚合的监听端口无效（需为 1-65535 整数）";
+    }
+    const host = String(entry.listen_host || "127.0.0.1").trim() || "127.0.0.1";
+    const key = `${host}:${port}`;
+    if (entry.enabled) {
+      const owner = hostPort.get(key);
+      if (owner) {
+        return `端口冲突：聚合与服务「${owner}」同时监听 ${key}（聚合启动时会失败），请修改其一的端口`;
+      }
+      hostPort.set(key, "聚合");
+    }
+    const members: any[] = Array.isArray(entry.members) ? entry.members : [];
+    for (const m of members) {
+      const k = String(m || "").trim();
+      if (!k) continue;
+      const hit = (cfg.accounts || []).some(
+        (a: any) => String(a.id || "") === k || String(a.name || "") === k
+      );
+      if (!hit) {
+        return `聚合的参与账号「${k}」不存在（写账号 id 或显示名；留空 = 全部账号参与，会让聚合变空）`;
+      }
+    }
+    const models: any[] = Array.isArray(entry.models) ? entry.models : [];
+    if (models.some((m: any) => !String(m ?? "").trim())) {
+      return "聚合的模型白名单里有空条目，请删除后再保存";
+    }
+    const providers = entry.providers && typeof entry.providers === "object" ? entry.providers : {};
+    for (const [name, target] of Object.entries(providers)) {
+      if (!String(name || "").trim()) return "聚合的重名指定里有空模型名，请删除后再保存";
+      const t = String(target ?? "").trim();
+      const hit = (cfg.accounts || []).some(
+        (a: any) => String(a.id || "") === t || String(a.name || "") === t
+      );
+      if (!t || !hit) {
+        return `聚合的重名指定「${name}」的提供方「${t || "（空）"}」不是已配置的账号（写账号 id 或显示名）`;
+      }
+    }
+  }
   return null;
+}
+
+/** 聚合当前生效的"服务形状"（services[] 里显式声明的入口优先，否则由 entry 块派生）。 */
+function entryAsService(): any | null {
+  const explicit = (cfg.services || []).find(
+    (s: any) => String(s.kind || "").trim() === "entry"
+  );
+  const e: any = cfg.entry;
+  if (!explicit && !e) return null;
+  return {
+    id: explicit?.id || entryServiceId.value || "svc-entry",
+    kind: "entry",
+    comment: String(e?.comment || explicit?.comment || "聚合").trim() || "聚合",
+    listen_address: Number(e?.port) || Number(explicit?.listen_address) || 11010,
+    listen_host: "127.0.0.1",
+    members: Array.isArray(e?.accounts) ? e.accounts : [],
+    models: Array.isArray(e?.models) ? e.models : [],
+    providers: e?.providers && typeof e.providers === "object" ? e.providers : {},
+    enabled: !!e?.enabled,
+  };
 }
 
 // 旧配置（services 内嵌 url/key，无 accounts）自动迁移为新结构
@@ -950,7 +1022,46 @@ function migrateAccounts(c: any) {
   });
 }
 
+/** 入口若已写成 services[] 里的一条服务，载入时把它的字段同步进 entry 块（配置页据此显示）。 */
+function syncEntryFromExplicitService() {
+  const explicit = (cfg.services || []).find(
+    (s: any) => String(s.kind || "").trim() === "entry"
+  );
+  if (!explicit) return;
+  const e: any = cfg.entry || (cfg.entry = {});
+  if (typeof explicit.enabled === "boolean") e.enabled = explicit.enabled;
+  if (typeof explicit.autostart === "boolean") e.listen = explicit.autostart;
+  if (Number(explicit.listen_address) > 0) e.port = Number(explicit.listen_address);
+  if (typeof explicit.auth_token === "string") e.auth_token = explicit.auth_token;
+  if (Array.isArray(explicit.members)) e.accounts = explicit.members.slice();
+  if (Array.isArray(explicit.models)) e.models = explicit.models.slice();
+  if (typeof explicit.model === "string") e.model = explicit.model;
+  if (typeof explicit.override_model === "boolean") e.override_model = explicit.override_model;
+  if (explicit.providers && typeof explicit.providers === "object") {
+    e.providers = { ...explicit.providers };
+  }
+}
+
+/** 入口若已写成 services[] 里的一条服务，保存时把配置页改过的字段同步过去（id 保留）。 */
+function syncExplicitEntryService() {
+  const explicit = (cfg.services || []).find(
+    (s: any) => String(s.kind || "").trim() === "entry"
+  );
+  if (!explicit) return;
+  const e: any = cfg.entry || {};
+  if (typeof e.enabled === "boolean") explicit.enabled = e.enabled;
+  if (typeof e.listen === "boolean") explicit.autostart = e.listen;
+  if (Number(e.port) > 0) explicit.listen_address = Number(e.port);
+  if (typeof e.auth_token === "string") explicit.auth_token = e.auth_token;
+  if (Array.isArray(e.accounts)) explicit.members = e.accounts.slice();
+  if (Array.isArray(e.models)) explicit.models = e.models.slice();
+  if (typeof e.model === "string") explicit.model = e.model;
+  if (typeof e.override_model === "boolean") explicit.override_model = e.override_model;
+  if (e.providers && typeof e.providers === "object") explicit.providers = { ...e.providers };
+}
+
 function normalizeConfig() {
+  syncExplicitEntryService();
   (cfg.services || []).forEach((s: any) => {
     s.comment = String(s.comment || "").trim();
     s.listen_address = Number(s.listen_address);

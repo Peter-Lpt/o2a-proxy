@@ -204,6 +204,17 @@ fn acquire_file_lock(path: &Path) -> Option<SummaryLock> {
     }
 }
 
+/// 文件是否"在 `cutoff` 之前就没被访问过"。
+/// atime 取不到时回退 mtime：宁可多留一会儿陈旧文件，也不能把可能正在被读写的
+/// 文件当成陈旧删掉。
+fn accessed_before(
+    meta: &fs::Metadata,
+    mtime: std::time::SystemTime,
+    cutoff: std::time::SystemTime,
+) -> bool {
+    meta.accessed().unwrap_or(mtime) < cutoff
+}
+
 /// summary 原子写：同目录临时文件 → write_all → sync_all → rename 覆盖。
 /// rename 在同一目录内是原子替换，读者要么看到旧内容要么看到新内容，不会读到半截
 /// JSON；任何一步失败都不动已有 summary（临时文件尽力清理），由调用方 warn。
@@ -290,13 +301,28 @@ impl CacheStats {
     /// 启动时清理超过保留天数的文件（含 summary 子目录）。
     /// `retention_days <= 0` 表示不清理（保留全部历史）：此前的 `max(0)` 让 0 退化成
     /// "cutoff = 现在"，启动一次就把所有历史删干净。
+    ///
+    /// 除数据文件（`.jsonl` / `.json`）外，这里也收拾两类边角文件：
+    /// `.{name}.{pid}.{seq}.tmp`（原子写 summary 残留的临时文件，进程崩溃时留下）
+    /// 与 `<date>.json.lock`（summary 的跨进程锁文件）。
+    /// 它们都不承载数据，但不该在可能被使用时删掉，所以年龄门槛取"保留期与 1 天
+    /// 中的更严者"；锁文件还要额外满足"至少 1 天没被访问"。
     fn cleanup_old_files(&self) {
         if self.cfg.retention_days <= 0 {
             tracing::info!("[CACHE] retention_days<=0 已禁用清理，保留全部历史");
             return;
         }
-        let cutoff = std::time::SystemTime::now()
-            - std::time::Duration::from_secs((self.cfg.retention_days as u64) * 86400);
+        let now = std::time::SystemTime::now();
+        let retention_age = Duration::from_secs((self.cfg.retention_days as u64) * 86400);
+        let cutoff = now - retention_age;
+        // 锁 / 临时文件的兜底下限：至少闲置 1 天才算陈旧。临时文件的写入窗口只有一次
+        // rename 的时间，锁文件则可能长期存在，宁晚删不误删。
+        let ancillary_cutoff = now - retention_age.max(Duration::from_secs(86400));
+        // 锁文件的访问门槛（1 天）。flock 不会更新 mtime：一个锁文件可能被反复加锁/解锁
+        // 多年而 mtime 一直很旧，所以只看 mtime 会误删"很老但正被持有"的锁。删除正在
+        // 被持有的锁会让后来者在新的 inode 上加锁，互斥就此失效；锁文件被删本身不影响
+        // 正确性（下次会重建），损失的是这段并发窗口的保护，所以这里多要一道 atime。
+        let lock_idle_cutoff = now - Duration::from_secs(86400);
         let mut dirs = vec![
             self.cfg.stats_dir.clone(),
             self.cfg.stats_dir.join("summary"),
@@ -314,16 +340,22 @@ impl CacheStats {
             };
             for e in entries.flatten() {
                 let p = e.path();
-                let keep = matches!(
-                    p.extension().and_then(|x| x.to_str()),
-                    Some("jsonl" | "json")
-                );
-                if !keep {
+                let Some(ext) = p.extension().and_then(|x| x.to_str()) else {
                     continue;
-                }
+                };
                 let Ok(meta) = e.metadata() else { continue };
                 let Ok(mtime) = meta.modified() else { continue };
-                if mtime < cutoff {
+                let stale = match ext {
+                    // 数据文件：原保留期规则不变（`get_all_summary` 只按 `json` 扩展名
+                    // 取日期列表，`.json.lock` 的扩展名是 `lock`，不会混进日期并集）。
+                    "jsonl" | "json" => mtime < cutoff,
+                    "tmp" => mtime < ancillary_cutoff,
+                    "lock" => {
+                        mtime < ancillary_cutoff && accessed_before(&meta, mtime, lock_idle_cutoff)
+                    }
+                    _ => false,
+                };
+                if stale {
                     let _ = fs::remove_file(&p);
                     tracing::info!("[CACHE] Cleaned up old file: {}", p.display());
                 }

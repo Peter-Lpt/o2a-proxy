@@ -5,9 +5,37 @@ use o2a_config::{Service, ThinkingMode};
 use serde_json::{json, Map, Value};
 
 use crate::common::{
-    budget_to_effort, extract_text, infer_thinking_style_with_model, key, obj_or_empty,
-    tool_choice_any, truthy,
+    budget_to_effort, extract_text, extract_text_quiet, infer_thinking_style_with_model, key,
+    obj_or_empty, tool_choice_any, truthy,
 };
+
+/// tool_result 的 content → 文本。文本照旧提取；非文本块（截图类图片最典型）此前被
+/// 静默丢弃，这里补一条带 tool_use_id 与下标的告警。用 quiet 提取是为了让一次丢弃
+/// 只报一条：`extract_text` 会逐块各报一次，且拿不到工具调用 id。
+fn tool_result_text(tool_use_id: &str, content: &Value) -> String {
+    let text = extract_text_quiet(content);
+    let Some(blocks) = content.as_array() else {
+        return text;
+    };
+    let dropped: Vec<String> = blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.get("type").and_then(Value::as_str) != Some("text"))
+        .map(|(i, b)| {
+            format!(
+                "content[{i}] type={:?}",
+                b.get("type").and_then(Value::as_str)
+            )
+        })
+        .collect();
+    if !dropped.is_empty() {
+        tracing::warn!(
+            "[convert] tool_result(tool_use_id={tool_use_id}) 含不产生文本的块，内容被丢弃（{}）",
+            dropped.join("、")
+        );
+    }
+    text
+}
 
 /// Anthropic Messages → OpenAI chat completions（对齐 `convert_request`）。
 pub fn convert_request(req: &Value, service: &Service) -> Value {
@@ -65,7 +93,8 @@ pub fn convert_request(req: &Value, service: &Service) -> Value {
                             // 缺 tool_use_id 无法形成合法 tool 消息（上游会 400）：跳过
                             continue;
                         }
-                        let text = extract_text(b.get("content").unwrap_or(&json!("")));
+                        let text =
+                            tool_result_text(&tool_id, b.get("content").unwrap_or(&json!("")));
                         messages.push(json!({
                             "role": "tool",
                             "tool_call_id": tool_id,
@@ -92,7 +121,13 @@ pub fn convert_request(req: &Value, service: &Service) -> Value {
                 if has_tool_uses {
                     let mut text_parts: Vec<String> = Vec::new();
                     let mut tool_calls: Vec<Value> = Vec::new();
-                    for block in blocks {
+                    // 非 text/tool_use 的块（图片/文档/thinking 等）不会被转发：原先的
+                    // 裸 `_ => {}` 把它们静默吞掉，这里连下标一起留痕。
+                    // 其中 thinking 属于有意丢弃（不属于 OpenAI 消息形状），多轮回传时每轮都会
+                    // 出现，按 info 级别留痕；真正会丢用户内容的 image/document 才升到 warn。
+                    let mut dropped: Vec<String> = Vec::new();
+                    let mut dropped_media = false;
+                    for (i, block) in blocks.iter().enumerate() {
                         let Some(b) = block.as_object() else {
                             continue;
                         };
@@ -110,7 +145,29 @@ pub fn convert_request(req: &Value, service: &Service) -> Value {
                                     .unwrap_or_else(|_| "{}".into()),
                                 },
                             })),
-                            _ => {}
+                            other => {
+                                if matches!(other, Some("image") | Some("document")) {
+                                    dropped_media = true;
+                                }
+                                dropped.push(format!(
+                                    "下标={i} type={:?}",
+                                    other.unwrap_or("<无 type>")
+                                ));
+                            }
+                        }
+                    }
+                    if !dropped.is_empty() {
+                        // 整条消息仍会转发（文本与 tool_use 都在），丢的只是这几个块：
+                        // 一条消息只报一条，避免与消息级告警重复。
+                        let detail = dropped.join("、");
+                        if dropped_media {
+                            tracing::warn!(
+                                "[convert] role=assistant 的消息块不产生文本，图片/文档内容被丢弃（{detail}）"
+                            );
+                        } else {
+                            tracing::info!(
+                                "[convert] role=assistant 的消息块不产生文本（{detail}）"
+                            );
                         }
                     }
                     let mut oai_msg = json!({"role": "assistant", "content": null});
@@ -126,8 +183,10 @@ pub fn convert_request(req: &Value, service: &Service) -> Value {
             }
         }
 
-        // 普通文本消息 - 转为纯文本（DashScope 不支持 content blocks 格式）
-        let text = extract_text(content);
+        // 普通文本消息 - 转为纯文本（DashScope 不支持 content blocks 格式）。
+        // 用 quiet 提取：块级丢弃与"整条消息未转发"由下面按消息维度二选一告警，
+        // 否则纯图片消息会被 extract_text 与这里各报一次（同一次丢弃两条 WARN）。
+        let text = extract_text_quiet(content);
         if text.is_empty() {
             // 纯 thinking 等空 content 消息直接跳过（部分上游拒绝空 content）；
             // 但「有块却转不出文本」（如图片专发一轮）必须留痕。
@@ -138,6 +197,20 @@ pub fn convert_request(req: &Value, service: &Service) -> Value {
                 );
             }
             continue;
+        }
+        // 消息会转发，但同一条消息里的非文本块没有跟着过去：逐块留痕。
+        // 这条与上面的"整条未转发"互斥（text 为空/非空），同一条消息只会命中一条。
+        if let Some(blocks) = content.as_array() {
+            for (i, b) in blocks.iter().enumerate() {
+                let Some(t) = b.get("type").and_then(Value::as_str) else {
+                    continue;
+                };
+                if t != "text" {
+                    tracing::warn!(
+                        "[convert] role={role} 的消息块 type={t:?} 不产生文本，内容被丢弃（下标={i}）"
+                    );
+                }
+            }
         }
         messages.push(json!({"role": role, "content": text}));
     }
