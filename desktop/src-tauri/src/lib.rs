@@ -805,6 +805,9 @@ fn save_config(state: State<'_, AppState>, mut cfg: serde_json::Value) -> Result
     // service_ids.json，先校验才能保证「拒绝保存时一个文件都不写」。
     ensure_parsable(&config_path(&state))?;
     ensure_parsable(&auth_path(&state))?;
+    // 汇总形状收口：聚合在磁盘上就是 services[] 里的一条服务（顶层 entry 块折进去并删除）。
+    // 放在 id 稳定化之前：折出来的入口服务要参与 id 登记，否则下次加载会换身份、历史统计失联。
+    crate::proxy::canonicalize_entry_shape(&mut cfg);
     // 服务 id 稳定化：保存前补齐缺失/重复 id，并把 (comment, id) 对齐到
     // service_ids.json 登记表。避免面板内存/旧快照保存时把“临时生成的 id”写入
     // config 却不同步登记表，导致下次 id 丢失后引擎又随机生成新 id、历史统计失联。
@@ -1021,6 +1024,10 @@ fn reload_engine_impl(state: &AppState) -> Result<serde_json::Value, String> {
         }
     }
     for s in &services {
+        // 入口服务由上面的入口分支重载过了（同一进程、同一 /_reload），别重复发一次
+        if s.get("kind").and_then(|k| k.as_str()) == Some("entry") {
+            continue;
+        }
         let host = s
             .get("listen_host")
             .and_then(|v| v.as_str())
@@ -1138,6 +1145,11 @@ fn get_status_impl(state: &AppState) -> Result<serde_json::Value, String> {
             .map(|a| a.as_slice())
             .unwrap_or_default()
         {
+            // 入口服务不在普通服务行里出现：它有下面单独派生的聚合行（带真实端口、
+            // 任务快照与参与账号），否则状态列表/托盘/悬浮窗会同一实体出现两行。
+            if s.get("kind").and_then(|k| k.as_str()) == Some("entry") {
+                continue;
+            }
             let mode = s.get("mode").and_then(|m| m.as_str()).unwrap_or("claude");
             if mode != "claude" && mode != "codex" && mode != "direct" && mode != "auto" {
                 continue;

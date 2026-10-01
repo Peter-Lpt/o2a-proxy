@@ -305,11 +305,16 @@ o2a-engine                      # 读 /etc/o2a-proxy/config.json
 **账号没有服务也参与**：入口为它合成「账号直达」服务（不占端口、不进服务名表），用账号端点 + 密钥直接转发 ——
 聚合的单位是账号，服务只是策略与计价的载体。
 
-**两种写法等价**：聚合既可以只写顶层 `entry` 块（桌面端保存的形式），也可以写成 `services[]` 里的一条
-`kind: "entry"` 服务（引擎加载期会把顶层 `entry` 块编译成同一条服务，两个方向的字段一一对应：
-`accounts`↔`members`、`listen`↔`autostart`、`port`↔`listen_address`）。写成服务时它可以自定义 `id` 与显示名，
-并和普通服务共用同一套端口、账号与名字空间校验；桌面端「聚合」页读取的是同一份派生结果，
-保存时会把页面上的改动同步回那条服务，两边不会各说各话。
+**聚合就是一条服务**：磁盘上的规范形状是 `services[]` 里 `kind: "entry"` 的一条服务，字段与普通服务一一对应 ——
+`accounts`↔`members`、`listen`↔`autostart`、`port`↔`listen_address`，另有 `models` / `model` /
+`override_model` / `providers` / `auth_token` / `enabled`。它可以自定义 `id` 与显示名（默认 `svc-entry` / 「聚合」），
+并和普通服务共用同一套端口、账号与名字空间校验。
+顶层 `entry` 块是历史写法、仍可作为**输入**（引擎加载期会把它编译成同一条服务），
+但桌面端保存时会把它折进 `services[]` 并删掉块本身 —— 磁盘上只保留一种形状。
+「聚合」页编辑的就是这条服务（面板内部维护一份镜像，读入时从服务派生、保存时同步回服务）。
+
+> 升级提示：旧引擎不认 `services[]` 里的 `kind: "entry"`，因此**面板与引擎要同版本升级**；
+> 升级后用面板保存一次配置即完成形状收口（无需手工改 `config.json`）。
 
 **升级旧统计**：旧记录可能带 `via` 等旁挂字段、也可能缺 `no_cost` 快照，用
 `scripts/migrate_stats_records.py` 一次批处理即可（默认 dry-run，`--apply` 落盘且逐文件备份为

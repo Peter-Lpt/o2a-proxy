@@ -262,7 +262,13 @@ import { computed, ref } from "vue";
 import { fmtCost, fmtNum, fmtPct } from "../api";
 import { hitTier, todayLiveRecords } from "../format";
 import { cfg, selected } from "../stores/config";
-import { anyRunning, entryRunning, serviceList } from "../stores/services";
+import {
+  anyRunning,
+  entryDisplayName,
+  entryPortLive,
+  entryRunning,
+  serviceList,
+} from "../stores/services";
 import { status } from "../stores/config";
 import {
   calOpen,
@@ -443,6 +449,8 @@ const breakdownTotal = computed(() =>
 
 // 服务名 → 监听端口（配置里的 listen_address；聚合行用 status 的入口端口）
 function svcPort(name: string): number | string {
+  // 聚合本身就是一条服务（记录层 service=入口），端口取运行中上报的真实端口
+  if (String(name || "") === entryDisplayName.value) return entryPortLive.value;
   const s = (serviceList.value as any[]).find((x) => String(x.comment) === String(name));
   if (s) return s.listen_address ?? "?";
   const st = (status.services || []).find((x: any) => String(x.name) === String(name));
@@ -453,6 +461,9 @@ function svcPort(name: string): number | string {
  *  但它没有监听端口（引擎进程内合成，不绑端口）。 */
 function svcKnown(name: string): boolean {
   const n = String(name || "");
+  // 聚合是配置里的一条服务（services[] kind=entry），但它不在普通服务列表里，
+  // 所以这里显式认它，避免把聚合行误标成"历史（已不在配置中）"。
+  if (n && n === entryDisplayName.value) return true;
   if ((serviceList.value as any[]).some((x) => String(x.comment || "") === n)) return true;
   return (status.services || []).some((x: any) => !x.isEntry && String(x.name || "") === n);
 }

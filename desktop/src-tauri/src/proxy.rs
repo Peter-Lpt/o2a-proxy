@@ -551,6 +551,11 @@ pub fn start_autostart(state: &AppState) -> Result<(), String> {
         if !auto || !is_service_enabled(s) {
             continue;
         }
+        // 入口服务由聚合自己的路径启动（children 里用 ENTRY_KEY 记账），这里必须跳过：
+        // 否则会再 spawn 一个进程去抢同一个端口。
+        if s.get("kind").and_then(|k| k.as_str()) == Some("entry") {
+            continue;
+        }
         let Some(name) = service_start_key(s) else {
             continue;
         };
@@ -661,6 +666,139 @@ fn normalize_entry_service(
     if obj.get("members").is_none() {
         obj.insert("members".into(), serde_json::json!([]));
     }
+}
+
+/// 把配置规范化成"聚合就是 `services[]` 里的一条服务"这一种形状。
+///
+/// 顶层 `entry` 块是历史写法（引擎加载期会把它编译成入口服务），这里在**保存前**把它
+/// 折算进 `services[]` 并删掉块本身 —— 磁盘上只留一种形状，读取端、校验、服务列表都
+/// 不再需要"两套写法"。两种形状同时存在时以块的字段为准（它是用户在聚合页编辑的那份），
+/// 但保留服务上的 id / 显示名与其它字段。返回是否发生了改写。
+pub fn canonicalize_entry_shape(cfg: &mut serde_json::Value) -> bool {
+    let Some(root) = cfg.as_object_mut() else {
+        return false;
+    };
+    let block = root
+        .get("entry")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    // services[] 里已有的入口服务（按 kind 找；没有 kind 但 id/名字等于入口身份的也算）
+    let entry_id_pref = block
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(o2a_config::ENTRY_SERVICE_ID)
+        .to_string();
+    let entry_name_pref = block
+        .get("comment")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("聚合")
+        .to_string();
+    let mut services: Vec<serde_json::Value> = root
+        .get("services")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let existing = services.iter().position(|s| {
+        s.get("kind").and_then(|k| k.as_str()) == Some("entry")
+            || s.get("id").and_then(|v| v.as_str()) == Some(entry_id_pref.as_str())
+    });
+    let block_present = root.contains_key("entry");
+    if !block_present && existing.is_none() {
+        return false; // 没有聚合配置，别凭空造一条
+    }
+
+    // 由块派生/合并出入口服务对象
+    let mut svc = match existing {
+        Some(i) => services[i].clone(),
+        None => serde_json::json!({
+            "id": entry_id_pref,
+            "kind": "entry",
+            "comment": entry_name_pref,
+            "listen_host": "127.0.0.1",
+        }),
+    };
+    {
+        let Some(obj) = svc.as_object_mut() else {
+            return false;
+        };
+        obj.insert("kind".into(), serde_json::json!("entry"));
+        if !obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        {
+            obj.insert("id".into(), serde_json::json!(entry_id_pref));
+        }
+        if !obj
+            .get("comment")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        {
+            obj.insert("comment".into(), serde_json::json!(entry_name_pref));
+        }
+        // 块存在时，块里的字段是用户在聚合页编辑的那份 → 覆盖到服务上
+        let map = |k: &str, from: &serde_json::Map<String, serde_json::Value>| from.get(k).cloned();
+        if block_present {
+            if let Some(v) = map("enabled", &block) {
+                obj.insert("enabled".into(), v);
+            }
+            if let Some(v) = map("listen", &block) {
+                // 配置页的 listen ↔ 服务的 autostart
+                obj.insert("autostart".into(), v);
+            }
+            if let Some(v) = map("port", &block) {
+                obj.insert("listen_address".into(), v);
+            }
+            if let Some(v) = map("auth_token", &block) {
+                obj.insert("auth_token".into(), v);
+            }
+            if let Some(v) = map("accounts", &block) {
+                obj.insert("members".into(), v);
+            }
+            if let Some(v) = map("models", &block) {
+                obj.insert("models".into(), v);
+            }
+            if let Some(v) = map("model", &block) {
+                obj.insert("model".into(), v);
+            }
+            if let Some(v) = map("override_model", &block) {
+                obj.insert("override_model".into(), v);
+            }
+            if let Some(v) = map("providers", &block) {
+                obj.insert("providers".into(), v);
+            }
+        }
+        if obj.get("listen_host").is_none() {
+            obj.insert("listen_host".into(), serde_json::json!("127.0.0.1"));
+        }
+        if obj.get("members").is_none() {
+            obj.insert("members".into(), serde_json::json!([]));
+        }
+        if obj.get("models").is_none() {
+            obj.insert("models".into(), serde_json::json!([]));
+        }
+        if obj.get("providers").is_none() {
+            obj.insert("providers".into(), serde_json::json!({}));
+        }
+        if obj.get("override_model").is_none() {
+            obj.insert("override_model".into(), serde_json::json!(false));
+        }
+    }
+    normalize_entry_service(&mut svc, if block_present { Some(&block) } else { None });
+    match existing {
+        Some(i) => services[i] = svc,
+        None => services.push(svc),
+    }
+    root.insert("services".into(), serde_json::Value::Array(services));
+    root.remove("entry");
+    true
 }
 
 /// 入口监听端口（缺省 11010）：来自派生出的入口服务，非法值回退缺省。
@@ -1506,5 +1644,127 @@ mod tests {
                 .unwrap();
         assert_eq!(entry_selected_accounts(&cfg), vec!["acc-2".to_string()]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 保存时把顶层 entry 块折成 services[] 里的入口服务，并删掉块本身。
+    #[test]
+    fn canonicalize_entry_shape_folds_block_into_service() {
+        // 1) 只有 entry 块 → 造出入口服务并删块
+        let mut cfg = serde_json::json!({
+            "entry": {"enabled": true, "listen": false, "port": 19190,
+                      "auth_token": "tk", "accounts": ["acc-1"], "models": ["m1"],
+                      "model": "m1", "override_model": true, "providers": {"m1": "acc-1"}},
+            "services": [{"id": "svc-1", "comment": "别的", "account": "acc-1",
+                          "listen_address": 19191, "model": "m"}],
+        });
+        assert!(canonicalize_entry_shape(&mut cfg));
+        assert!(cfg.get("entry").is_none(), "块应被删除: {cfg}");
+        let svcs = cfg["services"].as_array().unwrap();
+        assert_eq!(svcs.len(), 2, "入口服务应追加成一条: {cfg}");
+        let e = svcs.iter().find(|s| s["kind"] == "entry").unwrap();
+        assert_eq!(e["id"], o2a_config::ENTRY_SERVICE_ID);
+        assert_eq!(e["comment"], "聚合");
+        assert_eq!(e["listen_address"], 19190);
+        assert_eq!(e["autostart"], false, "listen=false ↔ autostart=false");
+        assert_eq!(e["enabled"], true);
+        assert_eq!(e["auth_token"], "tk");
+        assert_eq!(e["members"][0], "acc-1");
+        assert_eq!(e["models"][0], "m1");
+        assert_eq!(e["override_model"], true);
+        assert_eq!(e["providers"]["m1"], "acc-1");
+        // 入口字段仍能派生出来（聚合页/状态行读的就是它）
+        assert_eq!(entry_port_of(&cfg), 19190);
+        assert!(entry_enabled_of(&cfg));
+
+        // 2) 两种形状同时存在 → 以块为准，保留服务上的 id/显示名，不重复添加
+        let mut cfg = serde_json::json!({
+            "entry": {"enabled": false, "port": 19195, "accounts": ["acc-2"]},
+            "services": [
+                {"id": "svc-entry-x", "kind": "entry", "comment": "我的聚合",
+                 "listen_address": 19196, "members": ["acc-9"], "enabled": true},
+            ],
+        });
+        assert!(canonicalize_entry_shape(&mut cfg));
+        assert!(cfg.get("entry").is_none());
+        let svcs = cfg["services"].as_array().unwrap();
+        assert_eq!(svcs.len(), 1, "不该多出一条: {cfg}");
+        assert_eq!(svcs[0]["id"], "svc-entry-x", "服务 id 保留");
+        assert_eq!(svcs[0]["comment"], "我的聚合", "服务显示名保留");
+        assert_eq!(svcs[0]["listen_address"], 19195, "端口以块为准");
+        assert_eq!(svcs[0]["enabled"], false);
+        assert_eq!(svcs[0]["members"][0], "acc-2");
+
+        // 3) 只有入口服务（新写法）→ 形状不动：不造块、不增删服务、id/显示名不变
+        //    （可选的 members/models/providers 等缺失字段会被补齐，属归一化而非形状变化）
+        let mut cfg = serde_json::json!({
+            "services": [{"id": "svc-entry", "kind": "entry", "comment": "聚合",
+                          "listen_address": 19197}],
+        });
+        canonicalize_entry_shape(&mut cfg);
+        assert!(cfg.get("entry").is_none(), "不该凭空造出 entry 块");
+        let svcs = cfg["services"].as_array().unwrap();
+        assert_eq!(svcs.len(), 1);
+        assert_eq!(svcs[0]["id"], "svc-entry");
+        assert_eq!(svcs[0]["comment"], "聚合");
+        assert_eq!(svcs[0]["listen_address"], 19197);
+        assert_eq!(svcs[0]["members"].as_array().unwrap().len(), 0);
+
+        // 4) 两者都没有 → 不凭空造服务
+        let mut cfg = serde_json::json!({"services": [], "accounts": []});
+        assert!(!canonicalize_entry_shape(&mut cfg));
+        assert!(cfg["services"].as_array().unwrap().is_empty());
+    }
+
+    /// 测试内的小helper：从配置直接派生入口端口/启用态。
+    fn entry_port_of(cfg: &serde_json::Value) -> u16 {
+        entry_service(cfg)
+            .and_then(|s| s.get("listen_address").and_then(|v| v.as_u64()))
+            .map(|p| p as u16)
+            .unwrap_or(0)
+    }
+
+    fn entry_enabled_of(cfg: &serde_json::Value) -> bool {
+        entry_service(cfg)
+            .and_then(|s| s.get("enabled").and_then(|v| v.as_bool()))
+            .unwrap_or(false)
+    }
+
+    /// 保存后的磁盘形状必须能被引擎装载：入口块折进 services[] 后，引擎应当把它
+    /// 编译成入口服务（kind=entry、id/端口/参与账号/白名单都对），不再依赖顶层块。
+    #[test]
+    fn canonicalized_config_loads_as_entry_service() {
+        let dir = std::env::temp_dir().join(format!("o2a-canon-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let mut cfg = serde_json::json!({
+            "auth_token": "tk",
+            "accounts": [{"id": "acc-1", "name": "a1", "api_key": "k",
+                          "openai_url": "http://127.0.0.1:1/v1"}],
+            "entry": {"enabled": true, "listen": true, "port": 19199,
+                      "accounts": ["acc-1"], "models": ["m1"], "override_model": false},
+            "services": [{"id": "svc-1", "comment": "s1", "account": "acc-1",
+                          "listen_address": 19198, "model": "m1", "models": ["m1"]}],
+        });
+        assert!(canonicalize_entry_shape(&mut cfg));
+        std::fs::write(&path, cfg.to_string()).unwrap();
+
+        let services = o2a_config::load_config_at(&path);
+        let entry = services
+            .iter()
+            .find(|s| s.is_entry())
+            .expect("折出来的入口服务应被引擎装载成 kind=entry");
+        assert_eq!(entry.id, o2a_config::ENTRY_SERVICE_ID);
+        assert_eq!(entry.port, 19199, "端口应来自 entry.port");
+        assert!(entry.enabled, "enabled 应跟随 entry.enabled");
+        assert!(entry.autostart, "listen=true ↔ autostart=true");
+        assert_eq!(entry.members, vec!["acc-1".to_string()]);
+        // 顶层块已删除，引擎仍能装出入口服务（不再依赖它）
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(raw.get("entry").is_none());
+        // 普通服务不受影响
+        assert!(services.iter().any(|s| s.id == "svc-1" && !s.is_entry()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

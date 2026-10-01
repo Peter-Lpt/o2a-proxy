@@ -15,7 +15,12 @@ import { cacheKey, modelCache, performFetchModels } from "../composables/useMode
 // ---------- 列表与运行态 ----------
 
 export const serviceList = computed(() =>
-  (cfg.services || []).filter((s: any) => s.comment || s === selectedSvc.value)
+  (cfg.services || []).filter(
+    (s: any) =>
+      // 显式声明的入口服务由顶部「聚合」标签代表，不在普通服务列表里再出现一次
+      (String(s.kind || "").trim() !== "entry" || s === selectedSvc.value) &&
+      (s.comment || s === selectedSvc.value)
+  )
 );
 
 export const runningMap = computed<Record<string, boolean>>(() => {
@@ -267,6 +272,29 @@ export const floatService = computed(() =>
  * 才补字段导致「未保存改动」误报。
  */
 export function ensureEntryCfg(c: any) {
+  // 磁盘上聚合已经是 services[] 里的一条服务（保存时会折进去），配置页仍然编辑一份
+  // `entry` 镜像：读取时从入口服务派生，保存时再同步回服务。这样表单绑定不用改，
+  // 而磁盘只有一种形状。
+  const explicit = (c.services || []).find(
+    (s: any) => String(s.kind || "").trim() === "entry"
+  );
+  if ((!c.entry || typeof c.entry !== "object") && explicit) {
+    c.entry = {
+      enabled: typeof explicit.enabled === "boolean" ? explicit.enabled : false,
+      listen: typeof explicit.autostart === "boolean" ? explicit.autostart : true,
+      port: Number(explicit.listen_address) > 0 ? Number(explicit.listen_address) : 11010,
+      auth_token: typeof explicit.auth_token === "string" ? explicit.auth_token : "",
+      accounts: Array.isArray(explicit.members) ? explicit.members.slice() : [],
+      models: Array.isArray(explicit.models) ? explicit.models.slice() : [],
+      model: typeof explicit.model === "string" ? explicit.model : "",
+      override_model:
+        typeof explicit.override_model === "boolean" ? explicit.override_model : false,
+      providers:
+        explicit.providers && typeof explicit.providers === "object"
+          ? { ...explicit.providers }
+          : {},
+    };
+  }
   if (!c.entry || typeof c.entry !== "object") c.entry = {};
   const e = c.entry;
   if (typeof e.enabled !== "boolean") e.enabled = false;
@@ -286,28 +314,25 @@ export const entryExplicitService = computed<any | null>(() => {
   return list.find((s: any) => String(s.kind || "").trim() === "entry") || null;
 });
 
-/** 聚合的配置视图：两种写法都归一成同一份字段，表单只编辑它（保存时同步回显式服务）。 */
+/**
+ * 聚合的配置镜像：**可写**的真实对象（表单直接 v-model 到它）。
+ *
+ * 磁盘上的规范形状是 `services[]` 里 `kind=entry` 的那条服务；`entry` 只是面板的编辑面，
+ * 读取时由 `ensureEntryCfg` 从服务派生、保存时由 Rust 侧折回服务并删除 —— 因此这里必须
+ * 返回镜像本身而不是合并出的临时对象（否则 v-model 写进临时对象会被静默丢弃）。
+ */
 export const entryCfg = computed<any>(() => {
   ensureEntryCfg(cfg);
-  const explicit = entryExplicitService.value;
-  if (!explicit) return cfg.entry;
-  const e = cfg.entry;
-  return {
-    ...e,
-    enabled: typeof explicit.enabled === "boolean" ? explicit.enabled : e.enabled,
-    // 服务形状里"随应用自动监听"叫 autostart；配置页沿用 listen 的说法
-    listen: typeof explicit.autostart === "boolean" ? explicit.autostart : e.listen,
-    port: Number(explicit.listen_address) > 0 ? Number(explicit.listen_address) : e.port,
-    auth_token: typeof explicit.auth_token === "string" ? explicit.auth_token : e.auth_token,
-    accounts: Array.isArray(explicit.members) ? explicit.members : e.accounts,
-    models: Array.isArray(explicit.models) ? explicit.models : e.models,
-    model: typeof explicit.model === "string" ? explicit.model : e.model,
-    override_model:
-      typeof explicit.override_model === "boolean" ? explicit.override_model : e.override_model,
-    providers:
-      explicit.providers && typeof explicit.providers === "object" ? explicit.providers : e.providers,
-  };
+  return cfg.entry;
 });
+
+/** 聚合的显示名：优先磁盘上的入口服务 comment，其次镜像，最后默认「聚合」。 */
+export const entryDisplayName = computed(
+  () =>
+    String(entryExplicitService.value?.comment || "").trim() ||
+    String(cfg.entry?.comment || "").trim() ||
+    "聚合"
+);
 
 export const entryRunning = computed(() => !!status.entry?.running);
 /** 入口的真实监听端口：运行中用引擎上报值，未运行回退配置（status.entry.port 已是二者归一）。 */

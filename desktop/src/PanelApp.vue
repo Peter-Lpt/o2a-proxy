@@ -895,6 +895,9 @@ function validateConfig(): string | null {
   const seen = new Set<string>();
   const hostPort = new Map<string, string>(); // host:port → 首个占用服务名（端口冲突检测）
   for (const s of svcs) {
+    // 入口服务（kind=entry）不走普通服务的账号/主模型校验：它没有绑定账号，
+    // 主模型与白名单由下面的聚合校验负责。
+    if (String((s as any).kind || "").trim() === "entry") continue;
     const comment = String(s.comment || "").trim();
     if (!comment) return "服务备注 comment 不能为空";
     if (seen.has(comment)) return "服务备注重复：" + comment;

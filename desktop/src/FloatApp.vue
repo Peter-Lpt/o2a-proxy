@@ -58,7 +58,7 @@ import { hitTier, todayLiveRecords } from "./format";
 import Icon from "./components/Icon.vue";
 import SelectBox from "./components/SelectBox.vue";
 import Spark from "./components/Spark.vue";
-import { entryServiceId } from "./stores/services";
+import { entryDisplayName, entryServiceId } from "./stores/services";
 import { applyTheme, getTheme, watchSystemTheme, type Theme } from "./theme";
 
 const status = ref<any>({ services: [] });
@@ -116,8 +116,9 @@ watch(selValue, async (v) => {
     selValue.value = floatService.value; // 失败回弹
   }
 });
-// 聚合（统一入口）作为可观测目标：记录按真实服务记账，观测量 = 参与聚合的服务合集
-const ENTRY_NAME = "聚合";
+// 聚合（统一入口）作为可观测目标：记录按真实服务记账（service = 入口服务本身），
+// 观测量 = 入口名下各账号的合集。显示名跟随入口服务的 comment，默认「聚合」。
+const ENTRY_NAME = entryDisplayName;
 // 账号 id → 显示名（status 里带一份轻量映射；id→name → 回退原值）
 const accountMap = computed(() => {
   const m = new Map<string, string>();
@@ -129,13 +130,13 @@ function acctName(id: unknown): string {
   return k ? accountMap.value.get(k) || k : "";
 }
 /** 行首标签：全部/聚合看账号（聚合单位=账号），单服务视图看服务名。 */
-const labelIsAccount = computed(() => !floatService.value || floatService.value === ENTRY_NAME);
+const labelIsAccount = computed(() => !floatService.value || floatService.value === ENTRY_NAME.value);
 const floatOptions = computed(() => {
   const entry = (status.value.services || []).find((s: any) => s.isEntry);
   return [
     { value: "", label: "全部" },
     ...(entry
-      ? [{ value: ENTRY_NAME, label: ENTRY_NAME }]
+      ? [{ value: ENTRY_NAME.value, label: ENTRY_NAME.value }]
       : []),
     ...(status.value.services || [])
       .filter((s: any) => !s.isEntry)
@@ -299,7 +300,7 @@ const liveFeed = computed(() =>
 async function refresh() {
   try {
     status.value = await api.getStatus();
-    if (floatService.value === ENTRY_NAME) {
+    if (floatService.value === ENTRY_NAME.value) {
       // 聚合视图：经入口的流量就记在入口服务名下（service=聚合 / service_id=svc-entry），
       // 所以按入口服务 id 取数即可；过滤由后端在「截断最近 80 条之前」完成 ——
       // 入口流量稀疏时，若先取全量再在前端过滤，这些记录会被更新的直连记录挤出窗口。
