@@ -633,6 +633,30 @@ pub fn entry_running(state: &AppState) -> bool {
     children.get_mut(ENTRY_KEY).map(is_alive).unwrap_or(false)
 }
 
+/// 入口当前可达端口候选：优先最近一次探到的真实端口（配置改端口后入口可能
+/// 还没换绑），其次配置端口；两者相同只留一个。
+pub fn entry_port_candidates(state: &AppState) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    if let Some(p) = *state.entry_port_seen.lock().unwrap() {
+        if p > 0 {
+            out.push(p);
+        }
+    }
+    let configured = entry_port(state);
+    if configured > 0 && !out.contains(&configured) {
+        out.push(configured);
+    }
+    out
+}
+
+/// 记下入口真实端口（探活/reload 成功后调用）。
+pub fn remember_entry_port(state: &AppState, port: u16) {
+    if port == 0 {
+        return;
+    }
+    *state.entry_port_seen.lock().unwrap() = Some(port);
+}
+
 /// 入口服务的 id：`services[]` 里 `kind=entry` 的那条优先（用户可自定义），
 /// 否则用顶层 `entry` 块编译出的固定 id（引擎加载期合成）。
 pub fn entry_service_id(state: &AppState) -> String {
@@ -832,6 +856,7 @@ mod tests {
             persistent_config: false,
             children: Arc::new(Mutex::new(std::collections::HashMap::new())),
             shared_float: Mutex::new(String::new()),
+            entry_port_seen: Mutex::new(None),
         };
 
         // 1) 无设置：默认项目根，auth 跟随
@@ -899,6 +924,7 @@ mod tests {
             persistent_config: false,
             children: Arc::new(Mutex::new(std::collections::HashMap::new())),
             shared_float: Mutex::new(String::new()),
+            entry_port_seen: Mutex::new(None),
         };
 
         // 1) 未设置统一位置：六类路径全部落在引擎根
@@ -975,6 +1001,7 @@ mod tests {
             persistent_config: false,
             children: Arc::new(Mutex::new(std::collections::HashMap::new())),
             shared_float: Mutex::new(String::new()),
+            entry_port_seen: Mutex::new(None),
         };
         let res = start_service(&state, "svc-fail-exit");
         assert!(
@@ -1038,6 +1065,7 @@ mod tests {
             persistent_config: false,
             children: Arc::new(Mutex::new(std::collections::HashMap::new())),
             shared_float: Mutex::new(String::new()),
+            entry_port_seen: Mutex::new(None),
         };
         let res = start_service(&state, "svc-ready-exit");
         assert!(res.is_ok(), "start_service 应即返回成功；实际: {res:?}");
@@ -1121,6 +1149,7 @@ mod tests {
             persistent_config: false,
             children: Arc::new(Mutex::new(std::collections::HashMap::new())),
             shared_float: Mutex::new(String::new()),
+            entry_port_seen: Mutex::new(None),
         };
         // 模拟一个运行中的子进程（跨平台 sleep 进程）
         let mut cmd = if cfg!(windows) {
@@ -1181,6 +1210,7 @@ mod tests {
             persistent_config: false,
             children: Arc::new(Mutex::new(std::collections::HashMap::new())),
             shared_float: Mutex::new(String::new()),
+            entry_port_seen: Mutex::new(None),
         };
         let mut cmd = std::process::Command::new("sleep");
         cmd.arg("30");
@@ -1213,6 +1243,7 @@ mod tests {
             persistent_config: false,
             children: Arc::new(Mutex::new(std::collections::HashMap::new())),
             shared_float: Mutex::new(String::new()),
+            entry_port_seen: Mutex::new(None),
         };
         // 默认：由顶层 entry 块编译出的固定 id
         std::fs::write(
@@ -1235,6 +1266,47 @@ mod tests {
         )
         .unwrap();
         assert_eq!(entry_service_id(&state), "svc-entry-x");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 入口端口候选：先记住的真实端口，再配置端口，相同则只留一个。
+    #[test]
+    fn entry_port_candidates_prefer_remembered_port() {
+        let root = std::env::temp_dir().join(format!("o2a-entry-port-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&root);
+        let state = AppState {
+            root: root.clone(),
+            engine_binary: None,
+            settings_file: root.join("settings.json"),
+            persistent_config: false,
+            children: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            shared_float: Mutex::new(String::new()),
+            entry_port_seen: Mutex::new(None),
+        };
+        std::fs::write(
+            root.join("config.json"),
+            serde_json::json!({"entry": {"enabled": true, "port": 19110}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            entry_port_candidates(&state),
+            vec![19110],
+            "未探到过 → 用配置端口"
+        );
+
+        remember_entry_port(&state, 19120);
+        assert_eq!(
+            entry_port_candidates(&state),
+            vec![19120, 19110],
+            "记住的真实端口优先（配置改端口后入口可能还没换绑）"
+        );
+
+        remember_entry_port(&state, 19110);
+        assert_eq!(
+            entry_port_candidates(&state),
+            vec![19110],
+            "与配置相同只留一个"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

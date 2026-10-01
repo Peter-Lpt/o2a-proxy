@@ -1739,3 +1739,65 @@ async fn entry_service_drives_name_table_and_members() {
         "accounts 留空应等价于全部账号：{names:?}"
     );
 }
+
+/// 入口 /status 与 /health 上报运行事实：真实端口、装载计数、入口身份与可查询标记。
+#[tokio::test]
+async fn entry_status_reports_live_port_and_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.json");
+    // 取一个当前空闲端口作为入口端口
+    let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    std::fs::write(
+        &cfg_path,
+        json!({
+            "auth_token": "tk",
+            "accounts": [
+                {"id": "acc-1", "name": "a1", "api_key": "k", "openai_url": "http://127.0.0.1:1/v1"},
+            ],
+            "entry": {"enabled": true, "port": port, "accounts": ["acc-1"], "models": ["m1"]},
+            "services": [
+                {"id": "svc-a", "comment": "alpha", "account": "acc-1", "listen_address": 11520,
+                 "model": "m1", "models": ["m1"], "override_model": false},
+            ],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let engine = Arc::new(crate::state::EngineState::new(cfg_path.clone(), None).unwrap());
+    let entry_svc = o2a_config::load_config_at(&cfg_path)
+        .into_iter()
+        .find(|s| s.is_entry())
+        .unwrap();
+    let handle = engine.start_service(entry_svc).await.unwrap();
+
+    let client = reqwest::Client::new();
+    let st: Value = client
+        .get(format!("http://127.0.0.1:{port}/status"))
+        .header("Authorization", "Bearer tk")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st["port"], port, "status 应上报真实监听端口: {st}");
+    assert_eq!(st["mode"], "entry");
+    assert_eq!(st["entry_id"], o2a_config::ENTRY_SERVICE_ID);
+    assert_eq!(st["services"], 1, "一个转发单元: {st}");
+    assert_eq!(st["names"], 1, "一个对外名: {st}");
+    assert_eq!(st["selectable"], true, "统计可按入口实体查询: {st}");
+
+    let health: Value = reqwest::get(format!("http://127.0.0.1:{port}/health"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["port"], port, "health 应带真实端口: {health}");
+    assert_eq!(health["services"], 1);
+
+    handle.shutdown().await;
+}

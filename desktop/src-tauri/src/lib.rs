@@ -44,6 +44,9 @@ pub struct AppState {
     /// 共享悬浮窗当前显示的服务（空串 = 全部视图）。
     /// 用于区分"切到不同服务"（保持打开只换内容）与"切到同一服务"（开关）。
     pub shared_float: Mutex<String>,
+    /// 入口进程最近一次被探到的真实端口：配置改了端口而入口尚未换绑时，
+    /// 仍然要能按旧的运行端口把 /_reload 送进去。
+    pub entry_port_seen: Mutex<Option<u16>>,
 }
 
 /// 引擎根目录标记：o2a-engine 二进制（Rust 引擎/打包版）或 config.json（开发态）。
@@ -791,19 +794,43 @@ fn reload_engine_impl(state: &AppState) -> Result<serde_json::Value, String> {
     // 统一入口（聚合）也是桌面端托管的进程，必须一起重载：
     // 它装载全部参与服务并按模型名建路由表，光靠逐服务端口重载不会更新它。
     if crate::proxy::entry_enabled(state) && crate::proxy::entry_running(state) {
-        let port = crate::proxy::entry_port(state);
         let token = entry_token_or_top(&cfg, &top_token);
-        let url = format!("http://127.0.0.1:{port}/_reload");
-        let mut req = ureq::post(&url).timeout(Duration::from_secs(5));
-        if !token.is_empty() {
-            req = req.set("Authorization", &format!("Bearer {token}"));
+        // 端口候选：先是记住的真实端口（配置刚改端口时入口仍在旧端口），再配置端口。
+        // 命中即记住，供之后的探活/额度查询继续使用。
+        let mut done = false;
+        let mut last_err = String::new();
+        for cand in crate::proxy::entry_port_candidates(state) {
+            let mut port = cand;
+            if let Some(st) = fetch_task_status("127.0.0.1", cand, &token) {
+                if let Some(p) = st.get("port").and_then(|v| v.as_u64()).filter(|p| *p > 0) {
+                    port = p as u16;
+                }
+                crate::proxy::remember_entry_port(state, port);
+            }
+            let url = format!("http://127.0.0.1:{port}/_reload");
+            let mut req = ureq::post(&url).timeout(Duration::from_secs(5));
+            if !token.is_empty() {
+                req = req.set("Authorization", &format!("Bearer {token}"));
+            }
+            match req.call() {
+                Ok(resp) if resp.status() == 200 => {
+                    crate::proxy::remember_entry_port(state, port);
+                    reloaded += 1;
+                    done = true;
+                    break;
+                }
+                Ok(resp) => {
+                    last_err = format!("聚合 :{port}: HTTP {}", resp.status());
+                }
+                Err(e) => {
+                    last_err = format!("聚合 :{port} {e}");
+                }
+            }
         }
-        match req.call() {
-            Ok(resp) if resp.status() == 200 => reloaded += 1,
-            Ok(resp) => errors.push(format!("聚合 :{port}: HTTP {}", resp.status())),
-            Err(e) => {
-                skipped += 1;
-                errors.push(format!("聚合 :{port} {e}"));
+        if !done {
+            skipped += 1;
+            if !last_err.is_empty() {
+                errors.push(last_err);
             }
         }
     }
@@ -1022,30 +1049,46 @@ fn get_status_impl(state: &AppState) -> Result<serde_json::Value, String> {
         .unwrap_or(o2a_config::DEFAULT_ENTRY_PORT);
     // 聚合（统一入口）伪服务行：进入 services 列表，顶部运行列表 / 悬浮窗自动获得
     let entry_running = crate::proxy::entry_running(state);
+    // 运行中先探一次 /status：拿真实监听端口与装载计数，之后一律以运行事实为准
+    // （配置里的端口只在未运行时作为显示值）。
+    let mut entry_task = serde_json::Value::Null;
+    let mut entry_live_port = entry_port;
+    if entry_running {
+        let token = entry_token_or_top(&cfg, &top_token);
+        // 逐个候选探活：先上次记住的真实端口（配置改端口后入口还在旧端口），
+        // 再配置端口；探到即记住。
+        for cand in crate::proxy::entry_port_candidates(state) {
+            if let Some(task) = fetch_task_status("127.0.0.1", cand, &token) {
+                if let Some(p) = task.get("port").and_then(|v| v.as_u64()).filter(|p| *p > 0) {
+                    entry_live_port = p as u16;
+                    crate::proxy::remember_entry_port(state, entry_live_port);
+                } else {
+                    entry_live_port = cand;
+                    crate::proxy::remember_entry_port(state, cand);
+                }
+                entry_task = task.clone();
+                break;
+            }
+        }
+    }
     let mut entry_row = serde_json::json!({
         "id": crate::proxy::ENTRY_KEY,
         "name": "聚合",
         "running": entry_running,
         "enabled": true,
-        "port": entry_port,
+        "port": entry_live_port,
         "host": "127.0.0.1",
         // 前端服务行与顶部标签按 listen_address 取端口（与真实服务同一字段），两处都给全
-        "listen_address": entry_port,
+        "listen_address": entry_live_port,
         "listen_host": "127.0.0.1",
         "mode": "entry",
         "model": "按模型名路由",
         "comment": "聚合",
         "isEntry": true,
     });
-    // 运行中探 /status 拿聚合级任务快照（active / active_streams）：
-    // 服务行与 entry 对象两处都给（前者驱动列表行，后者驱动顶栏/聚合页的忙碌态）
-    let mut entry_task = serde_json::Value::Null;
-    if entry_running {
-        let token = entry_token_or_top(&cfg, &top_token);
-        if let Some(task) = fetch_task_status("127.0.0.1", entry_port, &token) {
-            entry_task = task.clone();
-            entry_row["task"] = task;
-        }
+    // 任务快照（active / active_streams / 装载计数）：服务行与 entry 对象两处都给
+    if !entry_task.is_null() {
+        entry_row["task"] = entry_task.clone();
     }
     // 聚合成员（参与聚合的账号下、enabled 服务的显示名）：悬浮窗据此展示聚合实时调用
     let (entry_accounts, entry_members) = entry_membership(&cfg);
@@ -1082,7 +1125,9 @@ fn get_status_impl(state: &AppState) -> Result<serde_json::Value, String> {
         "accounts": accounts_map,
         "entry": {
             "enabled": entry_enabled,
-            "port": entry_port,
+            // 运行中给真实端口，未运行给配置端口（前端展示与探测都以此为准）
+            "port": entry_live_port,
+            "configPort": entry_port,
             "running": entry_running,
             "accounts": serde_json::json!(entry_accounts),
             "members": serde_json::json!(entry_members),
@@ -1424,9 +1469,18 @@ fn get_quota_impl(
     // 统一入口（聚合）兜底候选：/quota 是账号维度、与当前服务无关，入口端口一样能查。
     // 「仅入口」模式（所有服务都停着，只有聚合在跑）下这是唯一可用候选。
     if crate::proxy::entry_enabled(state) && crate::proxy::entry_running(state) {
-        let port = crate::proxy::entry_port(state);
         let token = entry_token_or_top(&cfg, &top_token);
-        candidates.push(("127.0.0.1".to_string(), port, token));
+        // 同热重载：按"记住的真实端口 → 配置端口"依次尝试（两者可能短暂分叉）
+        for cand in crate::proxy::entry_port_candidates(state) {
+            let mut port = cand;
+            if let Some(st) = fetch_task_status("127.0.0.1", cand, &token) {
+                if let Some(p) = st.get("port").and_then(|v| v.as_u64()).filter(|p| *p > 0) {
+                    port = p as u16;
+                }
+                crate::proxy::remember_entry_port(state, port);
+            }
+            candidates.push(("127.0.0.1".to_string(), port, token.clone()));
+        }
     }
     for s in &services {
         let acc = s.get("account").and_then(|v| v.as_str()).unwrap_or("");
@@ -2157,6 +2211,7 @@ pub fn run() {
                 persistent_config,
                 children: Arc::new(Mutex::new(HashMap::new())),
                 shared_float: Mutex::new(String::new()),
+                entry_port_seen: Mutex::new(None),
             };
             app.manage(state);
 

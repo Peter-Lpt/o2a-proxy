@@ -597,6 +597,15 @@ fn record_matches_entry(rec: &Value, entry: &(String, String)) -> bool {
     rec.get("via").and_then(|v| v.as_str()) == Some("entry")
 }
 
+/// 查询目标是不是入口本身（显示名或稳定 id）。
+fn entry_selector_hit(dir: &Path, service: &str, service_id: &str) -> bool {
+    let Some((eid, ename)) = load_entry_identity(dir) else {
+        return false;
+    };
+    (!service_id.is_empty() && service_id == eid)
+        || (!service.is_empty() && (service == ename || service == eid))
+}
+
 /// 把"查询目标就是入口"归一成入口维度过滤：清空服务选择、把 via 标记为 entry。
 /// 这样聚合可以像普通服务一样被选中查询，而不必再靠"全量 + 二次过滤 + 合成行"。
 fn normalize_entry_selector(
@@ -920,6 +929,7 @@ pub fn get_stats(
 ) -> Result<Value, String> {
     // 查询目标就是入口时归一成入口维度（清服务选择 + via=entry），
     // 聚合于是可以像普通服务一样被查询，不再需要"全量 + 二次过滤"。
+    let entry_scope = entry_selector_hit(dir, service, service_id) || via == "entry";
     let (service_v, service_id_v, via_v) = normalize_entry_selector(dir, service, service_id, via);
     let (service, service_id, via) = (service_v.as_str(), service_id_v.as_str(), via_v.as_str());
     let key = format!(
@@ -942,7 +952,16 @@ pub fn get_stats(
         }
     }
     let out = get_stats_impl(
-        dir, service, service_id, primary, range, start, end, model, via,
+        dir,
+        service,
+        service_id,
+        primary,
+        range,
+        start,
+        end,
+        model,
+        via,
+        entry_scope,
     )?;
     STATS_CACHE
         .lock()
@@ -952,6 +971,7 @@ pub fn get_stats(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn get_stats_impl(
     dir: &Path,
     service: &str,
@@ -962,6 +982,7 @@ fn get_stats_impl(
     end: Option<&str>,
     model: &str,
     via: &str,
+    entry_scope: bool,
 ) -> Result<Value, String> {
     let pricing = load_pricing(dir);
     let aliases = load_account_aliases(dir);
@@ -1146,7 +1167,15 @@ fn get_stats_impl(
 
     Ok(json!({
         "updatedAt": now.to_rfc3339(),
-        "showCost": show_cost(svc_total, &no_cost_services, service),
+        "showCost": if entry_scope {
+            // 入口聚合了多个账号：区间内只要存在按量记录就显示费用，
+            // 全部是订阅制（no_cost 快照）时隐藏，避免一排恒 ¥0.00。
+            range_records
+                .iter()
+                .any(|r| r.get("no_cost").and_then(|v| v.as_bool()) != Some(true))
+        } else {
+            show_cost(svc_total, &no_cost_services, service)
+        },
         "current": current,
         "today": today_obj,
         "availableDays": available_dates,
@@ -2294,8 +2323,9 @@ mod tests {
         let mut jsonl = String::new();
         jsonl.push_str(&with(json!({
             "entry": "聚合", "entry_id": "svc-entry", "via": "entry", "requested_model": "acc-1/m1",
+            "no_cost": true,
         })));
-        jsonl.push_str(&with(json!({"via": "entry"}))); // 老记录：只有 via
+        jsonl.push_str(&with(json!({"via": "entry", "no_cost": true}))); // 老记录：只有 via
         jsonl.push_str(&with(json!({}))); // 直连
         fs::write(dir.join("cache_stats").join(format!("{date}.jsonl")), jsonl).unwrap();
         fs::write(
@@ -2326,6 +2356,13 @@ mod tests {
         // 老口径：空服务 + via=entry
         let legacy = get_stats(&stats, "", "", "", "today", None, None, "", "entry").unwrap();
         assert_eq!(legacy["rangeAgg"]["requests"], 2);
+        // 费用卡：入口区间内全是订阅制记录 → 隐藏（不显示一排恒 0 的费用）
+        assert_eq!(
+            by_name["showCost"], false,
+            "入口全是订阅制时隐藏费用: {by_name}"
+        );
+        // 普通服务作用域仍按服务口径判定
+        assert_eq!(by_svc["showCost"], true);
         let _ = fs::remove_dir_all(&dir);
     }
 

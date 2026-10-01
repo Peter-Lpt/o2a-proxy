@@ -286,7 +286,19 @@ export const entryCfg = computed<any>(() => {
 });
 
 export const entryRunning = computed(() => !!status.entry?.running);
+/** 入口的真实监听端口：运行中用引擎上报值，未运行回退配置（status.entry.port 已是二者归一）。 */
 export const entryPortLive = computed(() => Number(status.entry?.port) || Number(entryCfg.value.port) || 11010);
+
+/** 入口服务的稳定 id：services[] 里显式声明的入口优先，否则为加载期编译出的固定 id。
+ *  统计、实时、日历按它查询入口实体，与普通服务同一套取数路径。 */
+export const ENTRY_SERVICE_ID_FALLBACK = "svc-entry";
+export const entryServiceId = computed(() => {
+  const explicit = (cfg.services || []).find(
+    (s: any) => String(s.kind || "").trim() === "entry"
+  );
+  const id = String(explicit?.id || "").trim();
+  return id || ENTRY_SERVICE_ID_FALLBACK;
+});
 
 /** 非钉选服务的对外名集合（models 白名单 ∪ 别名键 ∪ 主模型）。 */
 function svcExternalNames(s: any): string[] {

@@ -6,17 +6,20 @@
 import { computed, reactive, ref } from "vue";
 import { api } from "../api";
 import { ALL, cfg, selected } from "./config";
-import { activeSvc, entryParticipantAccounts } from "./services";
+import { activeSvc, entryParticipantAccounts, entryServiceId } from "./services";
 
 export const stats = reactive<any>({});
 // 统计查询用显示名（comment）而不是内存里的 id：
 // config 被外部修正/恢复 id 后，面板内存可能还持有旧 id（如 svc-0783f757），
 // 直接传 id 会导致后端按 id 查不到数据；comment 能命中 JSONL 的 service 字段，
 // 后端读取层还会按当前 config 把 service_id 归一化为 comment，改名也不丢。
-/** 「全部」或「聚合」都查全量（记账在真实服务上；聚合选中时另拉 via=entry 合计）。 */
+/** 「全部」或「聚合」都属于"跨服务"作用域（选中具体服务时才收窄）。 */
 export const isAllScope = (s: string) => s === ALL || s === "__entry__";
 
+/// 聚合按入口实体查询：读取端把入口 id 归一为入口维度过滤（等价于旧的 via=entry），
+/// 「全部」视图才查全量。这样聚合与普通服务共用同一条取数路径。
 export const statsService = computed(() => {
+  if (selected.value === "__entry__") return entryServiceId.value;
   if (isAllScope(selected.value)) return "";
   return activeSvc.value?.comment || selected.value;
 });

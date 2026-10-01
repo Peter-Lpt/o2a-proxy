@@ -17,16 +17,28 @@ use crate::state::{
 /// 同一个标志位同时承担 503 语义（Python 的 `_O2A_RELOADING` 即双职）。
 /// 守卫 Drop（含 panic 展开）时自动复位，对齐 Python `finally` 语义。
 pub async fn do_reload(state: Arc<EngineState>) {
+    match do_reload_result(state).await {
+        Ok(_) => {}
+        Err(e) => tracing::error!("[reload] 失败，保持旧配置继续运行: {e:#}"),
+    }
+}
+
+/// 同步返回结果的重载（入口端口用它把成败如实回报给调用方）。
+/// 并发去重语义与 [`do_reload`] 一致：正在重载时直接失败，不排队。
+pub async fn do_reload_result(state: Arc<EngineState>) -> anyhow::Result<usize> {
     // 未在重载时置位成功；已在重载中（None）→ 并发去重直接返回
     let _guard: ReloadGuard<'_> = match state.reloading.try_begin() {
         Some(g) => g,
-        None => return,
+        None => anyhow::bail!("重载进行中，请稍后重试"),
     };
-    let result = reload_services(&state).await;
-    if let Err(e) = result {
-        tracing::error!("[reload] 失败，保持旧配置继续运行: {e:#}");
-    }
+    reload_services(&state).await?;
+    let n = state
+        .runners
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .len();
     // _guard 在此 Drop：标记复位（对齐 finally）
+    Ok(n)
 }
 
 async fn reload_services(state: &Arc<EngineState>) -> anyhow::Result<()> {

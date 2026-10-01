@@ -226,14 +226,16 @@ async fn serve_entry(
     accounts: Vec<String>,
     parent_arg: Option<i32>,
 ) -> anyhow::Result<()> {
-    let mut engine = EngineState::new(o2a_config::resolve_config_path(), None)?;
-    // `--entry-accounts` 仅在配置未指定参与账号时作为兜底。
-    engine.entry_cli_members = accounts.clone();
-    let state = Arc::new(engine);
-    let mut entry_svc = o2a_config::load_config_at(&state.config_path)
+    let config_path = o2a_config::resolve_config_path();
+    let mut entry_svc = o2a_config::load_config_at(&config_path)
         .into_iter()
         .find(|s| s.is_entry())
         .ok_or_else(|| anyhow::anyhow!("config.json 缺少 entry 配置块，无法以入口模式启动"))?;
+    // 过滤到入口自身：热重载 diff 只作用在这条服务上（与 --service 形态一致）。
+    let mut engine = EngineState::new(config_path, Some(entry_svc.id.clone()))?;
+    // `--entry-accounts` 仅在配置未指定参与账号时作为兜底。
+    engine.entry_cli_members = accounts.clone();
+    let state = Arc::new(engine);
     if port > 0 {
         entry_svc.port = port as i64;
     }

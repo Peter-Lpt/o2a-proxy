@@ -1280,6 +1280,16 @@ impl EntryApp {
         self.inner.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// 真实监听端口（绑定后由装配方写入；0 = 未指定，按缺省端口）。
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// 重载上下文里的引擎（无热重载的静态实例返回 None）。
+    pub fn engine(&self) -> Option<Arc<EngineState>> {
+        self.reload.as_ref().map(|c| c.engine.clone())
+    }
+
     /// 入口身份 (id, 显示名)；未命名时 id 兜底。
     pub fn identity(&self) -> (String, String) {
         self.identity
@@ -1388,7 +1398,7 @@ fn models_response(es: &EntryState, anthropic: bool) -> Response {
 }
 
 /// 聚合级任务快照：任一参与服务有在途流即 active（悬浮窗/状态条驱动）。
-fn status_response(es: &EntryState) -> Response {
+fn status_response(app: &EntryApp, es: &EntryState) -> Response {
     let mut active = false;
     let mut streams = 0i64;
     for st in &es.states {
@@ -1396,10 +1406,20 @@ fn status_response(es: &EntryState) -> Response {
         active |= t.active;
         streams += t.active_streams;
     }
+    let (id, name) = app.identity();
     json_response(
         &json!({
             "active": active,
             "active_streams": streams,
+            // 运行事实：真实监听端口与装载计数（桌面端据此显示与对账，
+            // 不再用配置里的端口猜）
+            "mode": "entry",
+            "port": app.port(),
+            "entry_id": id,
+            "entry_name": name,
+            "services": es.states.len(),
+            "names": es.candidates.len(),
+            "selectable": true,
         }),
         StatusCode::OK,
     )
@@ -1425,7 +1445,19 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Respons
     let headers = req.headers().clone();
 
     if path == "/health" {
-        return json_response(&json!({"status": "ok", "mode": "entry"}), StatusCode::OK);
+        let (id, name) = app.identity();
+        return json_response(
+            &json!({
+                "status": "ok",
+                "mode": "entry",
+                "port": app.port(),
+                "entry_id": id,
+                "entry_name": name,
+                "services": es.states.len(),
+                "names": es.candidates.len(),
+            }),
+            StatusCode::OK,
+        );
     }
     // 一份凭证：匹配任一服务 auth_token 即放行（管理端点同样在鉴权之后）
     if !es.token_set.is_empty() {
@@ -1434,14 +1466,22 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Respons
             return auth::error_response();
         }
     }
-    // 热重载：重建名字表与服务状态（端口不变）
+    // 热重载：作为服务的入口走引擎级 diff（名字表重建 + 端口变更换绑），
+    // 与普通服务同一套语义；静态实例/独立入口进程退化为名字表重载。
     if method == Method::POST && path == "/_reload" {
-        return match app.reload().await {
+        let result = match app.engine() {
+            Some(engine) => crate::reload::do_reload_result(engine).await,
+            None => app.reload().await,
+        };
+        return match result {
             Ok(n) => json_response(
                 &json!({"status": "reloaded", "services": n}),
                 StatusCode::OK,
             ),
-            Err(e) => json_response(&json!({"error": e.to_string()}), StatusCode::OK),
+            Err(e) => json_response(
+                &json!({"status": "error", "error": e.to_string()}),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
         };
     }
     // 定价缓存清理（对齐独立端口 /pricing-reload）
@@ -1458,7 +1498,7 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Respons
             "/models" | "/v1/models" => {
                 models_response(&es, wants_anthropic_shape(&headers, query.as_deref()))
             }
-            "/status" => status_response(&es),
+            "/status" => status_response(&app, &es),
             // 额度/定价是账号维度，与当前服务无关（§4.6）：入口端口也提供，
             // 这样「仅入口」模式下桌面端仍能取到额度与费用依据。
             "/quota" => match es.states.first() {
