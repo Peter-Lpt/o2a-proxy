@@ -35,6 +35,38 @@ from pathlib import Path
 LEGACY_KEYS = ("via", "entry", "entry_id", "member_kind", "requested_model")
 
 
+def no_cost_services(config_path: Path) -> dict[str, bool]:
+    """服务 → 是否"不计价"（`pricing.mode != token`，与读取端判定同口径）。
+
+    历史记录没有 `no_cost` 快照时，读取端只能靠当前配置的服务名回退判断；
+    迁移会把 `service` 改成入口，回退就失效了 —— 所以要把这个快照补进记录里，
+    否则订阅制流量会被按量重算（实测会把 0 元显示成上百元）。
+    """
+    try:
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    out: dict[str, bool] = {}
+    for svc in cfg.get("services") or []:
+        mode = str(((svc.get("pricing") or {}).get("mode")) or "token").lower()
+        flag = mode != "token"
+        for key in (svc.get("id"), svc.get("comment"), svc.get("name")):
+            key = str(key or "").strip()
+            if key:
+                out[key] = flag
+    return out
+
+
+def all_services_are_no_cost(config_path: Path) -> bool:
+    """所有服务都是不计价的（订阅制等）：迁移后入口记录缺少 no_cost 快照时据此补齐。
+
+    只在"全部服务都不计价"时才敢这么补 —— 混合计价时无法从入口记录反推成员身份，
+    宁可不动（由读取端按当前配置回退）。
+    """
+    flags = list(no_cost_services(config_path).values())
+    return bool(flags) and all(flags)
+
+
 def entry_identity(config_path: Path) -> tuple[str, str]:
     """入口服务的 (id, 显示名)：services[] 里显式的 kind=entry 优先，否则由顶层 entry 块派生。"""
     try:
@@ -70,9 +102,20 @@ def backup(path: Path) -> Path:
     return bak
 
 
-def migrate_jsonl(path: Path, entry_id: str, entry_name: str, apply: bool) -> tuple[int, int, dict[str, list[int]]]:
-    """改写一个按天的 JSONL。返回 (入口记录数, 直连记录数, 每个 service_id 的 [入口数, 直连数])。"""
-    entry_n = direct_n = 0
+def migrate_jsonl(
+    path: Path,
+    entry_id: str,
+    entry_name: str,
+    no_cost_by_service: dict[str, bool],
+    entry_no_cost: bool,
+    apply: bool,
+) -> tuple[int, int, int, dict[str, list[int]]]:
+    """改写一个按天的 JSONL。
+
+    返回 (入口记录数, 直连记录数, 补了 no_cost 快照的条数, 每个服务 id 的 [入口数, 直连数])。
+    "入口记录"包含两种：还带旁挂字段的（本次改写身份）与已经改过身份但缺 `no_cost` 快照的。
+    """
+    entry_n = direct_n = backfilled = 0
     per_service: dict[str, list[int]] = {}
     out_lines: list[str] = []
     changed = False
@@ -87,15 +130,47 @@ def migrate_jsonl(path: Path, entry_id: str, entry_name: str, apply: bool) -> tu
                 out_lines.append(line)  # 坏行原样保留，不静默丢数据
                 continue
             sid = str(rec.get("service_id") or rec.get("service") or "")
+            legacy = is_entry_record(rec)
+            is_entry = legacy or sid == entry_id or str(rec.get("service") or "") == entry_name
             bucket = per_service.setdefault(sid, [0, 0])
-            if is_entry_record(rec):
+
+            # 补 `no_cost` 快照：历史记录没有这个字段时，读取端只能按当前配置的服务名回退；
+            # 一旦身份改成入口，订阅制流量就会被按量重算（实测把 0 元显示成上百元）。
+            # 判定顺序：① 旧身份能查到服务 → 用该服务的计价模式；
+            #           ② 查不到但确认是入口记录且所有服务都不计价 → true；
+            #           ③ 只要记录里有非零费用，就说明写入当时确实在计价 ——
+            #              不能拿今天的订阅配置把历史费用抹成 0（这是快照字段的意义）。
+            if "no_cost" not in rec:
+                flag: bool | None = None
+                for key in (sid, str(rec.get("service") or "")):
+                    if key in no_cost_by_service:
+                        flag = no_cost_by_service[key]
+                        break
+                if flag is None and is_entry and entry_no_cost:
+                    flag = True
+                if flag is True and (rec.get("cost") or 0) > 0:
+                    flag = False
+                if flag is not None:
+                    rec["no_cost"] = flag
+                    backfilled += 1
+                    changed = True
+            # 修正自相矛盾的快照：标了不计价却有非零费用（早期批处理按"当前配置"补过
+            # true，把写入当时确实在计价的记录也抹平了）。以记录里的费用为准。
+            elif rec.get("no_cost") is True and (rec.get("cost") or 0) > 0:
+                rec["no_cost"] = False
+                backfilled += 1
+                changed = True
+
+            if legacy:
                 for k in LEGACY_KEYS:
                     rec.pop(k, None)
                 rec["service"] = entry_name
                 rec["service_id"] = entry_id
+                changed = True
+
+            if is_entry:
                 entry_n += 1
                 bucket[0] += 1
-                changed = True
             else:
                 direct_n += 1
                 bucket[1] += 1
@@ -103,7 +178,7 @@ def migrate_jsonl(path: Path, entry_id: str, entry_name: str, apply: bool) -> tu
     if changed and apply:
         backup(path)
         path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
-    return entry_n, direct_n, per_service
+    return entry_n, direct_n, backfilled, per_service
 
 
 def merge_summary_hours(dst: dict, src: dict) -> dict:
@@ -185,19 +260,30 @@ def main() -> int:
         print(f"统计目录不存在：{stats_dir}", file=sys.stderr)
         return 2
     entry_id, entry_name = entry_identity(Path(args.config))
+    no_cost_by_service = no_cost_services(Path(args.config))
+    entry_no_cost = all_services_are_no_cost(Path(args.config))
     print(f"统计目录：{stats_dir}")
     print(f"入口身份：id={entry_id} 显示名={entry_name}")
+    if no_cost_by_service:
+        sub = [k for k, v in no_cost_by_service.items() if v]
+        if sub:
+            print(f"不计价服务（迁移时补 no_cost 快照）：{', '.join(sorted(sub))}")
+    if entry_no_cost:
+        print("全部服务都不计价 → 入口记录缺少 no_cost 快照时补 true")
     print(f"模式：{'应用改动' if args.apply else 'dry-run（加 --apply 落盘）'}\n")
 
-    total_entry = total_direct = 0
+    total_entry = total_direct = total_backfilled = 0
     per_service: dict[str, list[int]] = {}
     for path in sorted(stats_dir.glob("*.jsonl")):
-        entry_n, direct_n, per = migrate_jsonl(path, entry_id, entry_name, args.apply)
+        entry_n, direct_n, backfilled, per = migrate_jsonl(
+            path, entry_id, entry_name, no_cost_by_service, entry_no_cost, args.apply
+        )
         if entry_n or direct_n:
-            flag = "改写" if entry_n else "无需改写"
-            print(f"  {path.name}: 入口 {entry_n} 条 / 直连 {direct_n} 条 → {flag}")
+            extra = f"，补 no_cost {backfilled} 条" if backfilled else ""
+            print(f"  {path.name}: 入口 {entry_n} 条 / 直连 {direct_n} 条{extra}")
         total_entry += entry_n
         total_direct += direct_n
+        total_backfilled += backfilled
         for sid, counts in per.items():
             slot = per_service.setdefault(sid, [0, 0])
             slot[0] += counts[0]
@@ -210,7 +296,10 @@ def main() -> int:
     if not notes:
         print("  （没有需要处理的成员汇总目录）")
 
-    print(f"\n合计：入口记录 {total_entry} 条改写为 service={entry_name}/{entry_id}，直连记录 {total_direct} 条不变")
+    print(
+        f"\n合计：入口记录 {total_entry} 条（service={entry_name}/{entry_id}），"
+        f"直连记录 {total_direct} 条不变，补 no_cost 快照 {total_backfilled} 条"
+    )
     if not args.apply and total_entry:
         print("以上为预览；确认后加 --apply 落盘（逐文件备份为 *.bak-migrate）")
     return 0
