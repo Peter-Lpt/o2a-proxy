@@ -2981,3 +2981,71 @@ async fn empty_candidates_with_forward_units_is_reported() {
         "装配日志应说明原因: {text}"
     );
 }
+
+/// 纯 Anthropic 账号也要贡献上游模型名：此前只认 `openai_url`，Claude 专用账号
+/// 在入口里静默缺席（裸名少一个提供方），只能靠服务发布名兜着。
+#[tokio::test]
+async fn anthropic_only_account_contributes_upstream_names() {
+    use axum::extract::State;
+
+    // 桩：`/v1/models` 记录请求头并回一个 Anthropic 形状的模型列表
+    let seen: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>> = Default::default();
+    let seen_h = seen.clone();
+    let app = axum::Router::new()
+        .route(
+            "/v1/models",
+            axum::routing::get(move |State(_): State<()>, headers: axum::http::HeaderMap| {
+                let seen = seen_h.clone();
+                async move {
+                    for k in ["x-api-key", "anthropic-version"] {
+                        seen.lock().unwrap().push((
+                            k.to_string(),
+                            headers
+                                .get(k)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string(),
+                        ));
+                    }
+                    axum::Json(json!({"data": [{"id": "claude-x", "type": "model"}]}))
+                }
+            }),
+        )
+        .with_state(());
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let (_dir, entry) = entry_app_from_config(json!({
+        "auth_token": "tk",
+        "accounts": [{"id": "acc-c", "name": "claude-only", "api_key": "sk-a",
+                      "anthropic_url": format!("http://127.0.0.1:{port}/v1")}],
+        "entry": {"enabled": true, "port": 19023, "accounts": ["acc-c"], "models": []},
+        "services": [],
+    }))
+    .await;
+
+    let st = entry_status(entry.clone(), "tk").await;
+    assert_eq!(st["upstream_total"], 1, "该账号应真的发起过拉取: {st}");
+    assert_eq!(st["upstream_names"], 1, "Anthropic 端点也要贡献名字: {st}");
+    assert_eq!(
+        st["upstream_failed"].as_array().unwrap().len(),
+        0,
+        "不该判成失败: {st}"
+    );
+    // 用 Anthropic 协议的头去取，而不是 Bearer
+    let got = seen.lock().unwrap().clone();
+    assert!(
+        got.iter().any(|(k, v)| k == "x-api-key" && v == "sk-a"),
+        "应带 x-api-key: {got:?}"
+    );
+    assert!(
+        got.iter()
+            .any(|(k, v)| k == "anthropic-version" && !v.is_empty()),
+        "应带 anthropic-version: {got:?}"
+    );
+}

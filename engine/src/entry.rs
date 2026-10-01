@@ -385,16 +385,28 @@ pub async fn fetch_upstream_names(accounts: &[Account], timeout: Duration) -> Up
     for a in accounts {
         let key = account_key(&a.id, &a.name);
         let label = account_display(&a.id, &a.name);
-        let Some(url) = models_url(&a.openai_url) else {
-            skipped.push(label);
-            continue;
+        // 端点优先 OpenAI（同一账号通常两者都配），只有 Anthropic 的账号用
+        // `{anthropic_url}/models`：Anthropic 协议同样提供模型列表，此前只认 openai_url，
+        // 导致纯 Claude 账号在入口里贡献不了名字（裸名缺提供方 → 静默少一个可选账号）。
+        let (url, anthropic) = match models_url(&a.openai_url) {
+            Some(u) => (u, false),
+            None => match models_url(&a.anthropic_url) {
+                Some(u) => (u, true),
+                None => {
+                    skipped.push(label);
+                    continue;
+                }
+            },
         };
         if a.api_key.trim().is_empty() {
             skipped.push(label);
             continue;
         }
         let api_key = a.api_key.clone();
-        let job = tokio::spawn(async move { fetch_models_once(&url, &api_key, timeout).await });
+        let job =
+            tokio::spawn(
+                async move { fetch_models_once(&url, &api_key, timeout, anthropic).await },
+            );
         jobs.push((key, label, job));
     }
     let total = jobs.len();
@@ -455,16 +467,27 @@ fn models_url(base: &str) -> Option<String> {
     Some(format!("{u}/models"))
 }
 
+/// Anthropic 协议取模型列表要带的头（`GET {anthropic_url}/models`；值固定用稳定版标识）。
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+
 /// 拉一个账号的上游模型列表（不设 UA：部分网关按 UA 拦截；失败返回 None）。
 /// `timeout` 由调用方传入（`entry.upstream_timeout_ms` 解析结果），不再写死。
-async fn fetch_models_once(url: &str, api_key: &str, timeout: Duration) -> Option<Vec<String>> {
+/// `anthropic` = 用 Anthropic 形状请求（`x-api-key` + `anthropic-version`），否则 Bearer。
+async fn fetch_models_once(
+    url: &str,
+    api_key: &str,
+    timeout: Duration,
+    anthropic: bool,
+) -> Option<Vec<String>> {
     let client = reqwest::Client::builder().timeout(timeout).build().ok()?;
-    let resp = client
-        .get(url)
-        .bearer_auth(api_key.trim())
-        .send()
-        .await
-        .ok()?;
+    let mut req = client.get(url);
+    req = if anthropic {
+        req.header("x-api-key", api_key.trim())
+            .header("anthropic-version", ANTHROPIC_VERSION)
+    } else {
+        req.bearer_auth(api_key.trim())
+    };
+    let resp = req.send().await.ok()?;
     if !resp.status().is_success() {
         tracing::warn!("[ENTRY] GET {url} → {}", resp.status());
         return None;
