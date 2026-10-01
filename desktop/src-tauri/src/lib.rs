@@ -1891,6 +1891,221 @@ async fn fetch_models(base_url: String, api_key: String) -> Result<serde_json::V
 
 #[cfg(test)]
 mod tests {
+    /// 整条保存流水线 + 引擎装载：模拟 save_config 的落盘顺序（折形状 → id 稳定化 →
+    /// 密钥分流 → 原子写），断言磁盘上是规范形状、密钥进了 auth.json，
+    /// 且**引擎能装载**折出来的入口服务 —— 也就是"升级后保存一次即完成收口"。
+    #[test]
+    fn saved_config_is_canonical_and_engine_loadable() {
+        let root = temp_test_dir("save-pipeline");
+        let state = app_state_at(&root);
+        let entry_port = free_test_port();
+        let svc_port = free_test_port();
+        std::fs::write(root.join("config.json"), "{}").unwrap();
+
+        let mut cfg = serde_json::json!({
+            "auth_token": "tk",
+            "accounts": [{"id": "acc-1", "name": "账号A", "api_key": "sk-secret",
+                          "openai_url": "http://127.0.0.1:1/v1"}],
+            "entry": {"enabled": true, "listen": true, "port": entry_port,
+                      "accounts": ["acc-1"], "models": ["m1"]},
+            "services": [{"id": "svc-1", "comment": "正常服务", "account": "acc-1",
+                          "listen_address": svc_port, "model": "m1", "enabled": true}],
+        });
+        crate::proxy::canonicalize_entry_shape(&mut cfg);
+        ensure_service_ids_with_registry(&state, &mut cfg);
+        let mut auth_obj = read_auth(&state).as_object().cloned().unwrap_or_default();
+        split_account_keys(&mut cfg, &mut auth_obj);
+        let auth = serde_json::Value::Object(auth_obj);
+        save_config_files(
+            &root.join("config.json"),
+            &root.join("auth.json"),
+            &cfg,
+            &auth,
+        )
+        .unwrap();
+
+        // 磁盘：只剩服务形状，且 config.json 里不再有明文密钥
+        let cfg_path = root.join("config.json");
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert!(raw.get("entry").is_none(), "不该再写 entry 块: {raw}");
+        assert!(
+            !std::fs::read_to_string(&cfg_path)
+                .unwrap()
+                .contains("sk-secret"),
+            "密钥应分流到 auth.json"
+        );
+        let auth_raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("auth.json")).unwrap())
+                .unwrap();
+        assert!(
+            auth_raw.to_string().contains("sk-secret"),
+            "auth.json 应拿到密钥: {auth_raw}"
+        );
+
+        // 引擎装载：折出来的入口服务带上了端口、参与账号与白名单，且密钥可用
+        let services = o2a_config::load_config_at(&cfg_path);
+        let entry = services
+            .iter()
+            .find(|s| s.is_entry())
+            .expect("引擎应装出入口服务");
+        assert_eq!(entry.port, i64::from(entry_port));
+        assert!(entry.autostart, "listen=true ↔ autostart=true");
+        assert_eq!(entry.members, vec!["acc-1".to_string()]);
+        // 入口服务本身用占位账号（凭证取成员的或入口自己的 auth_token），
+        // 真正承载密钥的是成员/普通服务
+        assert!(
+            entry.api_key().is_empty(),
+            "入口服务不该持有账号密钥: {:?}",
+            entry.api_key()
+        );
+        let normal_svc = services
+            .iter()
+            .find(|s| s.id == "svc-1" && !s.is_entry())
+            .expect("普通服务不受影响");
+        assert_eq!(
+            normal_svc.api_key(),
+            "sk-secret",
+            "密钥经 auth.json 回填到账号"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 测试用 AppState：根目录指向临时目录，不依赖真实部署位置。
+    fn app_state_at(root: &Path) -> AppState {
+        AppState {
+            root: root.to_path_buf(),
+            engine_binary: None,
+            settings_file: root.join("settings.json"),
+            persistent_config: false,
+            children: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            shared_float: Mutex::new(String::new()),
+            entry_port_seen: Mutex::new(None),
+        }
+    }
+
+    fn free_test_port() -> u16 {
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        l.local_addr().unwrap().port()
+    }
+
+    /// 配置收口成"聚合就是 services[] 里的一条服务"之后，状态行里聚合只能出现一次：
+    /// 不能既有一条来自配置的入口服务行、又有一条派生出来的聚合行。
+    #[test]
+    fn status_rows_show_entry_once_under_canonical_shape() {
+        let root = temp_test_dir("status-canonical");
+        let state = app_state_at(&root);
+        let entry_port = free_test_port();
+        let mut cfg = serde_json::json!({
+            "accounts": [{"id": "acc-1", "name": "账号A", "api_key": "k",
+                          "openai_url": "http://127.0.0.1:1/v1"}],
+            "entry": {"enabled": true, "port": entry_port, "accounts": ["acc-1"], "models": ["m1"]},
+            "services": [{"id": "svc-1", "comment": "正常服务", "account": "acc-1",
+                          "listen_address": free_test_port(), "model": "m1", "enabled": true}],
+        });
+        assert!(
+            crate::proxy::canonicalize_entry_shape(&mut cfg),
+            "入口块应折成服务"
+        );
+        std::fs::write(root.join("config.json"), cfg.to_string()).unwrap();
+
+        let status = get_status_impl(&state).unwrap();
+        let rows = status["services"].as_array().unwrap();
+        assert_eq!(
+            rows.len(),
+            2,
+            "只应是 1 条聚合行 + 1 条普通服务行: {status}"
+        );
+        assert_eq!(
+            rows.iter().filter(|r| r["isEntry"] == true).count(),
+            1,
+            "聚合行只能有一条: {status}"
+        );
+        let entry = rows.iter().find(|r| r["isEntry"] == true).unwrap();
+        assert_eq!(entry["port"], entry_port, "聚合行端口取配置端口: {entry}");
+        assert!(
+            rows.iter().any(|r| r["name"] == "正常服务"),
+            "普通服务行要在: {status}"
+        );
+        // 派生出来的聚合行本身带 kind=entry，这里要挡的是"配置里那条入口服务另占一行"
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r["kind"].as_str() == Some("entry") && r["isEntry"] != true)
+                .count(),
+            0,
+            "配置里的入口服务不应另占一行: {status}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 入口成员列表不能把入口服务自己算进去（否则悬浮窗/概览会把聚合当成员）。
+    #[test]
+    fn entry_membership_ignores_the_entry_service_row() {
+        let mut cfg = serde_json::json!({
+            "accounts": [{"id": "acc-1", "name": "账号A"}],
+            "entry": {"enabled": true, "port": 19191, "accounts": ["acc-1"], "models": ["m1"]},
+            "services": [{"id": "svc-1", "comment": "正常服务", "account": "acc-1",
+                          "listen_address": 19192, "model": "m1", "enabled": true}],
+        });
+        assert!(crate::proxy::canonicalize_entry_shape(&mut cfg));
+        let (accounts, members) = entry_membership(&cfg);
+        assert_eq!(accounts, vec!["账号A".to_string()]);
+        assert_eq!(
+            members,
+            vec!["正常服务".to_string()],
+            "入口服务自己不是成员: {cfg}"
+        );
+    }
+
+    /// 反复保存不能换服务身份：入口折出来的服务与普通服务都要靠登记表拿回同一个 id，
+    /// 否则历史统计会随着每次保存失联。
+    #[test]
+    fn service_ids_stay_stable_across_repeated_saves() {
+        let root = temp_test_dir("entry-id-stable");
+        let state = app_state_at(&root);
+        std::fs::write(root.join("config.json"), "{}").unwrap();
+        let id_of = |cfg: &serde_json::Value, kind: Option<&str>| -> String {
+            cfg["services"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| match kind {
+                    Some(k) => s["kind"].as_str() == Some(k),
+                    None => s["kind"].as_str() != Some("entry"),
+                })
+                .and_then(|s| s["id"].as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let entry_port = free_test_port();
+        let mut first = serde_json::json!({
+            "accounts": [{"id": "acc-1", "name": "账号A", "api_key": "k",
+                          "openai_url": "http://127.0.0.1:1/v1"}],
+            "entry": {"enabled": true, "port": entry_port, "accounts": ["acc-1"], "models": ["m1"]},
+            "services": [{"comment": "正常服务", "account": "acc-1",
+                          "listen_address": free_test_port(), "model": "m1", "enabled": true}],
+        });
+        crate::proxy::canonicalize_entry_shape(&mut first);
+        ensure_service_ids_with_registry(&state, &mut first);
+        let (entry_id, svc_id) = (id_of(&first, Some("entry")), id_of(&first, None));
+        assert!(!entry_id.is_empty() && !svc_id.is_empty(), "{first}");
+
+        // 第二次保存：磁盘上已是服务形状，前端仍带一份镜像（面板编辑面）
+        let mut second = first.clone();
+        second["entry"] = serde_json::json!({"enabled": true, "port": entry_port,
+                                            "accounts": ["acc-1"], "models": ["m1"]});
+        crate::proxy::canonicalize_entry_shape(&mut second);
+        ensure_service_ids_with_registry(&state, &mut second);
+        assert_eq!(
+            id_of(&second, Some("entry")),
+            entry_id,
+            "入口服务 id 必须稳定"
+        );
+        assert_eq!(id_of(&second, None), svc_id, "普通服务 id 必须稳定");
+        assert!(second.get("entry").is_none(), "保存后不该再写 entry 块");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn entry_membership_lists_accounts_and_enabled_services() {
         let cfg = serde_json::json!({
