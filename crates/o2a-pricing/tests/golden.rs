@@ -1,5 +1,9 @@
-//! golden fixtures 回归：与 pytest（tests/test_pricing_golden.py）跑同一份
-//! `pricing/golden/cases.json`，固化 Python / Rust 双实现零漂移。
+//! golden fixtures 回归：固化 `pricing/golden/cases.json` 的期望值。
+//!
+//! 注意：夹具原为 Python / Rust 双实现对齐用，但 pytest 端的
+//! `tests/test_pricing_golden.py` 已随 Python 实现一并删除，**现在只剩单端回归**
+//! （夹具期望值由重构前的算法产出，其中 `fq-*` 三条由新写的公式计算，见
+//! `scripts/gen_pricing_golden.py` 的自述）。它保证的是"不再漂移"，不能用来证明口径正确。
 //!
 //! 测试逻辑与 desktop/src-tauri/src/pricing.rs 的 golden_fixtures_parity 一致。
 

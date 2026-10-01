@@ -439,6 +439,24 @@ experimental_bearer_token = "qs-cc"
 
 **加载优先级（向后兼容）：** `auth.json`（按 id → name） > `config.json` 的 `accounts[].api_key` > 旧 `services[].openai_api_key` 内嵌。`auth.json` 不存在或账号缺失时无缝回退旧配置，零破坏迁移。桌面客户端保存配置时也会自动把账号 Key 分流写入 `auth.json`，`config.json` 保持不含 Key。
 
+### 月度额度与阶梯计价（`free_quota` / `cumulative_tier`）
+
+`pricing.json` 的模型条目除 `tiers` 外还支持两个按"当月累计用量"生效的修饰符，累计口径为
+**同账号、同自然月、时间戳严格早于本条的记录 token 之和（不区分模型）**：
+
+| 字段 | 作用 | 语义 |
+|---|---|---|
+| `free_quota` | 按当月剩余额度**等比例缩放**本次价格 | `剩余 = max(0, 额度 - 已用)`；`ratio = min(1, 剩余 / 本次 tokens)`；本次价格 × `ratio`。即**额度内按全价、额度用尽后为 0 元**；累计未知（0）时按全价 |
+| `cumulative_tier` | 按当月累计用量**分档覆盖**价格 | 命中第一个 `累计 <= upto` 的档位，用该档的 `override` 价格表；没有 `upto` 的档位作为兜底 |
+
+> ⚠️ `free_quota` 的语义与"每月前 N tokens 免费、超出后按量计价"**相反**：用量越大价格越低，用满额度后当月不再计费。
+> 这与历史 Python 实现逐项一致（同一提交引入、双端同构），属于既有口径而非移植偏差；未确认是产品本意，
+> 因此保持现状并在此写明。**要表达"前 N 免费、超出按量"，请用 `cumulative_tier`**：
+> 低档位把价格覆盖为 0、超出档位给正常价，效果等价且无需改代码。
+
+**注意**：账号级条目（`accounts.<id>.models.<model>`）是**整体替换**而不是与全局条目合并 ——
+账号条目里漏写 `free_quota` / `cumulative_tier` 就会静默失效（沿用全局价目表时不会继承这两个修饰符）。
+
 ### 模型价格按账号配置（pricing.json 的 accounts 段）
 
 不同账号同一模型价格可能不同（如免费中转 vs 官方付费）。在 `pricing.json` 顶层加 `accounts` 段即可覆盖，键可为账号 `id` 或 `name`，结构与全局模型一致（`tiers[]`，CNY/百万 token）：

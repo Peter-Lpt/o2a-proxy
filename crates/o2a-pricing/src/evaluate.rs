@@ -163,7 +163,11 @@ pub fn evaluate(
             }
             "free_quota" => {
                 // 剩余额度冲抵 —— ratio = min(1, max(0, amount-cum)/req_tokens)
-                // applied to 全部分量；cumulative 未知时不生效（与 Python 一致）
+                // applied to 全部分量；cumulative 未知时不生效（与 Python 一致）。
+                //
+                // 注意语义与直觉相反：**额度内按全价、额度用尽后为 0**（用量越大单价越低）。
+                // 该口径与历史 Python 实现逐项一致、由同一提交引入，属既有行为而非移植偏差；
+                // 想要"前 N 免费、超出按量"请用 cumulative_tier。README「月度额度与阶梯计价」有说明。
                 let used = ctx
                     .and_then(|c| c.get("cumulative"))
                     .and_then(|c| c.get("tokens"))
