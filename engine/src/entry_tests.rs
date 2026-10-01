@@ -126,6 +126,23 @@ fn resolve_err(es: &EntryState, m: &str) -> (StatusCode, String) {
     }
 }
 
+/// `resolve_raw` 的路由形状（不施加 entry.models 门禁；Named 与 Passthrough 分开断言）。
+fn resolve_raw_ok(es: &EntryState, m: &str) -> (&'static str, usize, Option<String>) {
+    match crate::entry::resolve_raw(es, m) {
+        Ok(Route::Pinned(i)) => ("pinned", i, None),
+        Ok(Route::Named(i, ext)) => ("named", i, Some(ext)),
+        Ok(Route::Passthrough(i, ext)) => ("passthrough", i, Some(ext)),
+        Err(e) => panic!("expect route for '{m}', got {}: {}", e.status, e.message),
+    }
+}
+
+fn resolve_raw_err(es: &EntryState, m: &str) -> (StatusCode, String) {
+    match crate::entry::resolve_raw(es, m) {
+        Ok(_) => panic!("expect error for '{m}'"),
+        Err(e) => (e.status, e.message),
+    }
+}
+
 /// 三个服务的标准场景（对齐 handover 示例）：
 /// oc-go（deepseek/qwen 重名）、wb（deepseek 重名 + 别名）、step（钉选）
 fn sample() -> EntryState {
@@ -186,6 +203,161 @@ fn service_name_of_non_pinned_service_rejected_with_model_list() {
     let (i, ext) = resolve_ok(&es2, "same");
     assert_eq!(i, 0);
     assert_eq!(ext.as_deref(), Some("same"));
+}
+
+// ---------------------------------------------------------------------------
+// 解析：模型名优先于服务名（服务名不得抢占模型名命名空间）
+// ---------------------------------------------------------------------------
+
+/// 账号 A 发布了裸名 `m`，账号 B 的**钉选**服务也叫 `m`：整串是账号已发布的真实模型名，
+/// 必须解析成 A 的模型，不能被 B 的钉选式抢成 `Pinned`（忽略客户端模型名）。
+#[test]
+fn bare_model_name_beats_pinned_service_name() {
+    let es = entry_state(vec![
+        acct(
+            svc("svc-a", "publisher", "a-main", false, vec!["m"], vec![]),
+            "acc-a",
+            "acctA",
+        ),
+        acct(
+            svc("svc-b", "m", "b-main", true, vec![], vec![]),
+            "acc-b",
+            "acctB",
+        ),
+    ]);
+    let (kind, i, ext) = resolve_raw_ok(&es, "m");
+    assert_eq!(kind, "named", "整串命中账号裸名表 → 按模型名解析");
+    assert_eq!(i, 0, "落到发布它的账号 A 的服务");
+    assert_eq!(ext.as_deref(), Some("m"));
+}
+
+/// 同上，但 B 的服务**非钉选**：不得返回「是服务名而不是模型名」的 400，应解析到 A 的模型。
+#[test]
+fn bare_model_name_beats_non_pinned_service_name() {
+    let es = entry_state(vec![
+        acct(
+            svc("svc-a", "publisher", "a-main", false, vec!["m"], vec![]),
+            "acc-a",
+            "acctA",
+        ),
+        acct(
+            svc("svc-b", "m", "b-main", false, vec!["other"], vec![]),
+            "acc-b",
+            "acctB",
+        ),
+    ]);
+    let (kind, i, ext) = resolve_raw_ok(&es, "m");
+    assert_eq!(kind, "named", "服务名不该把真实模型名判成 400");
+    assert_eq!(i, 0);
+    assert_eq!(ext.as_deref(), Some("m"));
+}
+
+/// 两个账号都发布 `m`，其中一个账号还有个服务也叫 `m`：必须是歧义 400 + 账号候选，
+/// 不能因为服务名匹配而静默选中某个账号。
+#[test]
+fn ambiguous_bare_name_is_not_hidden_by_service_name() {
+    // 非钉选服务名 == 模型名：旧行为会因「服务名与自己的对外名同名」静默选中账号 B
+    let es = entry_state(vec![
+        acct(
+            svc("svc-a", "one", "a-main", false, vec!["m"], vec![]),
+            "acc-a",
+            "acctA",
+        ),
+        acct(
+            svc("svc-b", "m", "b-main", false, vec!["m"], vec![]),
+            "acc-b",
+            "acctB",
+        ),
+    ]);
+    let (status, msg) = resolve_raw_err(&es, "m");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(msg.contains("ambiguous"), "{msg}");
+    assert!(msg.contains("acctA/m"), "{msg}");
+    assert!(msg.contains("acctB/m"), "{msg}");
+
+    // 钉选服务名 == 模型名：也不该抢成 Pinned，同样是跨账号歧义
+    let es = entry_state(vec![
+        acct(
+            svc("svc-a", "one", "a-main", false, vec!["m"], vec![]),
+            "acc-a",
+            "acctA",
+        ),
+        acct(
+            svc("svc-b1", "direct", "b-main", false, vec!["m"], vec![]),
+            "acc-b",
+            "acctB",
+        ),
+        acct(
+            svc("svc-b2", "m", "b-pin", true, vec![], vec![]),
+            "acc-b",
+            "acctB",
+        ),
+    ]);
+    let (status, msg) = resolve_raw_err(&es, "m");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(msg.contains("2 accounts"), "{msg}");
+    assert!(msg.contains("acctA/m"), "{msg}");
+    assert!(msg.contains("acctB/m"), "{msg}");
+}
+
+/// 含 `/` 的模型名：账号 `openai` 发布模型 `openai/gpt-4o`，整串必须解析到该模型本身，
+/// 不能被第 ③ 步的账号前缀切成 `gpt-4o`。
+#[test]
+fn slash_model_name_is_not_hijacked_by_account_prefix() {
+    let es = entry_state(vec![acct(
+        svc(
+            "svc-a",
+            "openai-direct",
+            "main",
+            false,
+            vec!["openai/gpt-4o", "gpt-4o"],
+            vec![],
+        ),
+        "acc-openai",
+        "openai",
+    )]);
+    let (kind, i, ext) = resolve_raw_ok(&es, "openai/gpt-4o");
+    assert_eq!(kind, "named");
+    assert_eq!(i, 0);
+    assert_eq!(
+        ext.as_deref(),
+        Some("openai/gpt-4o"),
+        "整串才是模型名，账号前缀不得把它切成 gpt-4o"
+    );
+}
+
+/// 反向保证：服务名不在账号裸名表里时语义不变 —— 钉选服务仍可按服务名调用；非钉选服务名
+/// 仍返回「是服务名而不是模型名」的 400。
+#[test]
+fn service_names_still_work_when_not_a_model_name() {
+    let es = entry_state(vec![
+        acct(
+            svc("svc-pin", "pin", "pin-main", true, vec![], vec![]),
+            "acc-p",
+            "acctP",
+        ),
+        acct(
+            svc(
+                "svc-np",
+                "plain",
+                "plain-main",
+                false,
+                vec!["only-model"],
+                vec![],
+            ),
+            "acc-n",
+            "acctN",
+        ),
+    ]);
+    let (kind, i, ext) = resolve_raw_ok(&es, "pin");
+    assert_eq!(
+        (kind, i, ext),
+        ("pinned", 0, None),
+        "钉选服务名照旧钉主模型"
+    );
+    let (status, msg) = resolve_raw_err(&es, "plain");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(msg.contains("是服务名而不是模型名"), "{msg}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1375,6 +1547,57 @@ async fn e2e_whitelist_only_name_bypasses_service_whitelist() {
     assert_eq!(last_model(&caps[0]), "brand-new-model");
 }
 
+/// 兜底转发副本跳过服务层模型策略：置 `Passthrough`（服务层该分支不做任何改写）
+/// 并清掉服务级 `models`；别名映射保持不动（兜底名不可能命中别名键）。
+#[test]
+fn passthrough_copy_skips_service_model_policy() {
+    let mut s = svc(
+        "svc-a",
+        "oc-go",
+        "oc-main",
+        false,
+        vec!["svc-model"],
+        vec![("claude-alias", "real-model")],
+    );
+    crate::entry::passthrough_copy(&mut s);
+    assert_eq!(s.model_policy, ModelPolicy::Passthrough);
+    assert!(s.models.is_empty(), "服务级白名单不再参与判定");
+    assert_eq!(
+        s.models_map.0.len(),
+        1,
+        "别名映射无需改动：兜底名不在服务对外名集合内，不可能命中"
+    );
+}
+
+/// 服务配了 `models_map` 别名时，服务层白名单照样「非空」（别名键 ∪ 主模型），
+/// 兜底转发的名字（必然不在该服务对外名集合内）会被 clamp 成主模型 —— 客户端却以为调的是
+/// 自己请求的模型。兜底分支置 `Passthrough` 后，请求名必须原样到达上游。
+#[tokio::test]
+async fn e2e_passthrough_name_skips_service_model_policy_with_alias_map() {
+    let services = vec![svc(
+        "svc-a",
+        "oc-go",
+        "oc-main",
+        false,
+        vec!["svc-model"],
+        vec![("claude-alias", "real-model")],
+    )];
+    let (port, caps) = spawn_entry_cfg(services, cfg_models(&["brand-new-model"])).await;
+    let resp = post_entry(
+        port,
+        "/v1/messages",
+        &anthropic_post("brand-new-model"),
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "兜底名应能透传");
+    assert_eq!(
+        last_model(&caps[0]),
+        "brand-new-model",
+        "上游收到的必须是客户端请求的名字，不得被服务层 clamp 成主模型"
+    );
+}
+
 #[tokio::test]
 async fn e2e_entry_whitelist_rejects_names_outside_the_list() {
     let (port, caps) = spawn_entry_cfg(sample_services(), cfg_models(&["qwen3.8-flash"])).await;
@@ -1974,6 +2197,10 @@ async fn entry_status_reports_live_port_and_counts() {
 async fn engine_reload_swaps_entry_table_in_place() {
     let dir = tempfile::tempdir().unwrap();
     let cfg_path = dir.path().join("config.json");
+    // 取一个当前空闲端口：并行跑测试二进制时固定端口会互相撞车
+    let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
     let write = |models: &[&str]| {
         std::fs::write(
             &cfg_path,
@@ -1982,7 +2209,7 @@ async fn engine_reload_swaps_entry_table_in_place() {
                 "accounts": [
                     {"id": "acc-1", "name": "a1", "api_key": "k", "openai_url": "http://127.0.0.1:1/v1"},
                 ],
-                "entry": {"enabled": true, "port": 19040, "accounts": ["acc-1"], "models": models},
+                "entry": {"enabled": true, "port": port, "accounts": ["acc-1"], "models": models},
                 "services": [
                     {"id": "svc-a", "comment": "alpha", "account": "acc-1", "listen_address": 11540,
                      "model": "m1", "models": ["m1", "m2"], "override_model": false},

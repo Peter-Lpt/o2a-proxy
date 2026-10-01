@@ -10,6 +10,35 @@ use o2a_config::RetrySettings;
 use serde_json::Value;
 
 // ---------------------------------------------------------------------------
+// 上游响应体读取边界
+// ---------------------------------------------------------------------------
+
+/// 单次上游调用的响应体读取上限。
+///
+/// 与引擎侧 `o2a_upstream::BODY_TIMEOUT` 同口径(都是 300s)：o2a-retry 是不依赖 engine
+/// 的独立 crate，所以这里另立一个同名常量，调整口径时两处需要同步。
+///
+/// 上游「回了响应头但不再吐 body」(网关挂死、半开连接)时，没有这个上限 request 会永久
+/// 挂住：既不返回、也不报错，日志与统计都不会留下任何记录。`RetryExhausted::from_response`
+/// 与 `retry_upstream` 是一次上游调用在 retry 侧最后两处读 body 的地方，都必须受此约束。
+pub const BODY_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// 给「读上游响应体」加总时长上限：超时与读取失败一律归一为 `None`(读不到 body)。
+///
+/// 调用方据此按现有语义处理：`from_response` 记空 body 且不算致命，`retry_upstream`
+/// 走既有的「读不到 body」分支返回空体的 `RetryExhausted`。二者都不新增 panic/unwrap。
+async fn read_body_bounded<T, Fut>(limit: Duration, read: Fut) -> Option<T>
+where
+    Fut: std::future::Future<Output = Result<T, reqwest::Error>>,
+{
+    match tokio::time::timeout(limit, read).await {
+        Ok(Ok(v)) => Some(v),
+        // 超时(上游不再吐 body)与读取错误(连接中断、压缩流损坏等)都算「读不到 body」。
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 判定结果
 // ---------------------------------------------------------------------------
 
@@ -297,9 +326,22 @@ pub struct RetryExhausted {
 
 impl RetryExhausted {
     /// 未启用重试时的便捷路径:消费响应构造最终错误(不重放任何请求)。
+    ///
+    /// 响应体读取受 [`BODY_TIMEOUT`] 约束；读超时(上游只回了响应头)按「读不到 body」
+    /// 处理为空体，既不透传上游错误文案，也不视为致命。
     pub async fn from_response(resp: reqwest::Response) -> RetryExhausted {
+        Self::from_response_with_timeout(resp, BODY_TIMEOUT).await
+    }
+
+    /// [`RetryExhausted::from_response`] 的实现主体，超时时长可注入(测试用短时长验证有界)。
+    pub(crate) async fn from_response_with_timeout(
+        resp: reqwest::Response,
+        body_timeout: Duration,
+    ) -> RetryExhausted {
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_body_bounded(body_timeout, resp.text())
+            .await
+            .unwrap_or_default();
         RetryExhausted { status, body }
     }
 }
@@ -307,11 +349,28 @@ impl RetryExhausted {
 /// 对失败响应做重试判定并重放上游:
 /// `Ok(Response)` = 成功/未启用(不重放);`Err(RetryExhausted)` = 不可重试、预算或网络
 /// 瞬态耗尽,携带最后一帧真实错误的 status+body 供透传。仅限流式首字节下发前调用。
+///
+/// 失败帧的响应体读取受 [`BODY_TIMEOUT`] 约束；超时归入既有「读不到 body」分支。
 pub async fn retry_upstream<F, Fut>(
     settings: &RetrySettings,
     classify: fn(StatusCode, &str, &str) -> Retry,
     first: reqwest::Response,
+    send: F,
+) -> Result<reqwest::Response, RetryExhausted>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<reqwest::Response, String>>,
+{
+    retry_upstream_with_timeout(settings, classify, first, send, BODY_TIMEOUT).await
+}
+
+/// [`retry_upstream`] 的实现主体，响应体读取时长可注入(测试用短时长验证有界)。
+pub(crate) async fn retry_upstream_with_timeout<F, Fut>(
+    settings: &RetrySettings,
+    classify: fn(StatusCode, &str, &str) -> Retry,
+    first: reqwest::Response,
     mut send: F,
+    body_timeout: Duration,
 ) -> Result<reqwest::Response, RetryExhausted>
 where
     F: FnMut() -> Fut,
@@ -330,10 +389,10 @@ where
             return Ok(cur);
         }
         let headers = cur.headers().clone();
-        let bytes = match cur.bytes().await {
-            Ok(b) => b,
-            // 读不到 body(连接中断等):视为无法判定/恢复,交调用方透传(空体)
-            Err(_) => {
+        let bytes = match read_body_bounded(body_timeout, cur.bytes()).await {
+            Some(b) => b,
+            // 读不到 body(读写超时、连接中断等):视为无法判定/恢复,交调用方透传(空体)
+            None => {
                 return Err(RetryExhausted {
                     status,
                     body: String::new(),
@@ -472,6 +531,10 @@ pub fn attach_retry_after_if_missing(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn generic_http_classification() {
@@ -691,5 +754,160 @@ mod tests {
         // 不 panic 即为通过(日志 hook 接受任意分类函数)
         record_retry_decision(StatusCode::TOO_MANY_REQUESTS, "{}", permanent);
         record_retry_decision(StatusCode::SERVICE_UNAVAILABLE, "{}", classify);
+    }
+
+    // -----------------------------------------------------------------------
+    // 上游 body 读取有界性回归:桩服务只回响应头、不写 body(网关挂死/半开连接)
+    // -----------------------------------------------------------------------
+
+    /// 起一个手写 HTTP 的 TCP 桩,返回 `http://127.0.0.1:PORT/`:
+    /// - `Some(body)`：正常回完响应头与响应体(对照组)；
+    /// - `None`：只回响应头并声明一个较大的 `Content-Length`，之后既不发送 body 也不
+    ///   关闭连接，复现「上游回了响应头但不再吐 body」。
+    async fn spawn_stub(status_line: &'static str, body: Option<&'static str>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    // 先读掉请求头(读到空行),避免桩在客户端写完请求前就回包。
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) => return,
+                            Ok(n) => {
+                                req.extend_from_slice(&buf[..n]);
+                                if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                    let declared = body.map(|b| b.len()).unwrap_or(64 * 1024);
+                    let head = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {declared}\r\n\r\n"
+                    );
+                    if sock.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    match body {
+                        Some(b) => {
+                            let _ = sock.write_all(b.as_bytes()).await;
+                            let _ = sock.flush().await;
+                        }
+                        // 不回 body 也不关连接:一直吊着,连接由测试结束时丢弃 runtime 回收。
+                        None => tokio::time::sleep(Duration::from_secs(30)).await,
+                    }
+                });
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    /// 取回响应头即返回(不读 body),便于把 body 读取交给被测函数。
+    async fn head_only_get(url: &str) -> reqwest::Response {
+        reqwest::Client::new().get(url).send().await.unwrap()
+    }
+
+    fn test_settings() -> RetrySettings {
+        RetrySettings {
+            enabled: true,
+            max_attempts: 3,
+            base_ms: 1,
+            max_ms: 1,
+        }
+    }
+
+    #[test]
+    fn body_timeout_default_is_300s() {
+        // 默认口径必须与引擎侧 o2a_upstream::BODY_TIMEOUT 一致,调用方无需传参。
+        assert_eq!(BODY_TIMEOUT, Duration::from_secs(300));
+    }
+
+    #[tokio::test]
+    async fn from_response_is_bounded_when_upstream_stalls_on_body() {
+        let url = spawn_stub("429 Too Many Requests", None).await;
+        let resp = head_only_get(&url).await;
+        let limit = Duration::from_millis(200);
+        let started = Instant::now();
+        let out = RetryExhausted::from_response_with_timeout(resp, limit).await;
+        let elapsed = started.elapsed();
+        // 超时按「读不到 body」处理:状态保留、body 为空、不算致命。
+        assert_eq!(out.status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(out.body.is_empty(), "超时应记空 body: {:?}", out.body);
+        // 有界:等到超时即返回(不是永久挂住),且不会早于超时返回。
+        assert!(elapsed >= limit, "应至少等待到超时: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "必须在超时后返回,实际 {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn from_response_reads_full_body_when_upstream_completes() {
+        // 对照组:上游正常回 body 时仍要完整读到。
+        let body = r#"{"code":"Throttling","message":"slow down"}"#;
+        let url = spawn_stub("429 Too Many Requests", Some(body)).await;
+        let resp = head_only_get(&url).await;
+        let out =
+            RetryExhausted::from_response_with_timeout(resp, Duration::from_millis(200)).await;
+        assert_eq!(out.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(out.body, body);
+    }
+
+    #[tokio::test]
+    async fn retry_upstream_is_bounded_when_upstream_stalls_on_body() {
+        let url = spawn_stub("500 Internal Server Error", None).await;
+        let first = head_only_get(&url).await;
+        let sends = Arc::new(AtomicUsize::new(0));
+        let sends_in = Arc::clone(&sends);
+        let limit = Duration::from_millis(200);
+        let started = Instant::now();
+        let out = retry_upstream_with_timeout(
+            &test_settings(),
+            classify,
+            first,
+            move || {
+                sends_in.fetch_add(1, Ordering::SeqCst);
+                async { Err("send must not be called".to_string()) }
+            },
+            limit,
+        )
+        .await;
+        let elapsed = started.elapsed();
+        let err = out.expect_err("读不到 body 应返回 RetryExhausted");
+        // 归入既有「读不到 body」分支:状态保留、body 为空。
+        assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(err.body.is_empty(), "超时应记空 body: {:?}", err.body);
+        assert_eq!(sends.load(Ordering::SeqCst), 0, "读不到 body 不应重放上游");
+        assert!(elapsed >= limit, "应至少等待到超时: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "必须在超时后返回,实际 {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_upstream_reads_full_body_for_classification() {
+        // 对照组:上游正常回 body 时,判定所需错误体要完整读到。
+        fn permanent(_s: StatusCode, _c: &str, _m: &str) -> Retry {
+            Retry::Permanent("test-permanent")
+        }
+        let body = r#"{"code":"CommodityNotPurchased","message":"no quota"}"#;
+        let url = spawn_stub("429 Too Many Requests", Some(body)).await;
+        let first = head_only_get(&url).await;
+        let out = retry_upstream_with_timeout(
+            &test_settings(),
+            permanent,
+            first,
+            || async { Err("unreachable".to_string()) },
+            Duration::from_millis(200),
+        )
+        .await;
+        let err = out.expect_err("不可重试错误应透传");
+        assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err.body, body);
     }
 }

@@ -3,6 +3,7 @@ mod proxy;
 mod stats;
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -631,8 +632,160 @@ fn split_account_keys(
     }
 }
 
+// ---------------------------------------------------------------------------
+// 配置落盘：先校验磁盘现状，再同目录临时文件 + rename 的原子写 + 备份
+// ---------------------------------------------------------------------------
+
+/// 备份文件路径：目标同目录下的 `<文件名>.bak`。
+fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".bak");
+    path.with_file_name(name)
+}
+
+/// 临时文件名后缀：进程 id + 纳秒时间戳 + 进程内自增序号。
+/// 三者叠加足以避免同目录下并发保存（或多线程）互相踩到对方的临时文件。
+fn temp_file_suffix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{}-{}-{}",
+        std::process::id(),
+        nanos,
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// 把内容写进目标同目录的临时文件并 `sync_all()`，返回临时文件路径。
+/// 此步不触碰目标文件：只有全部待写文件都准备好之后，调用方才逐个提交，
+/// 因此中途失败时磁盘上的原文件一律保持原样。
+fn stage_atomic(path: &Path, content: &str) -> Result<PathBuf, String> {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "data".to_string());
+    // 临时文件与目标同目录：rename 在同一文件系统内才是原子的
+    let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", temp_file_suffix()));
+    let write = || -> std::io::Result<()> {
+        // create_new：临时文件已存在（几乎不可能）就直接报错，不覆盖别人
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        // sync_all：让内容先真正落盘，避免只落了随后的 rename 而内容丢失
+        f.sync_all()
+    };
+    if let Err(e) = write() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{} 写入临时文件失败: {e}", path.display()));
+    }
+    Ok(tmp)
+}
+
+/// 提交一个已 staged 的临时文件：先把原文件复制为 `<文件名>.bak`
+/// （原文件不存在时跳过，即首次保存不产生备份），再 rename 覆盖目标。
+/// rename 在同一文件系统内原子：要么仍是旧内容，要么已是完整新内容，
+/// 不会出现被截断的中间态；备份或 rename 任一步失败都保留原文件并返回错误。
+fn commit_atomic(path: &Path, tmp: &Path) -> Result<(), String> {
+    if path.exists() {
+        let bak = backup_path(path);
+        let backup = || -> std::io::Result<()> {
+            let mut src = std::fs::File::open(path)?;
+            let mut dst = std::fs::File::create(&bak)?;
+            std::io::copy(&mut src, &mut dst)?;
+            dst.sync_all()
+        };
+        if let Err(e) = backup() {
+            let _ = std::fs::remove_file(tmp);
+            return Err(format!(
+                "{} 备份失败，已放弃本次写入（{} 未改动）: {e}",
+                bak.display(),
+                path.display()
+            ));
+        }
+    }
+    if let Err(e) = std::fs::rename(tmp, path) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(format!("{} 覆盖失败，原文件保持不变: {e}", path.display()));
+    }
+    Ok(())
+}
+
+/// 保存前的磁盘现状校验：目标文件不存在（首次保存）视为通过；
+/// 存在但读失败或内容不是合法 JSON 时返回可直接照着处理的错误。
+/// 必要性：读取端把「读失败/解析失败」静默降级为空对象，若不先校验就覆盖写，
+/// 一次手工编辑留下的语法错误（如尾逗号）会让全部配置/密钥被空对象覆盖掉。
+fn ensure_parsable(path: &Path) -> Result<(), String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        // 文件不存在 = 首次保存，按现有行为正常继续
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "{} 当前内容读取失败，为避免覆盖已拒绝保存：{e}；请先修复该文件或从 {} 恢复",
+                path.display(),
+                backup_path(path).display()
+            ))
+        }
+    };
+    serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| {
+        format!(
+            "{} 当前内容无法解析，为避免覆盖已拒绝保存：{e}；请先修复该文件或从 {} 恢复",
+            path.display(),
+            backup_path(path).display()
+        )
+    })?;
+    Ok(())
+}
+
+/// `save_config` 的落盘阶段（不依赖 tauri，便于单测）。
+/// 顺序：先校验两份文件的磁盘现状（任一不可解析即拒绝、一个文件都不写），
+/// 再把两份内容各自写进临时文件；都成功后逐个提交（备份 + rename），
+/// 因此第二个文件准备失败时，两个目标文件都保持原样、不会被半途写坏。
+fn save_config_files(
+    cfg_path: &Path,
+    auth_path: &Path,
+    cfg: &serde_json::Value,
+    auth: &serde_json::Value,
+) -> Result<(), String> {
+    // 校验先于任何写入：非法内容原样留在磁盘上，供用户修复或从 .bak 恢复
+    ensure_parsable(cfg_path)?;
+    ensure_parsable(auth_path)?;
+    let cfg_text = serde_json::to_string_pretty(cfg)
+        .map_err(|e| format!("{} 序列化失败: {e}", cfg_path.display()))?;
+    let auth_text = serde_json::to_string_pretty(auth)
+        .map_err(|e| format!("{} 序列化失败: {e}", auth_path.display()))?;
+    let cfg_tmp = stage_atomic(cfg_path, &cfg_text)?;
+    let auth_tmp = match stage_atomic(auth_path, &auth_text) {
+        Ok(p) => p,
+        Err(e) => {
+            // 第二个文件没准备好：删掉第一个的临时文件，两个目标文件都未改动
+            let _ = std::fs::remove_file(&cfg_tmp);
+            return Err(e);
+        }
+    };
+    if let Err(e) = commit_atomic(cfg_path, &cfg_tmp) {
+        // config 提交失败：删掉 auth 的临时文件，两个目标文件都保持原样
+        let _ = std::fs::remove_file(&auth_tmp);
+        return Err(e);
+    }
+    commit_atomic(auth_path, &auth_tmp)
+}
+
 #[tauri::command]
 fn save_config(state: State<'_, AppState>, mut cfg: serde_json::Value) -> Result<(), String> {
+    // 磁盘现状校验放在最前面：后面的 ensure_service_ids_with_registry 会写
+    // service_ids.json，先校验才能保证「拒绝保存时一个文件都不写」。
+    ensure_parsable(&config_path(&state))?;
+    ensure_parsable(&auth_path(&state))?;
     // 服务 id 稳定化：保存前补齐缺失/重复 id，并把 (comment, id) 对齐到
     // service_ids.json 登记表。避免面板内存/旧快照保存时把“临时生成的 id”写入
     // config 却不同步登记表，导致下次 id 丢失后引擎又随机生成新 id、历史统计失联。
@@ -640,11 +793,10 @@ fn save_config(state: State<'_, AppState>, mut cfg: serde_json::Value) -> Result
     // Key 分流：accounts[].api_key → auth.json；config.json 保持不含 Key（新版本默认）
     let mut auth_obj = read_auth(&state).as_object().cloned().unwrap_or_default();
     split_account_keys(&mut cfg, &mut auth_obj);
-    let s = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    std::fs::write(config_path(&state), s).map_err(|e| e.to_string())?;
     let auth_json = serde_json::Value::Object(auth_obj);
-    let s2 = serde_json::to_string_pretty(&auth_json).map_err(|e| e.to_string())?;
-    std::fs::write(auth_path(&state), s2).map_err(|e| e.to_string())
+    // 落盘走 save_config_files：先校验磁盘现状（存在但不可解析即拒绝保存），
+    // 再各自「临时文件 + sync + 备份 + rename」原子写，避免截断式覆盖。
+    save_config_files(&config_path(&state), &auth_path(&state), &cfg, &auth_json)
 }
 
 #[tauri::command]
@@ -1779,6 +1931,143 @@ mod tests {
         .unwrap();
         assert_eq!(res["ok"], true, "res = {res}");
         assert_eq!(res["models"], serde_json::json!(["a-model", "b-model"]));
+    }
+
+    /// 进程内唯一的临时目录（不引第三方 crate；由用例末尾自行清理）。
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "o2a-save-cfg-{tag}-{}-{nanos}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn read_json(p: &Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+    }
+
+    /// 正常保存：两份文件都写成可解析内容；第二次保存时 .bak 里是上一次的内容，
+    /// 且目录里不残留临时文件。
+    #[test]
+    fn save_config_files_writes_atomically_and_keeps_backup() {
+        let dir = temp_test_dir("bak");
+        let cfg_p = dir.join("config.json");
+        let auth_p = dir.join("auth.json");
+        let cfg1 = serde_json::json!({"services": [{"id": "svc-1"}]});
+        let auth1 = serde_json::json!({"acc-1": {"type": "api_key", "key": "sk-1"}});
+        save_config_files(&cfg_p, &auth_p, &cfg1, &auth1).unwrap();
+        assert_eq!(read_json(&cfg_p), cfg1);
+        assert_eq!(read_json(&auth_p), auth1);
+        // 首次保存磁盘上没有原文件，不产生备份
+        assert!(!dir.join("config.json.bak").exists());
+        assert!(!dir.join("auth.json.bak").exists());
+        // 临时文件已被 rename 掉，不残留
+        assert!(std::fs::read_dir(&dir).unwrap().all(|e| {
+            let n = e.unwrap().file_name().to_string_lossy().to_string();
+            !n.ends_with(".tmp")
+        }));
+
+        let cfg2 = serde_json::json!({"services": [{"id": "svc-2"}]});
+        let auth2 = serde_json::json!({"acc-2": {"type": "api_key", "key": "sk-2"}});
+        save_config_files(&cfg_p, &auth_p, &cfg2, &auth2).unwrap();
+        // 第二次保存：.bak 是上一次的内容，目标文件是本次内容
+        assert_eq!(read_json(&dir.join("config.json.bak")), cfg1);
+        assert_eq!(read_json(&dir.join("auth.json.bak")), auth1);
+        assert_eq!(read_json(&cfg_p), cfg2);
+        assert_eq!(read_json(&auth_p), auth2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// config.json 内容非法：拒绝保存，磁盘上的非法内容逐字节保留，
+    /// auth.json 一个字节都没写，也没有产生备份。
+    #[test]
+    fn save_config_files_refuses_to_overwrite_unparsable_config() {
+        let dir = temp_test_dir("refuse-cfg");
+        let cfg_p = dir.join("config.json");
+        let auth_p = dir.join("auth.json");
+        // 合法 JSON 尾部多一个逗号——手工编辑最容易留下的写法
+        let broken = b"{\n  \"services\": [],\n}\n";
+        std::fs::write(&cfg_p, broken).unwrap();
+        let err = save_config_files(
+            &cfg_p,
+            &auth_p,
+            &serde_json::json!({"accounts": []}),
+            &serde_json::json!({"acc-1": {"type": "api_key", "key": "sk-1"}}),
+        )
+        .unwrap_err();
+        assert!(err.contains("config.json"), "err = {err}");
+        assert!(err.contains("已拒绝保存"), "err = {err}");
+        assert!(err.contains("config.json.bak"), "err = {err}");
+        assert_eq!(std::fs::read(&cfg_p).unwrap(), broken.to_vec());
+        assert!(!auth_p.exists(), "auth.json 不应被写入");
+        assert!(!dir.join("config.json.bak").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// auth.json 内容非法（Key 会被读成空对象）时同样拒绝保存：
+    /// config.json 也不允许被改动，避免"面板 Key 全空 → 保存 → 密钥条目全删"。
+    #[test]
+    fn save_config_files_refuses_to_overwrite_unparsable_auth() {
+        let dir = temp_test_dir("refuse-auth");
+        let cfg_p = dir.join("config.json");
+        let auth_p = dir.join("auth.json");
+        let cfg_old = serde_json::json!({"services": [{"id": "svc-1"}]});
+        std::fs::write(&cfg_p, serde_json::to_string_pretty(&cfg_old).unwrap()).unwrap();
+        let cfg_before = std::fs::read(&cfg_p).unwrap();
+        let broken = b"{\"acc-1\": {\"key\": \"sk-1\",}}\n";
+        std::fs::write(&auth_p, broken).unwrap();
+        let err = save_config_files(
+            &cfg_p,
+            &auth_p,
+            &serde_json::json!({"services": []}),
+            &serde_json::json!({}),
+        )
+        .unwrap_err();
+        assert!(err.contains("auth.json"), "err = {err}");
+        assert!(err.contains("已拒绝保存"), "err = {err}");
+        assert_eq!(std::fs::read(&auth_p).unwrap(), broken.to_vec());
+        assert_eq!(std::fs::read(&cfg_p).unwrap(), cfg_before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 首次保存（两个文件都不存在）按现有行为正常创建。
+    #[test]
+    fn save_config_files_first_save_creates_files() {
+        let dir = temp_test_dir("first");
+        let cfg_p = dir.join("config.json");
+        let auth_p = dir.join("auth.json");
+        assert!(!cfg_p.exists() && !auth_p.exists());
+        let cfg = serde_json::json!({"services": [{"id": "svc-1", "comment": "A"}]});
+        let auth = serde_json::json!({"acc-1": {"type": "api_key", "key": "sk-1"}});
+        save_config_files(&cfg_p, &auth_p, &cfg, &auth).unwrap();
+        assert!(cfg_p.is_file() && auth_p.is_file());
+        assert_eq!(read_json(&cfg_p), cfg);
+        assert_eq!(read_json(&auth_p), auth);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ensure_parsable：文件不存在（首次保存）放行；存在且合法放行；
+    /// 存在但内容非法、或路径不可读（这里用目录）拒绝。
+    #[test]
+    fn ensure_parsable_allows_missing_and_rejects_broken() {
+        let dir = temp_test_dir("parsable");
+        let p = dir.join("config.json");
+        assert!(ensure_parsable(&p).is_ok());
+        std::fs::write(&p, "{}").unwrap();
+        assert!(ensure_parsable(&p).is_ok());
+        std::fs::write(&p, "{oops").unwrap();
+        let err = ensure_parsable(&p).unwrap_err();
+        assert!(err.contains("无法解析"), "err = {err}");
+        assert!(ensure_parsable(&dir).is_err(), "目录不可按文件读取");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

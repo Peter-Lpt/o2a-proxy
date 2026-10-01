@@ -38,6 +38,24 @@ fn stats_model(svc: &Service, req: &Value) -> String {
         .to_string()
 }
 
+/// 非流式路径判断"这次请求是否产生了用量"。
+///
+/// 判据不能只看 `input_tokens`：`convert_usage` 返回的是**扣除缓存后**的输入
+/// （`prompt_total - cached - cache_write`），整段 prompt 命中缓存时它是 0，但
+/// `cache_read_input_tokens` / `output_tokens` 仍是真实用量。只看 `input_tokens`
+/// 会让这类请求在统计、费用与模型明细里整条消失，而流式路径是无条件记录的，
+/// 于是同一账号 `stream=true/false` 口径不一致。改为任一用量字段为正即视为有用量。
+fn has_usage_tokens(converted: &Value) -> bool {
+    [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+    ]
+    .iter()
+    .any(|k| converted.get(*k).and_then(|v| v.as_i64()).unwrap_or(0) > 0)
+}
+
 // ---------------------------------------------------------------------------
 // 整包透传（Chat / Responses 共用；对齐 handle_passthrough）
 // ---------------------------------------------------------------------------
@@ -182,12 +200,7 @@ pub async fn passthrough(
         // 旁路提取 usage / 任务状态（解析失败不影响原样返回）
         if let Ok(data) = serde_json::from_slice::<Value>(&raw) {
             let converted = convert_usage(data.get("usage"));
-            if converted
-                .get("input_tokens")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0)
-                > 0
-            {
+            if has_usage_tokens(&converted) {
                 st.stats.record(
                     svc,
                     data.get("model").and_then(|v| v.as_str()).unwrap_or(&model),
@@ -790,12 +803,7 @@ pub async fn openai_non_stream(
     match parsed {
         Ok(data) => {
             let converted = convert_usage(data.get("usage"));
-            if converted
-                .get("input_tokens")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0)
-                > 0
-            {
+            if has_usage_tokens(&converted) {
                 st.stats.record(
                     svc,
                     &model,
@@ -881,6 +889,265 @@ pub async fn openai_non_stream(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("response convert failed: {e}"),
             )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use axum::http::StatusCode;
+    use axum::response::Response;
+    use serde_json::{json, Value};
+
+    use o2a_config::{ClientKind, ModelsMap, OpenaiApi, PricingMode, ServiceKind, UpstreamApi};
+
+    use crate::handlers::build_router;
+    use crate::proxy::StatsMeta;
+    use crate::state::ServiceState;
+
+    use super::has_usage_tokens;
+
+    /// 捕获型统计 sink：(model, usage, error)。
+    type Captured = (String, Value, Option<String>);
+
+    struct CapturingSink(Mutex<Vec<Captured>>);
+
+    impl crate::proxy::StatsSink for CapturingSink {
+        fn record(
+            &self,
+            _svc: &o2a_config::Service,
+            model: &str,
+            usage: &Value,
+            error: Option<&str>,
+            _meta: StatsMeta,
+        ) {
+            self.0.lock().unwrap().push((
+                model.to_string(),
+                usage.clone(),
+                error.map(String::from),
+            ));
+        }
+    }
+
+    /// mock 上游：任意路径都回固定的 JSON 体（非流式分支只读整包 body）。
+    async fn spawn_json_upstream(body: Value) -> String {
+        let raw = serde_json::to_vec(&body).unwrap();
+        let handler = move |_req: axum::extract::Request| {
+            let raw = raw.clone();
+            async move {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(raw))
+                    .unwrap()
+            }
+        };
+        let app = axum::Router::new()
+            .route("/{*tail}", axum::routing::post(handler))
+            .with_state(());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    fn service(api: OpenaiApi) -> o2a_config::Service {
+        o2a_config::Service {
+            id: "svc-cx-t".into(),
+            name: "svc-cx-t".into(),
+            kind: ServiceKind::Upstream,
+            members: Vec::new(),
+            providers: Vec::new(),
+            account: o2a_config::Account {
+                id: "acc-1".into(),
+                name: "账号A".into(),
+                api_key: "sk-test".into(),
+                openai_url: String::new(),
+                anthropic_url: String::new(),
+                api: String::new(),
+                quota_source: "auto".into(),
+                quota: None,
+                defaults: Default::default(),
+            },
+            client: ClientKind::Openai,
+            host: "127.0.0.1".into(),
+            port: 0,
+            model: "m-main".into(),
+            override_model: true,
+            max_tokens: 4096,
+            api: Some(api),
+            upstream_api: UpstreamApi::OpenaiCompletions,
+            thinking_mode: o2a_config::ThinkingMode::Auto,
+            pricing_mode: PricingMode::Token,
+            pricing_extra: None,
+            pricing_raw: Value::String(String::new()),
+            auth_token: String::new(),
+            enabled: true,
+            autostart: false,
+            models: Vec::new(),
+            models_map: ModelsMap::default(),
+            model_policy: o2a_config::ModelPolicy::Clamp,
+            mode_override: None,
+            extra_upstream_headers: Vec::new(),
+            via_entry: false,
+            entry: None,
+        }
+    }
+
+    /// 起服务并打一次非流式请求，返回落到的统计记录。
+    async fn post_and_collect(
+        mut svc: o2a_config::Service,
+        upstream_base: &str,
+        inbound_path: &str,
+        inbound_body: Value,
+    ) -> Vec<Captured> {
+        svc.account.openai_url = format!("{upstream_base}/v1/chat/completions");
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sink = Arc::new(CapturingSink(Mutex::new(Vec::new())));
+        let st = Arc::new(ServiceState::with_sink(svc, None, sink.clone()));
+        let router = build_router(st);
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let resp = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{port}{inbound_path}"))
+            .json(&inbound_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let _ = resp.text().await;
+        // 统计 sink 为进程内捕获（同步 record），稍等只作缓冲余量
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let out = sink.0.lock().unwrap().clone();
+        out
+    }
+
+    /// Chat 整包透传的非流式分支（api=openai-completions）。
+    async fn run_passthrough(upstream_body: Value) -> Vec<Captured> {
+        let base = spawn_json_upstream(upstream_body).await;
+        post_and_collect(
+            service(OpenaiApi::OpenaiCompletions),
+            &base,
+            "/chat/completions",
+            json!({"model": "x", "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await
+    }
+
+    /// Responses→Chat 转换后的非流式分支（api=openai-responses + upstream=completions）。
+    async fn run_responses_nonstream(upstream_body: Value) -> Vec<Captured> {
+        let base = spawn_json_upstream(upstream_body).await;
+        post_and_collect(
+            service(OpenaiApi::OpenaiResponses),
+            &base,
+            "/v1/responses",
+            json!({"model": "x", "input": "hi"}),
+        )
+        .await
+    }
+
+    fn chat_completion(usage: Option<Value>) -> Value {
+        let mut v = json!({
+            "id": "c1",
+            "model": "m-up",
+            "choices": [{
+                "index": 0,
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "hi"},
+            }],
+        });
+        if let Some(u) = usage {
+            v["usage"] = u;
+        }
+        v
+    }
+
+    /// 判据纯函数：任一用量字段为正即为真，覆盖"整段 prompt 命中缓存"。
+    #[test]
+    fn has_usage_tokens_any_positive_field() {
+        // 整段命中缓存：扣除缓存后的 input 为 0，但 cache_read 是真实用量
+        assert!(has_usage_tokens(&json!({
+            "input_tokens": 0, "output_tokens": 0,
+            "cache_read_input_tokens": 100, "cache_creation_input_tokens": 0,
+        })));
+        // 只有输出
+        assert!(has_usage_tokens(
+            &json!({"input_tokens": 0, "output_tokens": 3})
+        ));
+        // 只有缓存写入
+        assert!(has_usage_tokens(&json!({"cache_creation_input_tokens": 5})));
+        // 只有普通输入
+        assert!(has_usage_tokens(&json!({"input_tokens": 1})));
+        // 全零 / 缺失 → 不记录
+        assert!(!has_usage_tokens(&json!({
+            "input_tokens": 0, "output_tokens": 0,
+            "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+        })));
+        assert!(!has_usage_tokens(&json!({})));
+    }
+
+    /// 核心场景：prompt_tokens 全部命中缓存（input_tokens=0）仍必须产生统计记录。
+    #[tokio::test]
+    async fn cache_hit_only_prompt_records_in_both_nonstream_branches() {
+        let upstream = chat_completion(Some(json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 0,
+            "prompt_tokens_details": {"cached_tokens": 100},
+        })));
+
+        for recs in [
+            run_passthrough(upstream.clone()).await,
+            run_responses_nonstream(upstream.clone()).await,
+        ] {
+            assert_eq!(recs.len(), 1, "整段命中缓存也必须记录一条统计: {recs:?}");
+            let (_, usage, err) = &recs[0];
+            assert!(err.is_none());
+            assert_eq!(usage["input_tokens"], 0);
+            assert_eq!(usage["cache_read_input_tokens"], 100);
+        }
+    }
+
+    /// 上游 usage 完全没有 input 语义（只有 completion_tokens）→ 仍必须记录。
+    #[tokio::test]
+    async fn output_only_usage_records_in_both_nonstream_branches() {
+        let upstream = chat_completion(Some(json!({"completion_tokens": 7})));
+
+        for recs in [
+            run_passthrough(upstream.clone()).await,
+            run_responses_nonstream(upstream.clone()).await,
+        ] {
+            assert_eq!(recs.len(), 1, "只有输出用量也必须记录: {recs:?}");
+            let (_, usage, err) = &recs[0];
+            assert!(err.is_none());
+            assert_eq!(usage["output_tokens"], 7);
+        }
+    }
+
+    /// 对照组：usage 全为 0 或缺失 → 不产生空记录（沿用现有行为）。
+    #[tokio::test]
+    async fn zero_or_missing_usage_records_nothing_in_both_nonstream_branches() {
+        let zero = chat_completion(Some(json!({"prompt_tokens": 0, "completion_tokens": 0})));
+        let missing = chat_completion(None);
+
+        for upstream in [zero, missing] {
+            for recs in [
+                run_passthrough(upstream.clone()).await,
+                run_responses_nonstream(upstream.clone()).await,
+            ] {
+                assert!(recs.is_empty(), "全零/缺失 usage 不应产生记录: {recs:?}");
+            }
         }
     }
 }

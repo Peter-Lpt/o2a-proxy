@@ -3,8 +3,9 @@
 //! _check_auth / _task_* / 热重载 / 父进程 watchdog（见 docs/rust-rewrite.md §3/§4/§11）。
 //! CLI：
 //!   o2a-engine [--service <id|comment|port>] [--config <路径|目录>] [--auth <路径|目录>]
+//!   o2a-engine --service <入口服务 id>     推荐：入口（聚合）也是一条服务，装载/启动/热重载同构
 //!   o2a-engine --entry [--entry-port <N>] [--entry-accounts a,b]
-//!       统一入口（聚合）：单监听按模型名选服务；账号列表限定参与聚合的账号（缺省 = 全部）
+//!       兼容路径：等价于按入口服务启动，此处仅覆盖端口与参与账号（缺省沿用配置）
 
 mod auth;
 mod claude;
@@ -241,6 +242,10 @@ async fn serve_entry(
     }
     // `--entry` 是显式启动：不受配置里的 enabled 开关影响（该开关是桌面端的自动启动门）。
     entry_svc.enabled = true;
+    tracing::warn!(
+        "[聚合] 以 --entry 启动：该开关为兼容保留，推荐改用 `--service {}`（入口已作为一条服务装载）",
+        entry_svc.id
+    );
     tracing::info!(
         "统一入口启动: http://{}:{} （{} 个服务装载中）",
         entry_svc.host,
@@ -254,8 +259,8 @@ async fn serve_entry(
         .unwrap_or_else(|e| e.into_inner())
         .insert(entry_svc.id.clone(), handle);
     spawn_watchdog(parent_arg);
-    tokio::signal::ctrl_c().await.ok();
-    tracing::info!("收到中断信号，关闭统一入口");
+    let sig = wait_for_shutdown_signal().await;
+    tracing::info!("收到 {sig}，关闭统一入口");
     state.shutdown_all().await;
     Ok(())
 }
@@ -325,10 +330,38 @@ async fn serve_all(
     #[cfg(unix)]
     spawn_sighup_handler(state.clone());
 
-    tokio::signal::ctrl_c().await.ok();
-    tracing::info!("收到中断信号，关闭代理");
+    let sig = wait_for_shutdown_signal().await;
+    tracing::info!("收到 {sig}，关闭代理");
     state.shutdown_all().await;
     Ok(())
+}
+
+/// 等待关闭信号：Ctrl-C（SIGINT）与 SIGTERM 都走同一条优雅关闭路径。
+///
+/// 进程管理器（systemd / launchd / 自定义 supervisor）默认发 SIGTERM，
+/// 只监听 SIGINT 会让它们退化成强杀，在途流会被截断、统计来不及落盘。
+async fn wait_for_shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = match signal(SignalKind::terminate()) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::debug!("[signal] SIGTERM 注册失败（退回仅监听 SIGINT）: {e}");
+                tokio::signal::ctrl_c().await.ok();
+                return "SIGINT";
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => "SIGINT",
+            _ = term.recv() => "SIGTERM",
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await.ok();
+        "SIGINT"
+    }
 }
 
 /// 父进程退出后自动关闭（对齐 `_parent_watchdog`：线程 2s 检查 getppid 变化）。

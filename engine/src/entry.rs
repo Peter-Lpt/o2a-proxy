@@ -9,6 +9,10 @@
 //! - 唯一裸名 / 别名（models_map 键，沿用服务自身的别名改写链路）
 //!
 //! 解析规则（§4.4 的账号化扩展，顺序即契约）：
+//!   0) 整串精确命中账号裸名表（`acct_bare`）→ 一律按模型名解析：唯一归属 → 命名路由，
+//!      跨账号重名 → 400 + `账号名/模型名` 候选。模型名优先于服务名 —— 同一个字符串
+//!      既是某账号的真实模型名、又是某个服务名时，它首先是模型名，服务名不得抢占
+//!      模型名的命名空间
 //!   1) 整串 trim 后与服务名集合精确比对 → 命中即钉选形式
 //!   2) 否则按服务名取 `名 + "/"` 前缀（最长优先）→ 服务命名空间；余下部分必须在
 //!      该服务对外名集合内；校验失败不立即报错（账号名可能与服务名同名，
@@ -919,8 +923,9 @@ pub(crate) enum Route {
     /// 命名空间或唯一裸名：ext 为该服务的对外名，转发前写回 payload["model"]
     Named(usize, String),
     /// 兜底转发：名字没有被该账号的服务发布（白名单声明放行、或只存在于上游模型列表）
-    /// 时按账号归属落到兜底服务（无服务的账号 = 账号直达服务）；转发前清掉副本的服务级
-    /// 白名单（否则会被 `apply_model_policy` 二次拦下）。
+    /// 时按账号归属落到兜底服务（无服务的账号 = 账号直达服务）；转发副本跳过服务层
+    /// 模型策略（见 [`passthrough_copy`]），否则会被 `apply_model_policy` 二次拦下
+    /// 并改写客户端请求的名字。
     Passthrough(usize, String),
 }
 
@@ -999,11 +1004,47 @@ pub(crate) fn resolve(es: &EntryState, model: &str) -> Result<Route, ResolveErro
     ))
 }
 
+/// 整串精确命中账号裸名表（`acct_bare`）时的模型名路由：`None` = 未命中，继续后续步骤。
+///
+/// 与第 ④ 步（裸名账号级唯一匹配）同一口径，抽成小函数复用，避免两处判断走样：
+/// 该账号发布了这个名字 → 归属服务直连（`Named`）；只在上游模型列表里 → 兜底转发
+/// （`Passthrough`）；跨账号重名 → 400 + `账号名/模型名` 候选（不猜账号）。
+fn bare_route(es: &EntryState, m: &str) -> Option<Result<Route, ResolveError>> {
+    match es.acct_bare.get(m) {
+        Some(slots) if slots.len() == 1 => Some(Ok(if slots[0].published {
+            Route::Named(slots[0].svc, m.to_string())
+        } else {
+            Route::Passthrough(slots[0].svc, m.to_string())
+        })),
+        Some(slots) => {
+            let alts: Vec<String> = slots
+                .iter()
+                .map(|s| format!("{}/{}", es.acct_display(s.acct), m))
+                .collect();
+            Some(Err(err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "model '{m}' is ambiguous ({} accounts); use one of: {}",
+                    slots.len(),
+                    alts.join(", ")
+                ),
+            )))
+        }
+        None => None,
+    }
+}
+
 /// §4.4 名字解析（顺序即契约，见模块文档）。
 pub(crate) fn resolve_raw(es: &EntryState, model: &str) -> Result<Route, ResolveError> {
     let m = model.trim();
     if m.is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "missing model".into()));
+    }
+    // 0) 整串精确命中账号裸名表 → 一律按模型名解析。
+    //    该字符串是某个账号已发布的真实模型名时，不得被服务名匹配抢走：钉选服务名会变成
+    //    Pinned（客户端要的模型被忽略），非钉选服务名会被判成「是服务名而不是模型名」。
+    if let Some(r) = bare_route(es, m) {
+        return r;
     }
     // 1) 整串精确命中服务名/id
     if let Some(idxs) = es.service_names.get(m) {
@@ -1158,68 +1199,57 @@ pub(crate) fn resolve_raw(es: &EntryState, model: &str) -> Result<Route, Resolve
             },
         });
     }
-    // 4) 裸名账号级唯一匹配；多账号同名 → 400 + 账号名/模型名 候选
-    match es.acct_bare.get(m) {
-        Some(slots) if slots.len() == 1 => Ok(if slots[0].published {
-            Route::Named(slots[0].svc, m.to_string())
-        } else {
-            Route::Passthrough(slots[0].svc, m.to_string())
-        }),
-        Some(slots) => {
-            let alts: Vec<String> = slots
-                .iter()
-                .map(|s| format!("{}/{}", es.acct_display(s.acct), m))
-                .collect();
-            Err(err(
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "model '{m}' is ambiguous ({} accounts); use one of: {}",
-                    slots.len(),
-                    alts.join(", ")
-                ),
-            ))
-        }
-        // 账号/裸名路径都未命中：先看 entry.models 是否声明了这个裸名（按账号归属兜底），
-        // 再回退到「服务前缀曾命中但校验失败」的原错误（不猜）
-        None => {
-            if es.entry_allows(m) {
-                let owners: Vec<usize> = es
-                    .passthrough
+    // 4) 裸名账号级唯一匹配：整串命中裸名表的情况已由第 ⓪ 步（[`bare_route`]）处理并返回，
+    //    走到这里 = 裸名表里没有这个名字。先看 entry.models 是否声明了它（按账号归属兜底），
+    //    再回退到「服务前缀曾命中但校验失败」的原错误（不猜）
+    if es.entry_allows(m) {
+        let owners: Vec<usize> = es
+            .passthrough
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.is_some())
+            .map(|(a, _)| a)
+            .collect();
+        match owners.len() {
+            1 => {
+                return Ok(Route::Passthrough(
+                    es.passthrough[owners[0]].unwrap(),
+                    m.to_string(),
+                ))
+            }
+            n if n > 1 => {
+                let alts: Vec<String> = owners
                     .iter()
-                    .enumerate()
-                    .filter(|(_, s)| s.is_some())
-                    .map(|(a, _)| a)
+                    .map(|a| format!("{}/{}", es.acct_display(*a), m))
                     .collect();
-                match owners.len() {
-                    1 => {
-                        return Ok(Route::Passthrough(
-                            es.passthrough[owners[0]].unwrap(),
-                            m.to_string(),
-                        ))
-                    }
-                    n if n > 1 => {
-                        let alts: Vec<String> = owners
-                            .iter()
-                            .map(|a| format!("{}/{}", es.acct_display(*a), m))
-                            .collect();
-                        return Err(err(
-                            StatusCode::BAD_REQUEST,
-                            format!(
-                                "model '{m}' is not published by any service; {} accounts can serve it, declare one of these in entry.models and call it by that name: {}",
-                                n,
-                                alts.join(", ")
-                            ),
-                        ));
-                    }
-                    _ => {}
-                }
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "model '{m}' is not published by any service; {} accounts can serve it, declare one of these in entry.models and call it by that name: {}",
+                        n,
+                        alts.join(", ")
+                    ),
+                ));
             }
-            match pending {
-                Some(e) => Err(e),
-                None => Err(candidates_message(es, m, None)),
-            }
+            _ => {}
         }
     }
+    match pending {
+        Some(e) => Err(e),
+        None => Err(candidates_message(es, m, None)),
+    }
+}
+
+/// 兜底转发副本：跳过服务层模型策略，客户端请求的名字原样转发。
+///
+/// 兜底名字必然不在该服务的对外名集合内（`models ∪ models_map 键 ∪ 主模型`，见
+/// [`external_names`]）：服务配了任意别名，服务层 `apply_model_policy` 判定的白名单就
+/// 「非空」，兜底名落在白名单外被 `ModelPolicy::Clamp` 改写成服务主模型 —— 客户端以为调的是
+/// 自己请求的模型，实际换了模型。别名映射也因同一理由不可能命中，故 `models_map` 无需改动；
+/// 只清服务级 `models`（本就没有服务级门禁语义）并置 `Passthrough` 让服务层改写短路。
+pub(crate) fn passthrough_copy(svc: &mut Service) {
+    svc.models.clear();
+    svc.model_policy = ModelPolicy::Passthrough;
 }
 
 /// 统一入口错误体：同时兼容 Anthropic / OpenAI 客户端解析（对齐 auth::error_response 形态）。
@@ -1601,9 +1631,10 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Respons
         requested_model: model.trim().to_string(),
     });
     if passthrough {
-        // 该名字靠 entry.models 声明放行、不在服务自己的对外名里：清掉转发副本的 models，
-        // 免得被服务层白名单二次拦下（别名映射与协议适配照旧生效）。
-        adapted.models.clear();
+        // 该名字靠 entry.models 声明放行、不在服务自己的对外名里：跳过服务层模型策略
+        // （清服务级 models + 置 Passthrough，理由见 [`passthrough_copy`]），
+        // 免得被服务层白名单二次拦下后 clamp 成主模型（别名映射与协议适配照旧生效）。
+        passthrough_copy(&mut adapted);
     }
     let name = adapted.name.clone();
     let body = match &ext {
