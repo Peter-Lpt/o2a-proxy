@@ -525,9 +525,47 @@ fn read_service_id_map(state: &AppState) -> serde_json::Map<String, serde_json::
         .unwrap_or_default()
 }
 
+/// 写服务 id 登记表：走与 config/auth 相同的「临时文件 + sync + 备份 + rename」，
+/// 失败只记日志不阻断保存 —— 这张表是"找回 id"的辅助数据，丢了不会让配置写不进去，
+/// 但截断写会让它整个失效（下次加载所有服务换身份、历史统计失联），所以不能忽略。
 fn write_service_id_map(state: &AppState, map: &serde_json::Map<String, serde_json::Value>) {
-    if let Ok(s) = serde_json::to_string_pretty(map) {
-        let _ = std::fs::write(service_id_map_path(state), s);
+    let Ok(s) = serde_json::to_string_pretty(map) else {
+        eprintln!("服务 id 登记表序列化失败，跳过写入");
+        return;
+    };
+    let path = service_id_map_path(state);
+    let staged = match stage_atomic(&path, &s) {
+        Ok(tmp) => tmp,
+        Err(e) => {
+            eprintln!("服务 id 登记表写入临时文件失败: {e}");
+            return;
+        }
+    };
+    if let Err(e) = commit_atomic(&path, &staged) {
+        eprintln!("服务 id 登记表落盘失败: {e}");
+    }
+}
+
+/// 保存前检查登记表能否解析：损坏时**拒绝保存**（与 config/auth 同一策略）。
+///
+/// 理由是后果不可逆：登记表是"显示名 → 服务 id"的找回依据，损坏后静默重建会让所有服务
+/// 换一批 id，历史统计再也对不上。文件不存在 = 首次使用，放行。
+fn ensure_id_map_parsable(state: &AppState) -> Result<(), String> {
+    let p = service_id_map_path(state);
+    match std::fs::read_to_string(&p) {
+        Ok(s) => serde_json::from_str::<serde_json::Value>(&s)
+            .map(|_| ())
+            .map_err(|e| {
+                format!(
+                    "{} 内容无法解析，为避免服务 id 被重新生成、历史统计失联，已拒绝保存：{e}；\
+                     请先修复该文件，或删除它重新生成（代价是历史统计的 id 归属丢失），\
+                     也可以从 {}.bak 恢复",
+                    p.display(),
+                    p.display()
+                )
+            }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{} 读取失败：{e}", p.display())),
     }
 }
 
@@ -805,6 +843,7 @@ fn save_config(state: State<'_, AppState>, mut cfg: serde_json::Value) -> Result
     // service_ids.json，先校验才能保证「拒绝保存时一个文件都不写」。
     ensure_parsable(&config_path(&state))?;
     ensure_parsable(&auth_path(&state))?;
+    ensure_id_map_parsable(&state)?;
     // 汇总形状收口：聚合在磁盘上就是 services[] 里的一条服务（顶层 entry 块折进去并删除）。
     // 放在 id 稳定化之前：折出来的入口服务要参与 id 登记，否则下次加载会换身份、历史统计失联。
     crate::proxy::canonicalize_entry_shape(&mut cfg);
@@ -2127,6 +2166,58 @@ mod tests {
         assert_eq!(read_json(&cfg_p), cfg);
         assert_eq!(read_json(&auth_p), auth);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 服务 id 登记表：损坏时拒绝保存（否则所有服务换 id、历史统计失联），
+    /// 写入走原子替换并留下备份。
+    #[test]
+    fn id_map_is_guarded_and_written_atomically() {
+        let root = std::env::temp_dir().join(format!("o2a-idmap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = AppState {
+            root: root.clone(),
+            engine_binary: None,
+            settings_file: root.join("settings.json"),
+            persistent_config: false,
+            children: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            shared_float: Mutex::new(String::new()),
+            entry_port_seen: Mutex::new(None),
+        };
+        // 不存在 = 首次使用，放行
+        assert!(ensure_id_map_parsable(&state).is_ok());
+        // 合法内容：读取可用；再写一次会留下备份且不残留临时文件
+        let mut map = serde_json::Map::new();
+        map.insert("svc".into(), serde_json::json!("svc-1"));
+        write_service_id_map(&state, &map);
+        assert!(ensure_id_map_parsable(&state).is_ok());
+        assert_eq!(
+            read_service_id_map(&state)
+                .get("svc")
+                .and_then(|v| v.as_str()),
+            Some("svc-1")
+        );
+        let mut map2 = serde_json::Map::new();
+        map2.insert("svc".into(), serde_json::json!("svc-2"));
+        write_service_id_map(&state, &map2);
+        assert!(
+            root.join("service_ids.json.bak").exists(),
+            "第二次写入应留下备份"
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "不应残留临时文件: {leftovers:?}");
+        // 损坏 = 拒绝保存，并给出恢复路径
+        std::fs::write(root.join("service_ids.json"), "{oops").unwrap();
+        let err = ensure_id_map_parsable(&state).unwrap_err();
+        assert!(err.contains("service_ids.json"), "{err}");
+        assert!(err.contains("已拒绝保存"), "{err}");
+        assert!(err.contains(".bak"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// ensure_parsable：文件不存在（首次保存）放行；存在且合法放行；
