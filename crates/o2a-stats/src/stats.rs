@@ -68,7 +68,11 @@ pub struct CacheStats {
     /// 对应 Python self._lock（record / get_summary 串行化）
     lock: Mutex<()>,
     pricing_cache: Mutex<Option<(PricingSig, Value)>>,
-    month_cum_cache: Mutex<Option<MonthCumCache>>,
+    /// 月累计文件前缀和缓存：**按月保留最近若干个月**。
+    ///
+    /// 长区间（"全部"/跨月自定义）会按月交替取用，单槽缓存会把另一个月反复丢掉重算；
+    /// 每个条目只是当月文件路径与前缀和，很小，留几个月没有负担。
+    month_cum_cache: Mutex<Vec<MonthCumCache>>,
     last_hour: Mutex<Option<String>>,
 }
 
@@ -280,7 +284,7 @@ impl CacheStats {
             cfg,
             lock: Mutex::new(()),
             pricing_cache: Mutex::new(None),
-            month_cum_cache: Mutex::new(None),
+            month_cum_cache: Mutex::new(Vec::new()),
             last_hour: Mutex::new(None),
         };
         let _ = fs::create_dir_all(s.summary_root());
@@ -463,15 +467,22 @@ impl CacheStats {
     /// 结果按 (月, 文件签名) 缓存：一次 `load_day_summary` 里整月只扫一遍，
     /// 不会每条记录重扫一遍月份目录。文件被追加后 size 变化 → 签名变化 → 下次自动重算。
     fn month_file_prefix(&self, month: &str) -> (Vec<PathBuf>, Vec<i64>) {
+        /// 最多同时缓存几个月（跨月区间一般也就前后两三个月）。
+        const CACHE_MONTHS: usize = 4;
         let mut files = self.month_files(month);
         files.sort();
         let sig = Self::month_files_sig(&files);
         {
-            let cache = self.month_cum_cache.lock().unwrap();
-            if let Some(c) = cache.as_ref() {
-                if c.key.0 == month && c.key.1 == sig {
-                    return (c.files.clone(), c.prefix.clone());
-                }
+            let mut cache = self.month_cum_cache.lock().unwrap();
+            if let Some(i) = cache
+                .iter()
+                .position(|c| c.key.0 == month && c.key.1 == sig)
+            {
+                // 命中即移到末尾（最近使用），供淘汰时优先丢弃最久未用的
+                let hit = cache.remove(i);
+                let out = (hit.files.clone(), hit.prefix.clone());
+                cache.push(hit);
+                return out;
             }
         }
         let mut prefix: Vec<i64> = Vec::with_capacity(files.len() + 1);
@@ -498,12 +509,23 @@ impl CacheStats {
             let prev = prefix.last().copied().unwrap_or(0);
             prefix.push(prev + sum);
         }
-        *self.month_cum_cache.lock().unwrap() = Some(MonthCumCache {
-            key: (month.to_string(), sig),
-            files: files.clone(),
-            prefix: prefix.clone(),
-        });
+        {
+            let mut cache = self.month_cum_cache.lock().unwrap();
+            cache.push(MonthCumCache {
+                key: (month.to_string(), sig),
+                files: files.clone(),
+                prefix: prefix.clone(),
+            });
+            while cache.len() > CACHE_MONTHS {
+                cache.remove(0); // 最久未使用的在头部
+            }
+        }
         (files, prefix)
+    }
+
+    /// 当前缓存的月份数（跨月区间应当同时留着多个月，而不是互相挤掉）。
+    pub fn cached_month_count(&self) -> usize {
+        self.month_cum_cache.lock().unwrap().len()
     }
 
     /// 该账号本月**已落盘的全部记录**的 tokens 总和 —— "截至现在"的累计口径。
@@ -1036,7 +1058,16 @@ impl CacheStats {
         let mut keys: Vec<String> = Vec::new();
         if !account.is_empty() {
             keys.push(account.to_string());
-            if account == self.cfg.account && !self.cfg.account_name.is_empty() {
+            // 价目表的 `accounts` 段可以用账号 id 或**显示名**做键，读取重放必须两个都带：
+            // 记录里有显示名快照就直接用（历史记录也准），否则退回实例配置里的名字
+            // （`query::instance` 建的实例不带名字，所以不能只靠它）。
+            let rec_name = rec
+                .get("account_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !rec_name.is_empty() {
+                keys.push(rec_name.to_string());
+            } else if account == self.cfg.account && !self.cfg.account_name.is_empty() {
                 keys.push(self.cfg.account_name.clone());
             }
         }
@@ -1344,7 +1375,7 @@ impl CacheStats {
     /// 供 /pricing-reload：清空定价与月累计缓存（下次读取自动重算）。
     pub fn clear_pricing_cache(&self) {
         *self.pricing_cache.lock().unwrap() = None;
-        *self.month_cum_cache.lock().unwrap() = None;
+        self.month_cum_cache.lock().unwrap().clear();
     }
 }
 

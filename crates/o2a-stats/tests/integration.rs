@@ -988,3 +988,96 @@ fn replay_respects_no_cost_snapshot_from_record() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// 价目表 `accounts` 段可用账号 id 或显示名做键：读取重放必须两个都认。
+///
+/// `query::instance` 建的实例不带账号显示名，只带 id；历史记录里存了 `account_name` 快照，
+/// 重放时要用上，否则用显示名做键的账号价会被按全局价算（与写入侧、桌面读侧都不一致）。
+#[test]
+fn replay_applies_account_name_priced_override() {
+    let dir = tmp_dir("account-name-price");
+    fs::write(
+        dir.join("pricing.json"),
+        json!({
+            "prov": {"models": {"m1": {"tiers": [{"input": 10.0, "output": 10.0}]}}},
+            "accounts": {
+                "acc-1": {"models": {"m1": {"tiers": [{"input": 20.0}]}}},   // 按 id：20
+                "by-name": {"models": {"m2": {"tiers": [{"input": 5.0}]}}}}  // 按显示名：5
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // 记录手写（模拟历史数据：带 account / account_name 快照）
+    let date = Local::now().format("%Y-%m-%d").to_string();
+    let rows = [
+        json!({"timestamp": format!("{date}T10:00:00"), "service": "svc-1", "service_id": "svc-1",
+               "account": "acc-1", "account_name": "by-name", "model": "m2",
+               "input_tokens": 1_000_000, "output_tokens": 0, "cache_read_tokens": 0,
+               "cache_write_tokens": 0, "cost": 0.0, "status": "ok"}),
+        json!({"timestamp": format!("{date}T10:01:00"), "service": "svc-1", "service_id": "svc-1",
+               "account": "acc-1", "account_name": "other", "model": "m1",
+               "input_tokens": 1_000_000, "output_tokens": 0, "cache_read_tokens": 0,
+               "cache_write_tokens": 0, "cost": 0.0, "status": "ok"}),
+    ];
+    let body: String = rows
+        .iter()
+        .map(|r| format!("{}\n", serde_json::to_string(r).unwrap()))
+        .collect();
+    fs::write(dir.join(format!("{date}.jsonl")), body).unwrap();
+
+    let env = StatsEnv {
+        stats_dir: dir.clone(),
+        retention_days: 30,
+        pricing_path: Some(dir.join("pricing.json")),
+    };
+    // 服务视图（实例以 id 计价）：m2 那条命中"按显示名"的 5 元档，m1 命中 id 档 20 元档
+    let refs = vec![ServiceSummaryRef {
+        name: "svc-1".into(),
+        service_id: "svc-1".into(),
+    }];
+    let day = get_account_summary(&env, "acc-1", &refs, "day");
+    let cost = day["daily_total"]["total_cost"].as_f64().unwrap();
+    // 1M × 5/百万 + 1M × 20/百万 = 25（若忽略 account_name 会变成 5 + 10 = 15）
+    assert!(
+        (cost - 25.0).abs() < 1e-6,
+        "按显示名与按 id 的账号价都要生效: {cost}（{day}）"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 月累计缓存按月保留：跨月区间来回取用时，两个月的缓存不会互相挤掉。
+///
+/// 单槽缓存下 `month_prefix(A) → month_prefix(B) → month_prefix(A)` 每次都要重扫整月，
+/// 长区间（"全部"/跨月自定义）会反复重算。用固定日期构造两个不同月份，避免依赖"今天几号"。
+#[test]
+fn month_cache_keeps_multiple_months() {
+    let dir = tmp_dir("month-cache");
+    let (d1, d2) = ("2026-01-31", "2026-02-01");
+    for (date, tokens) in [(d1, 400i64), (d2, 500i64)] {
+        let rec = json!({
+            "timestamp": format!("{date}T10:00:00"),
+            "service": "svc-1", "service_id": "svc-1", "account": "acc-1",
+            "model": "m1", "input_tokens": tokens, "output_tokens": 0,
+            "cache_read_tokens": 0, "cache_write_tokens": 0, "cost": 0.0, "status": "ok"
+        });
+        fs::write(dir.join(format!("{date}.jsonl")), format!("{rec}\n")).unwrap();
+    }
+    let stats = CacheStats::new(cfg(&dir, "svc-1", "svc-1", "acc-1"));
+    let (ts1, ts2) = (format!("{d1}T10:00:00"), format!("{d2}T10:00:00"));
+    assert_eq!(
+        stats.month_cumulative_tokens_so_far(&ts1),
+        400,
+        "一月只看一月"
+    );
+    assert_eq!(stats.cached_month_count(), 1);
+    assert_eq!(
+        stats.month_cumulative_tokens_so_far(&ts2),
+        500,
+        "二月只看二月"
+    );
+    assert_eq!(stats.cached_month_count(), 2, "两个月的缓存应同时留着");
+    // 回到一月：命中缓存且仍然算对（单槽缓存这里会重新扫描）
+    assert_eq!(stats.month_cumulative_tokens_so_far(&ts1), 400);
+    assert_eq!(stats.cached_month_count(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
