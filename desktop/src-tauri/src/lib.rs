@@ -1971,6 +1971,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// 登记表里有同名的旧映射时，也不能改掉折出来的入口服务 id：
+    /// 历史记录挂在 svc-entry 上，id 一变统计就失联。
+    #[test]
+    fn entry_service_keeps_id_when_registry_has_an_old_mapping() {
+        let root = temp_test_dir("entry-id-registry");
+        let state = app_state_at(&root);
+        std::fs::write(root.join("config.json"), "{}").unwrap();
+        // 模拟旧版本注册过 / 手工改过的同名映射
+        std::fs::write(
+            root.join("service_ids.json"),
+            serde_json::json!({"聚合": "svc-oldrandom"}).to_string(),
+        )
+        .unwrap();
+        let mut cfg = serde_json::json!({
+            "accounts": [{"id": "acc-1", "name": "a1", "api_key": "k",
+                          "openai_url": "http://127.0.0.1:1/v1"}],
+            "entry": {"enabled": true, "port": 19193, "accounts": ["acc-1"], "models": ["m1"]},
+            "services": [],
+        });
+        crate::proxy::canonicalize_entry_shape(&mut cfg);
+        ensure_service_ids_with_registry(&state, &mut cfg);
+        let entry = cfg["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["kind"] == "entry")
+            .unwrap();
+        assert_eq!(entry["id"], "svc-entry", "已有 id 必须原样保留: {cfg}");
+        let map: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("service_ids.json")).unwrap())
+                .unwrap();
+        assert_eq!(map["聚合"], "svc-entry", "登记表应对齐到实际 id: {map}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// 测试用 AppState：根目录指向临时目录，不依赖真实部署位置。
     fn app_state_at(root: &Path) -> AppState {
         AppState {

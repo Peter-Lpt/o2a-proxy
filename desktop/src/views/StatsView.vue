@@ -269,6 +269,10 @@ import {
   entryRunning,
   serviceList,
 } from "../stores/services";
+import {
+  attributeService,
+  type AttributionInput,
+} from "../stores/serviceAttribution";
 import { status } from "../stores/config";
 import {
   calOpen,
@@ -448,62 +452,20 @@ const breakdownTotal = computed(() =>
 );
 
 // 服务名 → 监听端口（配置里的 listen_address；聚合行用 status 的入口端口）
-function svcPort(name: string): number | string {
-  // 聚合本身就是一条服务（记录层 service=入口），端口取运行中上报的真实端口
-  if (String(name || "") === entryDisplayName.value) return entryPortLive.value;
-  const s = (serviceList.value as any[]).find((x) => String(x.comment) === String(name));
-  if (s) return s.listen_address ?? "?";
-  const st = (status.services || []).find((x: any) => String(x.name) === String(name));
-  return st?.port ?? "?";
-}
-
-/** 名字是不是真实配置的服务：账号直达流量在 byService 里也是一条「服务」，
- *  但它没有监听端口（引擎进程内合成，不绑端口）。 */
-function svcKnown(name: string): boolean {
-  const n = String(name || "");
-  // 聚合是配置里的一条服务（services[] kind=entry），但它不在普通服务列表里，
-  // 所以这里显式认它，避免把聚合行误标成"历史（已不在配置中）"。
-  if (n && n === entryDisplayName.value) return true;
-  if ((serviceList.value as any[]).some((x) => String(x.comment || "") === n)) return true;
-  return (status.services || []).some((x: any) => !x.isEntry && String(x.name || "") === n);
-}
-
-/** 名字是不是某个账号（引擎的账号直达服务记在账号显示名 name || id 下，
- *  历史记录里也可能直接是账号 id）。 */
-function isAccountName(name: string): boolean {
-  const n = String(name || "");
-  if (!n) return false;
-  return (cfg.accounts || []).some((a: any) => {
-    const id = String(a.id || "");
-    const display = String(a.name || a.id || "");
-    return n === id || (!!display && n === display);
-  });
-}
-
-/** 按服务行的行首归因，三态：
- *  - 当前配置/运行态里的服务 → 显示监听端口；
- *  - 属于某个账号（账号直达）→ 显示「账号直达」；
- *  - 既不是服务也不是账号 → 该名字是已从配置移除的历史服务（读取层保留了旧记录里的
- *    原名，或 service_id 失联后回退显示名）。之前这一态被并入「账号直达」，
- *    会引导用户去找一个不存在的入口转发。 */
-type SvcAttribution =
-  | { kind: "service"; port: number | string; tip: string }
-  | { kind: "account"; tip: string }
-  | { kind: "history"; tip: string };
-
-function svcAttribution(name: string): SvcAttribution {
-  const n = String(name || "");
-  if (svcKnown(n)) {
-    return { kind: "service", port: svcPort(n), tip: `${n} · 监听端口` };
-  }
-  if (isAccountName(n)) {
-    return { kind: "account", tip: "账号直达：没有独立监听端口，经聚合入口直转" };
-  }
+/** 归因所需的现场数据（服务列表 / 运行态 / 账号 / 聚合入口），每次调用现取。 */
+function attributionInput(): AttributionInput {
   return {
-    kind: "history",
-    tip: `「${n}」已从配置中移除，历史记录保留原名（当前没有同名服务或账号）`,
+    services: serviceList.value as any[],
+    runtime: (status.services || []) as any[],
+    accounts: (cfg.accounts || []) as any[],
+    entryName: entryDisplayName.value,
+    entryPort: entryPortLive.value,
   };
 }
+
+/** 行首归因三态（服务带端口 / 账号直达 / 历史），规则见 stores/serviceAttribution.ts。 */
+const svcAttribution = (name: string) =>
+  attributeService(String(name || ""), attributionInput());
 
 // 账号 id → 显示名（config 里查不到就用 id 兜底；unknown 交给调用方回退服务名）
 function accountLabel(id: unknown): string {
