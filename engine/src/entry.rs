@@ -1290,6 +1290,15 @@ impl EntryApp {
         self.reload.as_ref().map(|c| c.engine.clone())
     }
 
+    /// 用另一份已装配好的运行态就地替换名字表与身份。
+    ///
+    /// 热重载的提交阶段调用：正在服务的 router 持有本实例的 Arc，替换实例本身
+    /// 不会影响它，必须把新表装进同一个实例（在途请求仍按各自持有的旧 Arc 收尾）。
+    pub fn install_state(&self, other: &EntryApp) {
+        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = other.state();
+        *self.identity.write().unwrap_or_else(|e| e.into_inner()) = other.identity();
+    }
+
     /// 入口身份 (id, 显示名)；未命名时 id 兜底。
     pub fn identity(&self) -> (String, String) {
         self.identity

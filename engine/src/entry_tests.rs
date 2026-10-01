@@ -1801,3 +1801,91 @@ async fn entry_status_reports_live_port_and_counts() {
 
     handle.shutdown().await;
 }
+
+/// 热重载按 id 复用入口实例：正在服务的 router 持有的 Arc 不变，名字表就地替换。
+#[tokio::test]
+async fn engine_reload_swaps_entry_table_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.json");
+    let write = |models: &[&str]| {
+        std::fs::write(
+            &cfg_path,
+            json!({
+                "auth_token": "tk",
+                "accounts": [
+                    {"id": "acc-1", "name": "a1", "api_key": "k", "openai_url": "http://127.0.0.1:1/v1"},
+                ],
+                "entry": {"enabled": true, "port": 19040, "accounts": ["acc-1"], "models": models},
+                "services": [
+                    {"id": "svc-a", "comment": "alpha", "account": "acc-1", "listen_address": 11540,
+                     "model": "m1", "models": ["m1", "m2"], "override_model": false},
+                ],
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    write(&["m1"]);
+    // 与生产一致：入口进程只管理入口这一条服务（--service <入口 id> / --entry）
+    let engine = Arc::new(
+        crate::state::EngineState::new(
+            cfg_path.clone(),
+            Some(o2a_config::ENTRY_SERVICE_ID.to_string()),
+        )
+        .unwrap(),
+    );
+    let entry_svc = o2a_config::load_config_at(&cfg_path)
+        .into_iter()
+        .find(|s| s.is_entry())
+        .unwrap();
+    let handle = engine.start_service(entry_svc.clone()).await.unwrap();
+    engine
+        .runners
+        .write()
+        .unwrap()
+        .insert(entry_svc.id.clone(), handle);
+    // router 持有的实例（等价于 build_router 时的 Arc）
+    let serving = engine
+        .runners
+        .read()
+        .unwrap()
+        .get(&entry_svc.id)
+        .unwrap()
+        .state
+        .entry_app
+        .read()
+        .unwrap()
+        .clone()
+        .expect("入口实例");
+    assert_eq!(serving.state().candidates, vec!["m1".to_string()]);
+
+    write(&["m1", "m2"]);
+    let n = crate::reload::do_reload_result(engine.clone())
+        .await
+        .unwrap();
+    assert_eq!(n, 1, "入口进程只有一个 runner");
+
+    let after = engine
+        .runners
+        .read()
+        .unwrap()
+        .get(&entry_svc.id)
+        .unwrap()
+        .state
+        .entry_app
+        .read()
+        .unwrap()
+        .clone()
+        .expect("入口实例");
+    assert!(
+        Arc::ptr_eq(&serving, &after),
+        "重载必须复用同一个入口实例（否则在服务的 router 看不到新表）"
+    );
+    assert_eq!(
+        serving.state().candidates,
+        vec!["m1".to_string(), "m2".to_string()],
+        "名字表应就地替换"
+    );
+
+    engine.shutdown_all().await;
+}

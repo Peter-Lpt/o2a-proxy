@@ -126,8 +126,21 @@ async fn reload_services(state: &Arc<EngineState>) -> anyhow::Result<()> {
             if let Some(h) = runners.get(sid) {
                 *h.state.service.write().unwrap_or_else(|e| e.into_inner()) = new[sid].clone();
                 if let Some(app) = rebuilt_entries.get(sid) {
-                    *h.state.entry_app.write().unwrap_or_else(|e| e.into_inner()) =
-                        Some(app.clone());
+                    // 就地换表：正在服务的 router 持有的是原实例的 Arc，
+                    // 替换实例本身不会生效（在途请求仍按各自持有的旧表收尾）。
+                    let current = h
+                        .state
+                        .entry_app
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    match current {
+                        Some(cur) => cur.install_state(app),
+                        None => {
+                            *h.state.entry_app.write().unwrap_or_else(|e| e.into_inner()) =
+                                Some(app.clone())
+                        }
+                    }
                 }
             }
         }
