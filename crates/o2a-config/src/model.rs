@@ -83,6 +83,22 @@ pub enum PricingMode {
     Free,
 }
 
+/// 账号级转发默认值：账号直达与兜底转发使用，服务层同名字段优先。
+///
+/// 账号是聚合的单位，"这个账号的输出上限 / 思考参数 / 计价方式"属于账号本身，
+/// 不该借某个服务来表达。
+#[derive(Debug, Clone, Default)]
+pub struct AccountDefaults {
+    /// 客户端未指定 max_tokens 时的输出上限
+    pub max_tokens: Option<i64>,
+    /// 1M 上下文标记：未显式给 max_tokens 时按 1_000_000 兜底
+    pub context_1m: bool,
+    /// 思考参数透传方式；None = 按端点与模型自动推断
+    pub thinking_mode: Option<ThinkingMode>,
+    /// pricing 原值（对象 / "none"）；None = 未声明，按 quota_source 推断
+    pub pricing_raw: Option<Value>,
+}
+
 /// 账号：凭证 + 端点（对齐 `Account`）。
 #[derive(Debug, Clone)]
 pub struct Account {
@@ -97,6 +113,8 @@ pub struct Account {
     pub quota_source: String,
     /// manual 适配器手填额度（冷启动兜底）
     pub quota: Option<Map<String, Value>>,
+    /// 账号级转发默认值（输出上限 / 上下文标记 / 思考参数 / 计价）
+    pub defaults: AccountDefaults,
 }
 
 impl Account {
@@ -167,6 +185,7 @@ pub fn entry_placeholder_account(name: &str) -> Account {
         api: String::new(),
         quota_source: "none".to_string(),
         quota: None,
+        defaults: Default::default(),
     }
 }
 

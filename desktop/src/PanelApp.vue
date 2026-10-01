@@ -188,6 +188,7 @@ import {
   entryRunning,
   toggleEntryRun,
 } from "./stores/services";
+import { normalizeAccountDefaults } from "./stores/accountDefaults";
 import EntryView from "./views/EntryView.vue";
 import {
   confirmBox,
@@ -294,8 +295,7 @@ function loadAccountStats() {
   (cfg.accounts || []).forEach((acc: any) => {
     const svcs = (cfg.services || []).filter((s: any) => s.account === acc.id);
     if (!svcs.length) {
-      accStats[acc.id] = { today: { cost: 0, requests: 0 }, month: { cost: 0, requests: 0 } };
-      accStatsState[acc.id] = "ok";
+      loadAccountDirectStats(acc);
       return;
     }
     // 已有数据时静默刷新，避免每 10s 轮询闪烁
@@ -317,6 +317,38 @@ function loadAccountStats() {
         accStatsState[acc.id] = "err";
       });
   });
+}
+/**
+ * 无服务账号（账号直达）的用量：引擎为「参与聚合但没有非钉选服务」的账号合成
+ * 账号直达服务，统计记在账号显示名（name || id）下 —— 以前前端直接填 0，账号页
+ * 「今日」恒为 0。这里按账号显示名取一次，取不到就退回 0。
+ *
+ * 显示名与某个服务 comment 撞车时不动（否则会把那个服务的流量算到这个账号头上）。
+ */
+function loadAccountDirectStats(acc: any) {
+  const display = String(acc.name || acc.id || "").trim();
+  const clash = (cfg.services || []).some(
+    (s: any) => String(s.comment || "").trim() === display
+  );
+  if (!display || clash) {
+    accStats[acc.id] = { today: { cost: 0, requests: 0 }, month: { cost: 0, requests: 0 } };
+    accStatsState[acc.id] = "ok";
+    return;
+  }
+  if (!accStats[acc.id]) accStatsState[acc.id] = "loading";
+  api
+    .getStats(display)
+    .then((r: any) => {
+      accStats[acc.id] = {
+        today: { cost: Number(r?.today?.cost || 0), requests: Number(r?.today?.requests || 0) },
+        month: { cost: Number(r?.month?.cost || 0), requests: Number(r?.month?.requests || 0) },
+      };
+      accStatsState[acc.id] = "ok";
+    })
+    .catch(() => {
+      accStats[acc.id] = { today: { cost: 0, requests: 0 }, month: { cost: 0, requests: 0 } };
+      accStatsState[acc.id] = "err";
+    });
 }
 // （accStatsText / testAccount / debounceTestAccount / addAccount / removeAccount
 //   已移至 views/AccountsView.vue）
@@ -958,6 +990,10 @@ function normalizeConfig() {
     a.api_key = String(a.api_key || "");
     a.openai_url = String(a.openai_url || "").trim();
     a.anthropic_url = String(a.anthropic_url || "").trim();
+    // 账号级转发默认值（max_tokens / context_1m / thinking_mode / pricing）：
+    // 留空 / 未勾选 / 非法一律不落配置，避免把「未声明」写成显式默认值。
+    // quota_source / quota / api 等其它账号字段不在这里动。
+    normalizeAccountDefaults(a);
   });
   if (cfg.cache_stats_enabled !== undefined) cfg.cache_stats_enabled = !!cfg.cache_stats_enabled;
   if (cfg.cache_stats_retention_days !== undefined) {

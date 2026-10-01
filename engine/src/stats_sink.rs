@@ -142,6 +142,7 @@ mod tests {
                 api: String::new(),
                 quota_source: "auto".into(),
                 quota: None,
+                defaults: Default::default(),
             },
             client: ClientKind::Anthropic,
             host: "127.0.0.1".into(),

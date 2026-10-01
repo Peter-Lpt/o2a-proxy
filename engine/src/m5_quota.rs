@@ -65,13 +65,22 @@ pub async fn quota_snapshot(
     client: Option<&reqwest::Client>,
     registry: &Registry,
 ) -> Value {
-    // Python 每次 load_config() 现读：热重载后新配置即时生效
-    let services = o2a_config::load_config();
-    let Some(acc) = services
-        .iter()
-        .find(|s| s.account.id == account_id)
-        .map(|s| s.account.clone())
-    else {
+    // Python 每次 load_config() 现读：热重载后新配置即时生效。
+    // 账号优先（账号直达/仅入口模式下账号可能没有任何服务），
+    // 回退到"账号只出现在服务里"的老配置形态。
+    let path = config_path
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(o2a_config::resolve_config_path);
+    let acc = o2a_config::load_accounts_at(&path)
+        .into_iter()
+        .find(|a| a.id == account_id)
+        .or_else(|| {
+            o2a_config::load_config_at(&path)
+                .into_iter()
+                .find(|s| s.account.id == account_id)
+                .map(|s| s.account)
+        });
+    let Some(acc) = acc else {
         return json!({"error": format!("account not found: {account_id}")});
     };
     let mut ctx = QuotaContext::new(
@@ -116,15 +125,30 @@ fn plan_for_account(
     account_id: &str,
     config_path: Option<&Path>,
 ) -> (Option<String>, Option<Value>) {
-    let services = o2a_config::load_config();
-    let plan_name = services
-        .iter()
-        .find(|s| s.account.id == account_id)
-        .and_then(|s| s.pricing_extra.as_ref())
-        .and_then(|e| e.get("plan"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let path = config_path
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(o2a_config::resolve_config_path);
+    // 账号级 pricing.plan 优先（账号直达场景），其次服务级 pricing.plan
+    let from_account = o2a_config::load_accounts_at(&path)
+        .into_iter()
+        .find(|a| a.id == account_id)
+        .and_then(|a| a.defaults.pricing_raw)
+        .and_then(|raw| {
+            raw.get("plan")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    let plan_name = from_account.or_else(|| {
+        o2a_config::load_config_at(&path)
+            .iter()
+            .find(|s| s.account.id == account_id)
+            .and_then(|s| s.pricing_extra.as_ref())
+            .and_then(|e| e.get("plan"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
     let Some(pname) = plan_name else {
         return (None, None);
     };
@@ -589,5 +613,169 @@ pub(crate) mod tests {
         assert_eq!(body["rules"], 0);
         assert_eq!(body["plans"], json!(["glm"])); // plans.json 仍在：套餐目录不受 pricing.json 缺失影响
         assert_eq!(body["fingerprint"].as_str().unwrap().len(), 64);
+    }
+
+    // -----------------------------------------------------------------------
+    // 账号优先：账号解析不再以"账号必须挂在某个服务上"为前提
+    // -----------------------------------------------------------------------
+
+    /// 显式声明的 stub 适配器：固定产出一份可辨识的快照（不依赖统计目录内容）。
+    struct StubQuota;
+
+    #[async_trait::async_trait]
+    impl o2a_quota::registry::QuotaAdapter for StubQuota {
+        fn name(&self) -> &'static str {
+            "stub-quota"
+        }
+        async fn fetch(
+            &self,
+            ctx: &QuotaContext,
+        ) -> Result<Option<Value>, o2a_quota::base::QuotaError> {
+            Ok(Some(o2a_quota::base::make_snapshot(
+                "stub-quota",
+                Vec::new(),
+                "provider_api",
+                None,
+                false,
+                &ctx.now(),
+            )))
+        }
+    }
+
+    /// 账号存在于 accounts[] 但没有任何服务（账号直达 / 仅入口形态）→ 仍能取到额度。
+    #[tokio::test]
+    async fn quota_snapshot_finds_account_without_any_service() {
+        let guard = EnvGuard::acquire();
+        guard.remove("CACHE_STATS_ENABLED");
+        let fx = write_fixture(false);
+        // 服务清空，账号保留；额度来源指向已注册的 stub（显式名直用）
+        let mut config: Value =
+            serde_json::from_str(&std::fs::read_to_string(&fx.config_path).unwrap()).unwrap();
+        config["services"] = json!([]);
+        config["accounts"][0]["quota_source"] = json!("stub-quota");
+        std::fs::write(&fx.config_path, config.to_string()).unwrap();
+        guard.set("O2A_CONFIG", &fx.config_path);
+        guard.set("CACHE_STATS_DIR", &fx.stats_dir);
+
+        // 前置：老路径（服务内嵌账号）解析不出 acc-1，只有"账号优先"才查得到
+        assert!(
+            !o2a_config::load_config_at(&fx.config_path)
+                .iter()
+                .any(|s| s.account.id == "acc-1"),
+            "配置里已没有任何服务"
+        );
+        assert_eq!(o2a_config::load_accounts_at(&fx.config_path).len(), 2);
+
+        let mut registry = Registry::standard();
+        registry.register(Arc::new(StubQuota));
+        let snap = quota_snapshot(
+            "acc-1",
+            &TTLCache::new(60),
+            Some(&fx.config_path),
+            None,
+            &registry,
+        )
+        .await;
+        assert!(
+            snap.get("error").is_none(),
+            "无服务账号不该报 account not found：{snap}"
+        );
+        assert_eq!(snap["adapterId"], "stub-quota");
+        assert_eq!(snap["scope"], "account");
+
+        // 真正不存在的账号仍然按 not found 返回
+        let snap = quota_snapshot(
+            "acc-none",
+            &TTLCache::new(60),
+            Some(&fx.config_path),
+            None,
+            &registry,
+        )
+        .await;
+        assert_eq!(snap["error"], "account not found: acc-none");
+    }
+
+    /// 老配置形态：顶层没有 accounts[]，账号只由服务内嵌字段迁移而来 → 回退路径仍能查到。
+    #[tokio::test]
+    async fn quota_snapshot_falls_back_to_account_embedded_in_service() {
+        let guard = EnvGuard::acquire();
+        guard.remove("CACHE_STATS_ENABLED");
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.json");
+        std::fs::write(
+            &config_path,
+            json!({
+                "services": [
+                    {"id": "svc-old", "comment": "old", "mode": "codex",
+                     "openai_base_url": "https://api.deepseek.com",
+                     "openai_api_key": "sk-old",
+                     "listen_address": 0, "model": "m1"}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // 前置：顶层无 accounts[] → 账号优先路径为空，必须走服务内嵌账号回退
+        assert!(o2a_config::load_accounts_at(&config_path).is_empty());
+        let services = o2a_config::load_config_at(&config_path);
+        assert_eq!(services.len(), 1, "旧结构迁移出一条服务");
+        let acc_id = services[0].account.id.clone();
+        assert_eq!(acc_id, "acc-1");
+        assert_eq!(services[0].account.api_key, "sk-old");
+
+        let stats_dir = dir.path().join("stats");
+        std::fs::create_dir_all(&stats_dir).unwrap();
+        guard.set("O2A_CONFIG", &config_path);
+        guard.set("CACHE_STATS_DIR", &stats_dir);
+
+        let snap = quota_snapshot(
+            &acc_id,
+            &TTLCache::new(60),
+            Some(&config_path),
+            None,
+            &Registry::standard(),
+        )
+        .await;
+        assert!(snap.get("error").is_none(), "服务内嵌账号应可查到：{snap}");
+        assert_eq!(snap["adapterId"], "local", "auto → 无嗅探命中 → local");
+        assert_eq!(snap["scope"], "account");
+    }
+
+    /// 账号级 pricing.plan 优先于服务级 pricing.plan（账号是聚合的单位）。
+    ///
+    /// 服务级刻意写成 plans.json 里不存在的套餐名：若账号级没有优先，get_plan 会落空、
+    /// 一个 plan 都不会注入 —— 断言 planName="glm" 即可区分"账号级胜出"与"服务级胜出"。
+    #[tokio::test]
+    async fn quota_plan_prefers_account_level_pricing() {
+        let guard = EnvGuard::acquire();
+        guard.remove("CACHE_STATS_ENABLED");
+        let fx = write_fixture(true);
+        let mut config: Value =
+            serde_json::from_str(&std::fs::read_to_string(&fx.config_path).unwrap()).unwrap();
+        config["accounts"][0]["quota_source"] = json!("stub-quota");
+        config["accounts"][0]["pricing"] = json!({"mode": "subscription", "plan": "glm"});
+        config["services"][0]["pricing"] = json!({"mode": "token", "plan": "svc-only"});
+        std::fs::write(&fx.config_path, config.to_string()).unwrap();
+        guard.set("O2A_CONFIG", &fx.config_path);
+        guard.set("CACHE_STATS_DIR", &fx.stats_dir);
+
+        let mut registry = Registry::standard();
+        registry.register(Arc::new(StubQuota));
+        let snap = quota_snapshot(
+            "acc-1",
+            &TTLCache::new(60),
+            Some(&fx.config_path),
+            None,
+            &registry,
+        )
+        .await;
+        assert_eq!(snap["adapterId"], "stub-quota");
+        assert_eq!(snap["planName"], "glm", "账号级 plan 应优先：{snap}");
+        assert_eq!(snap["plan"]["name"], "glm");
+        assert_eq!(snap["plan"]["mode"], "subscription");
+        // 适配器空窗口 → 套餐模板补全
+        let windows = snap["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0]["kind"], "session");
     }
 }

@@ -71,6 +71,7 @@ fn base_service(id: &str, name: &str, model: &str) -> o2a_config::Service {
             api: String::new(),
             quota_source: "auto".to_string(),
             quota: None,
+            defaults: Default::default(),
         },
         client: ClientKind::Openai,
         host: "127.0.0.1".to_string(),

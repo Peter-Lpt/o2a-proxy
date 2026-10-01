@@ -2,6 +2,7 @@
   "auth_token": "qs-cc",
   "cache_stats_enabled": true,
   "_readme_auth_token": "顶层 auth_token 为全局兜底；services[].auth_token 优先。非空时客户端须带 Authorization: Bearer <token> 或 x-api-key 请求头，/health 恒放行。留空 = 不校验",
+  "_readme_accounts": "可选。账号级转发默认值（作用于「账号下没有可用服务」时入口合成的账号直达转发单元；账号下已有服务时以服务同名字段为准）。max_tokens = 默认输出上限（客户端显式传 max_tokens 时以其为准；缺省：context_1m 为真时 1000000，否则 4096）；context_1m = 账号是 1M 上下文（仅在未声明 max_tokens 时决定默认上限）；thinking_mode = 思考透传方式，取值与 services[].thinking_mode 相同（auto/passthrough/effort/enable_thinking/none，缺省 auto 按端点与请求模型推断）；pricing = 计价声明，结构同 services[].pricing，例如 {\"mode\":\"subscription\",\"plan\":\"opencode-go\"}，声明后覆盖按 quota_source 的推断，plan 会随额度快照返回。旧配置不写这些字段行为不变；类型不合法只告警并忽略。",
   "cache_stats_dir": "data/cache_stats",
   "cache_stats_retention_days": 30,
   "_readme_retry": "可选。引擎侧自动重试（千问 429/5xx 可重试错误按退避重放）。缺省整体关闭，不改变透传语义。",
@@ -28,13 +29,15 @@
       "id": "acc-1",
       "name": "示例：阿里云 DashScope",
       "openai_url": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
-      "anthropic_url": ""
+      "anthropic_url": "",
+      "max_tokens": 32768
     },
     {
       "id": "acc-2",
       "name": "示例：Anthropic 官方",
       "openai_url": "",
-      "anthropic_url": "https://api.anthropic.com/v1/messages"
+      "anthropic_url": "https://api.anthropic.com/v1/messages",
+      "thinking_mode": "passthrough"
     }
   ],
   "services": [
@@ -72,7 +75,9 @@
       "api": "anthropic-messages",
       "model": "claude-4",
       "listen_address": "11012",
-      "pricing": {"mode": "subscription"}
+      "pricing": {
+        "mode": "subscription"
+      }
     }
   ]
 }

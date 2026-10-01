@@ -111,6 +111,7 @@ fn service(
             api: String::new(),
             quota_source: "auto".to_string(),
             quota: None,
+            defaults: Default::default(),
         },
         client,
         host: "127.0.0.1".into(),

@@ -102,6 +102,7 @@ fn claude_service(id: &str, openai_url: String) -> o2a_config::Service {
             api: String::new(),
             quota_source: "auto".to_string(),
             quota: None,
+            defaults: Default::default(),
         },
         client: ClientKind::Anthropic, // anthropic 客户端 + openai 端点 → claude 模式
         host: "127.0.0.1".to_string(),

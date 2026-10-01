@@ -180,6 +180,25 @@ pub fn account_direct_service(acct: &Account, top_auth_token: &str) -> Service {
         let q = acct.quota_source.trim();
         !q.is_empty() && q != "auto" && q != "none"
     };
+    // 账号级参数优先：输出上限/上下文标记/思考参数/计价方式属于账号本身，
+    // 不再借某个服务的字段表达（缺省才按额度来源推断）。
+    let defaults = &acct.defaults;
+    let max_tokens =
+        defaults
+            .max_tokens
+            .unwrap_or(if defaults.context_1m { 1_000_000 } else { 4096 });
+    let (pricing_mode, pricing_extra, pricing_raw) = match &defaults.pricing_raw {
+        Some(raw) => {
+            let (mode, extra) = o2a_config::normalize_pricing_value(raw);
+            (mode, extra, raw.clone())
+        }
+        None if quota_based => (
+            PricingMode::Subscription,
+            None,
+            json!({"mode": "subscription"}),
+        ),
+        None => (PricingMode::Token, None, Value::String(String::new())),
+    };
     Service {
         id: format!(
             "{}{}",
@@ -193,21 +212,14 @@ pub fn account_direct_service(acct: &Account, top_auth_token: &str) -> Service {
         port: 0, // 只在入口进程内转发，不绑定独立端口
         model: String::new(),
         override_model: false,
-        max_tokens: 4096, // 与配置缺省一致；客户端带 max_tokens 时以其为准
+        // 客户端显式带 max_tokens 时以其为准
+        max_tokens,
         api: o2a_config::parse_openai_api(acct.api.trim(), &display),
         upstream_api: UpstreamApi::OpenaiCompletions,
-        thinking_mode: ThinkingMode::Auto,
-        pricing_mode: if quota_based {
-            PricingMode::Subscription
-        } else {
-            PricingMode::Token
-        },
-        pricing_extra: None,
-        pricing_raw: if quota_based {
-            json!({"mode": "subscription"})
-        } else {
-            Value::String(String::new())
-        },
+        thinking_mode: defaults.thinking_mode.unwrap_or(ThinkingMode::Auto),
+        pricing_mode,
+        pricing_extra,
+        pricing_raw,
         auth_token: top_auth_token.trim().to_string(),
         enabled: true,
         autostart: false,

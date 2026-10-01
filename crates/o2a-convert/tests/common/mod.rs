@@ -12,6 +12,7 @@ pub fn make_service(url: &str, model: &str, mode: ThinkingMode) -> Service {
         api: String::new(),
         quota_source: "auto".into(),
         quota: None,
+        defaults: Default::default(),
     };
     Service {
         id: "svc-test".into(),

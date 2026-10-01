@@ -189,6 +189,10 @@ o2a-engine                      # 读 /etc/o2a-proxy/config.json
 | `accounts[].api_key` | 账号 API Key（**旧配置兼容字段，新配置默认不写**，改放 `auth.json`） |
 | `accounts[].openai_url` | OpenAI 兼容端点（**base 或完整 chat/completions 地址均可**：`https://api.deepseek.com`、`…/v1`、`…/chat/completions` 都会归一化为完整 chat/completions 地址） |
 | `accounts[].anthropic_url` | Anthropic 兼容端点（如 `https://api.anthropic.com/v1/messages`，可留空） |
+| `accounts[].max_tokens` | **账号级最大输出 token**：账号直达/兜底转发时的默认上限（客户端显式传 `max_tokens` 时以其为准）。缺省：`context_1m` 为真时 `1000000`，否则 `4096` |
+| `accounts[].context_1m` | 账号级 1M 上下文标记（仅在未声明 `max_tokens` 时决定默认上限） |
+| `accounts[].thinking_mode` | **账号级思考透传模式**，取值同 `services[].thinking_mode`；缺省 `auto`，按端点与本次请求的模型名推断 |
+| `accounts[].pricing` | **账号级计价声明**，结构同 `services[].pricing`（如 `{"mode": "subscription", "plan": "opencode-go"}`）。声明后覆盖按 `quota_source` 的推断，`plan` 会随额度快照一起返回 |
 | `services[].comment` | 服务备注（客户端里作为服务名） |
 | `services[].account` | 引用的账号 id |
 | `services[].api` | **入口协议（推荐显式声明）**：`openai-completions`（pi/常规 Chat）/ `openai-responses`（Codex）/ `anthropic-messages`（Claude Code）；未声明时回退 `client`/自动识别（旧配置兼容）。账号级 `accounts[].api` 可作为该账号所有服务的默认值 |
@@ -201,6 +205,10 @@ o2a-engine                      # 读 /etc/o2a-proxy/config.json
 | `services[].max_tokens` | 最大输出 token（缺省 4096） |
 | `services[].thinking_mode` | **思考深度透传模式**（默认 `auto`）：`auto`（按上游 URL/模型自动推断）/ `passthrough`（Anthropic 风格 `thinking` 对象原样透传，DeepSeek V3.2 / Kimi K2 / 兼容网关）/ `effort`（`budget_tokens` → `reasoning_effort` 档位，OpenAI 标准）/ `enable_thinking`（布尔开关，DashScope/Qwen 兼容模式）/ `none`（不透传）。见下文「思考深度透传」 |
 | `services[].pricing` | **计价模式**（可选，默认按 `pricing.json` 计费）：`none` 表示订阅制（如 opencode token/code plan），按 token 计价无意义——统计记录 cost 恒为 0，桌面端统计面板/热力图隐藏费用展示，仅保留请求数与 token 用量 |
+
+> **账号级默认值的作用范围**：`max_tokens` / `context_1m` / `thinking_mode` / `pricing` 是**账号自身**的属性，
+> 作用于「账号下没有可用服务」时由聚合入口合成的**账号直达**转发单元；账号下已有服务时以该服务的同名字段为准（服务级优先）。
+> 类型不合法（例如 `pricing` 写成数组）只会被忽略并告警，不会改变其它字段的行为。
 
 > **兼容**：旧格式（`services[].openai_base_url` / `openai_api_key` 内嵌，`mode` 字段）读取时自动迁移为账号结构，无需手动改配置。
 

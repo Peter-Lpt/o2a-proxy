@@ -36,6 +36,7 @@ fn svc(
             api: String::new(),
             quota_source: "auto".to_string(),
             quota: None,
+            defaults: Default::default(),
         },
         client: ClientKind::Anthropic, // anthropic 客户端 + openai 端点 → claude 模式
         host: "127.0.0.1".to_string(),
@@ -1468,6 +1469,7 @@ fn acct_entry(id: &str, name: &str) -> o2a_config::Account {
         api: String::new(),
         quota_source: "auto".to_string(),
         quota: None,
+        defaults: Default::default(),
     }
 }
 
@@ -1599,6 +1601,171 @@ fn account_direct_service_pricing_follows_quota_source() {
     );
     let tok = crate::entry::account_direct_service(&acct_entry("acc-1", "ds"), "");
     assert_eq!(tok.pricing_mode, o2a_config::PricingMode::Token);
+}
+
+// ---------------------------------------------------------------------------
+// 账号级参数载体：account_direct_service 的四项默认值
+// ---------------------------------------------------------------------------
+
+/// 账号什么都没声明 → 4096 + Auto + Token（与老行为一致，不因新增字段而变）。
+#[test]
+fn account_direct_service_defaults_when_undeclared() {
+    let s = crate::entry::account_direct_service(&acct_entry("acc-1", "ds"), "");
+    assert_eq!(s.max_tokens, 4096);
+    assert_eq!(s.thinking_mode, o2a_config::ThinkingMode::Auto);
+    assert_eq!(s.pricing_mode, o2a_config::PricingMode::Token);
+    assert!(s.pricing_extra.is_none());
+    assert_eq!(s.pricing_raw, json!(""));
+}
+
+/// max_tokens / context_1m 的优先级：显式 max_tokens > context_1m 兜底 1_000_000 > 4096。
+#[test]
+fn account_direct_service_max_tokens_precedence() {
+    // context_1m=true 且未声明 max_tokens → 1_000_000
+    let mut ctx1m = acct_entry("acc-1", "ds");
+    ctx1m.defaults.context_1m = true;
+    let s = crate::entry::account_direct_service(&ctx1m, "");
+    assert_eq!(s.max_tokens, 1_000_000);
+
+    // 显式 max_tokens 覆盖 context_1m
+    let mut both = acct_entry("acc-1", "ds");
+    both.defaults.context_1m = true;
+    both.defaults.max_tokens = Some(123456);
+    let s = crate::entry::account_direct_service(&both, "");
+    assert_eq!(s.max_tokens, 123456);
+
+    // context_1m=false 且显式 max_tokens → 用显式值
+    let mut plain = acct_entry("acc-1", "ds");
+    plain.defaults.max_tokens = Some(8192);
+    let s = crate::entry::account_direct_service(&plain, "");
+    assert_eq!(s.max_tokens, 8192);
+}
+
+/// 账号级 pricing 对象：mode/extra 走 normalize_pricing_value，raw 原样保留（含 plan）。
+#[test]
+fn account_direct_service_pricing_from_account_defaults() {
+    let raw = json!({"mode": "subscription", "plan": "p"});
+    let mut acct = acct_entry("acc-1", "ds");
+    acct.defaults.pricing_raw = Some(raw.clone());
+    let s = crate::entry::account_direct_service(&acct, "");
+    assert_eq!(s.pricing_mode, o2a_config::PricingMode::Subscription);
+    assert_eq!(
+        s.pricing_extra.as_ref().and_then(|e| e.get("plan")),
+        Some(&json!("p")),
+        "pricing_extra 应带出除 mode 外的字段"
+    );
+    assert_eq!(s.pricing_raw, raw, "pricing_raw 原样保留");
+
+    // mode=free → Free（同样走 normalize）
+    let mut acct = acct_entry("acc-1", "ds");
+    acct.defaults.pricing_raw = Some(json!({"mode": "free"}));
+    let s = crate::entry::account_direct_service(&acct, "");
+    assert_eq!(s.pricing_mode, o2a_config::PricingMode::Free);
+    assert!(s.pricing_extra.is_none());
+
+    // 字符串 "none" → 兼容别名 Subscription
+    let mut acct = acct_entry("acc-1", "ds");
+    acct.defaults.pricing_raw = Some(json!("none"));
+    let s = crate::entry::account_direct_service(&acct, "");
+    assert_eq!(s.pricing_mode, o2a_config::PricingMode::Subscription);
+    assert_eq!(s.pricing_raw, json!("none"));
+
+    // 账号级 pricing 存在时优先于额度型 quota_source 的老规则
+    let mut acct = acct_entry("acc-9", "zen");
+    acct.quota_source = "opencode-go".to_string();
+    acct.defaults.pricing_raw = Some(json!({"mode": "token"}));
+    let s = crate::entry::account_direct_service(&acct, "");
+    assert_eq!(
+        s.pricing_mode,
+        o2a_config::PricingMode::Token,
+        "账号级 pricing 覆盖 quota_source 推断"
+    );
+    assert_eq!(s.pricing_raw, json!({"mode": "token"}));
+}
+
+/// 未声明 pricing + 额度型 quota_source → 老规则不回退（Subscription + raw {"mode":"subscription"}）。
+#[test]
+fn account_direct_service_pricing_legacy_quota_source_unchanged() {
+    let mut acct = acct_entry("acc-9", "zen");
+    acct.quota_source = "opencode-go".to_string();
+    assert!(acct.defaults.pricing_raw.is_none());
+    let s = crate::entry::account_direct_service(&acct, "");
+    assert_eq!(s.pricing_mode, o2a_config::PricingMode::Subscription);
+    assert!(s.pricing_extra.is_none());
+    assert_eq!(s.pricing_raw, json!({"mode": "subscription"}));
+
+    // auto / none / 空串不算额度型 → Token + 空 raw
+    for q in ["auto", "none", "", "  "] {
+        let mut a = acct_entry("acc-1", "ds");
+        a.quota_source = q.to_string();
+        let s = crate::entry::account_direct_service(&a, "");
+        assert_eq!(
+            s.pricing_mode,
+            o2a_config::PricingMode::Token,
+            "quota_source={q:?} 应为 token 计价"
+        );
+        assert_eq!(s.pricing_raw, json!(""));
+    }
+}
+
+/// 账号级 thinking_mode 显式声明 → 生效（覆盖 Auto 缺省）。
+#[test]
+fn account_direct_service_thinking_mode_from_account_defaults() {
+    use o2a_config::ThinkingMode;
+    let mut acct = acct_entry("acc-1", "ds");
+    acct.defaults.thinking_mode = Some(ThinkingMode::Passthrough);
+    let s = crate::entry::account_direct_service(&acct, "");
+    assert_eq!(s.thinking_mode, ThinkingMode::Passthrough);
+
+    // 其它四态逐一透传（None 也是"显式不处理"）
+    for mode in [
+        ThinkingMode::Auto,
+        ThinkingMode::Effort,
+        ThinkingMode::EnableThinking,
+        ThinkingMode::None,
+    ] {
+        let mut a = acct_entry("acc-1", "ds");
+        a.defaults.thinking_mode = Some(mode);
+        let s = crate::entry::account_direct_service(&a, "");
+        assert_eq!(s.thinking_mode, mode);
+    }
+
+    // 未声明 → Auto（旧行为）
+    assert_eq!(
+        crate::entry::account_direct_service(&acct_entry("acc-1", "ds"), "").thinking_mode,
+        ThinkingMode::Auto
+    );
+}
+
+/// 四项字段一次声明：账号级载体整体生效，且不影响 id/auth_token/models 等既有契约。
+#[test]
+fn account_direct_service_full_account_defaults() {
+    let mut acct = acct_entry("acc-7", "all");
+    acct.defaults = o2a_config::AccountDefaults {
+        max_tokens: Some(65536),
+        context_1m: true,
+        thinking_mode: Some(o2a_config::ThinkingMode::EnableThinking),
+        pricing_raw: Some(json!({"mode": "subscription", "plan": "glm"})),
+    };
+    let s = crate::entry::account_direct_service(&acct, " tk ");
+    assert_eq!(s.max_tokens, 65536);
+    assert_eq!(s.thinking_mode, o2a_config::ThinkingMode::EnableThinking);
+    assert_eq!(s.pricing_mode, o2a_config::PricingMode::Subscription);
+    assert_eq!(
+        s.pricing_extra.as_ref().and_then(|e| e.get("plan")),
+        Some(&json!("glm"))
+    );
+    assert_eq!(
+        s.pricing_raw,
+        json!({"mode": "subscription", "plan": "glm"})
+    );
+    assert_eq!(
+        s.id,
+        format!("{}acc-7", crate::entry::ACCOUNT_DIRECT_ID_PREFIX)
+    );
+    assert_eq!(s.name, "all");
+    assert_eq!(s.auth_token, "tk");
+    assert!(s.models.is_empty());
 }
 
 /// 上游 /models 拉取：解析 data[].id 去重排序；失败账号缺席（回退服务发布名）。

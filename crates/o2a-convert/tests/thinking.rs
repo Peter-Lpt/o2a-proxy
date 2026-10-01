@@ -4,7 +4,7 @@ use o2a_config::ThinkingMode;
 use o2a_convert::budget_to_effort;
 use o2a_convert::{
     apply_reasoning_to_chat, apply_thinking_to_chat, convert_request, infer_thinking_style,
-    responses_to_chat,
+    infer_thinking_style_with_model, responses_to_chat,
 };
 use serde_json::json;
 
@@ -78,6 +78,187 @@ fn infer_style_by_url() {
         )),
         Passthrough
     );
+}
+
+// ---------- auto 推断：服务未声明主模型时用请求模型名补信号 ----------
+
+/// 服务 `model` 为空 → hint 参与推断（qwen → EnableThinking；kimi → Passthrough）。
+#[test]
+fn infer_style_with_model_hint_when_service_model_empty() {
+    use ThinkingMode::*;
+    // 通用网关（无 URL 信号）+ 空服务模型：只看 hint
+    let empty = || make_service("https://api.example.com/v1", "", Auto);
+    assert_eq!(
+        infer_thinking_style_with_model(&empty(), "qwen3-max"),
+        EnableThinking
+    );
+    assert_eq!(
+        infer_thinking_style_with_model(&empty(), "QWEN3-MAX"),
+        EnableThinking,
+        "hint 匹配大小写不敏感"
+    );
+    assert_eq!(
+        infer_thinking_style_with_model(&empty(), "kimi-k2-thinking"),
+        Passthrough
+    );
+    assert_eq!(
+        infer_thinking_style_with_model(&empty(), "Kimi-K2"),
+        Passthrough
+    );
+    // 无信号 → Effort（与旧签名同判据）
+    assert_eq!(infer_thinking_style_with_model(&empty(), ""), Effort);
+    assert_eq!(infer_thinking_style_with_model(&empty(), "gpt-5"), Effort);
+    // 模型名分支与 URL 分支同判据：kimi / deepseek / moonshot → Passthrough，qwen → EnableThinking
+    assert_eq!(
+        infer_thinking_style_with_model(&empty(), "deepseek-v4.1-flash"),
+        Passthrough
+    );
+    assert_eq!(
+        infer_thinking_style_with_model(&empty(), "DeepSeek-V3.2"),
+        Passthrough
+    );
+    assert_eq!(
+        infer_thinking_style_with_model(&empty(), "moonshot-v1"),
+        Passthrough
+    );
+    // URL 信号先于 hint 判定：qwen 系网关 + kimi hint → EnableThinking；deepseek 网关 → Passthrough
+    assert_eq!(
+        infer_thinking_style_with_model(
+            &make_service(
+                "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                "",
+                Auto
+            ),
+            "kimi-k2"
+        ),
+        EnableThinking
+    );
+    assert_eq!(
+        infer_thinking_style_with_model(
+            &make_service("https://api.deepseek.com", "", Auto),
+            "gpt-5"
+        ),
+        Passthrough
+    );
+}
+
+/// 服务 `model` 非空 → 优先用服务模型，hint 不改变结论。
+#[test]
+fn infer_style_service_model_wins_over_hint() {
+    use ThinkingMode::*;
+    // 服务模型含 kimi → Passthrough，hint=qwen 不把它掰成 EnableThinking
+    let kimi = make_service("https://api.example.com/v1", "kimi-k2", Auto);
+    assert_eq!(
+        infer_thinking_style_with_model(&kimi, "qwen3-max"),
+        Passthrough
+    );
+    assert_eq!(infer_thinking_style_with_model(&kimi, ""), Passthrough);
+    // 服务模型非空但无信号 → 不回落 hint：hint 有信号也仍是 Effort
+    let plain = make_service("https://api.example.com/v1", "gpt-x", Auto);
+    assert_eq!(infer_thinking_style_with_model(&plain, "qwen3-max"), Effort);
+    assert_eq!(infer_thinking_style_with_model(&plain, "kimi-k2"), Effort);
+    // 服务模型含 qwen → EnableThinking，hint=kimi 不改变
+    let qwen = make_service("https://api.example.com/v1", "qwen3-max", Auto);
+    assert_eq!(
+        infer_thinking_style_with_model(&qwen, "kimi-k2"),
+        EnableThinking
+    );
+}
+
+/// 旧签名 `infer_thinking_style(service)` 行为不变：只看服务自身（URL + 服务模型），无 hint。
+#[test]
+fn infer_style_legacy_signature_unchanged() {
+    use ThinkingMode::*;
+    assert_eq!(
+        infer_thinking_style(&make_service("https://api.example.com/v1", "", Auto)),
+        Effort
+    );
+    assert_eq!(
+        infer_thinking_style(&make_service("https://api.deepseek.com", "", Auto)),
+        Passthrough
+    );
+    assert_eq!(
+        infer_thinking_style(&make_service(
+            "https://api.example.com/v1",
+            "qwen3-max",
+            Auto
+        )),
+        EnableThinking
+    );
+    assert_eq!(
+        infer_thinking_style(&make_service(
+            "https://api.example.com/v1",
+            "kimi-k2-thinking",
+            Auto
+        )),
+        Passthrough
+    );
+    // 旧签名 == with_model 传空 hint（重构后语义完全等价）
+    let svc = || make_service("https://api.example.com/v1", "", Auto);
+    assert_eq!(
+        infer_thinking_style(&svc()),
+        infer_thinking_style_with_model(&svc(), "")
+    );
+}
+
+/// auto 模式下 `chat["model"]` 会被当作 hint 传入：账号直达（服务无主模型）与
+/// 经服务转发的思考风格一致。
+#[test]
+fn auto_inference_uses_chat_model_when_service_model_empty() {
+    let direct = || make_service("https://api.example.com/v1", "", ThinkingMode::Auto);
+
+    // kimi → 透传 Anthropic thinking 对象（而非 reasoning_effort）
+    let mut chat = json!({"model": "kimi-k2"});
+    apply_thinking_to_chat(
+        &mut chat,
+        Some(&json!({"type": "enabled", "budget_tokens": 32000})),
+        &direct(),
+    );
+    assert_eq!(
+        chat,
+        json!({"model": "kimi-k2", "thinking": {"type": "enabled", "budget_tokens": 32000}})
+    );
+
+    // qwen → 布尔开关
+    let mut chat = json!({"model": "qwen3-max"});
+    apply_thinking_to_chat(
+        &mut chat,
+        Some(&json!({"type": "enabled", "budget_tokens": 32000})),
+        &direct(),
+    );
+    assert_eq!(chat, json!({"model": "qwen3-max", "enable_thinking": true}));
+
+    // 服务已声明主模型 → chat.model 不参与（gpt-x 无信号 → effort）
+    let mut chat = json!({"model": "kimi-k2"});
+    apply_thinking_to_chat(
+        &mut chat,
+        Some(&json!({"type": "enabled", "budget_tokens": 32000})),
+        &make_service("https://api.example.com/v1", "gpt-x", ThinkingMode::Auto),
+    );
+    assert_eq!(
+        chat,
+        json!({"model": "kimi-k2", "reasoning_effort": "high"})
+    );
+
+    // apply_reasoning_to_chat 同口径
+    let mut chat = json!({"model": "kimi-k2"});
+    apply_reasoning_to_chat(
+        &mut chat,
+        &json!({"reasoning": {"effort": "high"}}),
+        &direct(),
+    );
+    assert_eq!(
+        chat,
+        json!({"model": "kimi-k2", "thinking": {"type": "enabled"}})
+    );
+
+    let mut chat = json!({"model": "qwen3-max"});
+    apply_reasoning_to_chat(
+        &mut chat,
+        &json!({"reasoning": {"effort": "high"}}),
+        &direct(),
+    );
+    assert_eq!(chat, json!({"model": "qwen3-max", "enable_thinking": true}));
 }
 
 // ---------- Anthropic thinking → Chat ----------

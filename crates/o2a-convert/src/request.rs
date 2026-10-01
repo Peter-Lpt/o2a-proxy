@@ -5,8 +5,8 @@ use o2a_config::{Service, ThinkingMode};
 use serde_json::{json, Map, Value};
 
 use crate::common::{
-    budget_to_effort, extract_text, infer_thinking_style, key, obj_or_empty, tool_choice_any,
-    truthy,
+    budget_to_effort, extract_text, infer_thinking_style_with_model, key, obj_or_empty,
+    tool_choice_any, truthy,
 };
 
 /// Anthropic Messages → OpenAI chat completions（对齐 `convert_request`）。
@@ -279,7 +279,8 @@ pub fn apply_thinking_to_chat(chat: &mut Value, thinking: Option<&Value>, servic
     };
     let mut mode = service.thinking_mode;
     if mode == ThinkingMode::Auto {
-        mode = infer_thinking_style(service);
+        let hint = chat.get("model").and_then(|v| v.as_str()).unwrap_or("");
+        mode = infer_thinking_style_with_model(service, hint);
     }
     let enabled = t.get("type").and_then(|v| v.as_str()) != Some("disabled");
     match mode {
@@ -337,7 +338,8 @@ pub fn apply_reasoning_to_chat(chat: &mut Value, req: &Value, service: &Service)
     };
     let mut mode = service.thinking_mode;
     if mode == ThinkingMode::Auto {
-        mode = infer_thinking_style(service);
+        let hint = chat.get("model").and_then(|v| v.as_str()).unwrap_or("");
+        mode = infer_thinking_style_with_model(service, hint);
     }
     match mode {
         ThinkingMode::Effort => chat["reasoning_effort"] = effort.clone(),

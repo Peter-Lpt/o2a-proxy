@@ -8,10 +8,10 @@ use std::sync::Mutex;
 use serde_json::json;
 
 use o2a_config::{
-    load_auth_from, load_config_at, new_service_id, normalize_openai_url, normalize_pricing_value,
-    resolve_api_key, resolve_auth_path, resolve_plans_path, resolve_pricing_path, responses_url,
-    Account, ClientKind, DispatchMode, ModelPolicy, OpenaiApi, PricingMode, Service, ServiceKind,
-    ThinkingMode, UpstreamApi, ENTRY_SERVICE_ID,
+    load_accounts_at, load_auth_from, load_config_at, new_service_id, normalize_openai_url,
+    normalize_pricing_value, resolve_api_key, resolve_auth_path, resolve_plans_path,
+    resolve_pricing_path, responses_url, Account, ClientKind, DispatchMode, ModelPolicy, OpenaiApi,
+    PricingMode, Service, ServiceKind, ThinkingMode, UpstreamApi, ENTRY_SERVICE_ID,
 };
 
 fn make_account(openai_url: &str, anthropic_url: &str) -> Account {
@@ -24,6 +24,7 @@ fn make_account(openai_url: &str, anthropic_url: &str) -> Account {
         api: String::new(),
         quota_source: "auto".to_string(),
         quota: None,
+        defaults: Default::default(),
     }
 }
 
@@ -457,6 +458,93 @@ fn test_normalize_pricing_value_unit() {
     // 非法字符串 → token
     let (m, _) = normalize_pricing_value(&json!("bogus"));
     assert!(matches!(m, PricingMode::Token));
+}
+
+// ---------- 账号级转发默认值（accounts[].defaults 端到端） ----------
+
+/// accounts[] 里的账号级参数（max_tokens / context_1m / thinking_mode / pricing）
+/// 经 `load_accounts_at` 与 `load_config_at`（服务内嵌账号）两条路径读出口径一致。
+#[test]
+fn test_account_defaults_round_trip_from_config() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("config.json");
+    fs::write(
+        &p,
+        json!({
+            "auth_token": "tk",
+            "accounts": [
+                {"id": "acc-1", "name": "a1", "api_key": "k",
+                 "openai_url": "https://api.example.com/v1",
+                 "max_tokens": "131072",
+                 "context_1m": true,
+                 "thinking_mode": "passthrough",
+                 "pricing": {"mode": "subscription", "plan": "glm"}},
+                // 一字不声明的账号：全默认（未声明）
+                {"id": "acc-2", "name": "a2", "api_key": "k2",
+                 "openai_url": "https://api.example.com/v1"},
+                // 字符串形态 pricing："none" 原样保留
+                {"id": "acc-3", "name": "a3", "api_key": "k3",
+                 "openai_url": "https://api.example.com/v1",
+                 "pricing": "none"},
+                // 非法 pricing 类型：忽略（等价未声明）
+                {"id": "acc-4", "name": "a4", "api_key": "k4",
+                 "openai_url": "https://api.example.com/v1",
+                 "pricing": 7,
+                 "max_tokens": 0},
+            ],
+            "services": [
+                {"id": "svc-1", "comment": "s1", "account": "acc-1",
+                 "listen_address": 18011, "model": "m1"},
+            ],
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let accts = load_accounts_at(&p);
+    assert_eq!(accts.len(), 4);
+    let by_id = |id: &str| accts.iter().find(|a| a.id == id).unwrap();
+
+    let a1 = by_id("acc-1");
+    assert_eq!(a1.defaults.max_tokens, Some(131072));
+    assert!(a1.defaults.context_1m);
+    assert_eq!(a1.defaults.thinking_mode, Some(ThinkingMode::Passthrough));
+    assert_eq!(
+        a1.defaults.pricing_raw,
+        Some(json!({"mode": "subscription", "plan": "glm"}))
+    );
+    // 账号级参数不落到服务字段上：服务自身的 max_tokens/thinking_mode 仍按服务声明解析
+    assert_eq!(a1.quota_source, "auto");
+
+    let a2 = by_id("acc-2");
+    assert_eq!(a2.defaults.max_tokens, None);
+    assert!(!a2.defaults.context_1m);
+    assert_eq!(a2.defaults.thinking_mode, None);
+    assert!(a2.defaults.pricing_raw.is_none());
+
+    let a3 = by_id("acc-3");
+    assert_eq!(a3.defaults.pricing_raw, Some(json!("none")));
+
+    let a4 = by_id("acc-4");
+    assert!(a4.defaults.pricing_raw.is_none(), "非法 pricing 类型被忽略");
+    assert_eq!(a4.defaults.max_tokens, None, "max_tokens <= 0 按未声明");
+
+    // load_config_at：服务内嵌的账号副本带同一份账号级默认值
+    let services = load_config_at(&p);
+    let s1 = services.iter().find(|s| s.id == "svc-1").unwrap();
+    assert_eq!(s1.account.id, "acc-1");
+    assert_eq!(s1.account.defaults.max_tokens, Some(131072));
+    assert!(s1.account.defaults.context_1m);
+    assert_eq!(
+        s1.account.defaults.thinking_mode,
+        Some(ThinkingMode::Passthrough)
+    );
+    assert_eq!(
+        s1.account.defaults.pricing_raw,
+        Some(json!({"mode": "subscription", "plan": "glm"}))
+    );
+    assert_eq!(s1.max_tokens, 4096, "服务自身字段不受账号级默认值影响");
+    assert_eq!(s1.thinking_mode, ThinkingMode::Auto);
 }
 
 // ---------- 入口（聚合）作为一条服务装载 ----------

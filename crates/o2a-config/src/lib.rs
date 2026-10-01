@@ -21,9 +21,9 @@ pub use load::{
     EntrySettings, RetrySettings, StatsSettings, DEFAULT_ENTRY_PORT, ENTRY_SERVICE_ID,
 };
 pub use model::{
-    entry_placeholder_account, normalize_pricing_value, Account, AccountKind, ClientKind,
-    DispatchMode, EntryRef, ModelPolicy, ModelsMap, OpenaiApi, PricingMode, Service, ServiceKind,
-    ThinkingMode, UpstreamApi,
+    entry_placeholder_account, normalize_pricing_value, Account, AccountDefaults, AccountKind,
+    ClientKind, DispatchMode, EntryRef, ModelPolicy, ModelsMap, OpenaiApi, PricingMode, Service,
+    ServiceKind, ThinkingMode, UpstreamApi,
 };
 pub use paths::{
     normalize_openai_url, resolve_auth_path, resolve_config_path, resolve_plans_path,

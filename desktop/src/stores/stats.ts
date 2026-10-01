@@ -7,6 +7,7 @@ import { computed, reactive, ref } from "vue";
 import { api } from "../api";
 import { ALL, cfg, selected } from "./config";
 import { activeSvc, entryParticipantAccounts, entryServiceId } from "./services";
+import { isNonTokenPricing, quotaAccountIds } from "./quotaScope";
 
 export const stats = reactive<any>({});
 // 统计查询用显示名（comment）而不是内存里的 id：
@@ -135,10 +136,9 @@ export async function loadStats() {
 }
 
 // ----------  订阅额度展示（订阅制服务：费用卡位置展示额度卡； 对象形式兼容） ----------
+/** 不计费计价：字符串 "none"，或对象 mode = subscription / free（free 窗口同样算额度）。 */
 function isSubscriptionSvc(s: any): boolean {
-  const p: any = s?.pricing;
-  if (p === "none") return true;
-  return !!p && typeof p === "object" && p.mode === "subscription";
+  return isNonTokenPricing(s?.pricing);
 }
 /** 聚合选中时把服务收窄到「参与账号」下的服务（聚合单位 = 账号）；其余视图原样返回。
  *  否则聚合视图会展示未参与账号的额度，与「聚合只聚参与账号」自相矛盾。 */
@@ -151,9 +151,28 @@ function scopedServices(svcs: any[]): any[] {
   }
   return svcs.filter((s) => keys.has(String(s.account || "")));
 }
-export const quotaVisible = computed(() => {
+
+/**
+ * 需要取额度的账号 id（保序去重；取数口径见 `stores/quotaScope.ts`）。
+ *
+ * 引擎的额度查询已改为账号优先（`accounts[]` 里有这个 id 就能查），所以：
+ * - 全部视图 = 全部账号 ∪ 有不计费计价服务的账号；
+ * - 聚合视图 = 参与聚合的账号 ∪ 这些账号下的不计费计价服务；
+ * 两者再按「看起来需要额度」（账号声明 quota_source / pricing，或名下服务声明不计费计价）
+ * 过滤——「没有服务的账号直达」靠账号自身声明进入，纯按量账号不会平白多打额度请求。
+ */
+export const quotaAccounts = computed<string[]>(() => {
+  if (!isAllScope(selected.value)) {
+    const id = String(activeSvc.value?.account || "").trim();
+    return id ? [id] : [];
+  }
   const svcs = scopedServices((cfg.services || []) as any[]);
-  if (isAllScope(selected.value)) return svcs.some(isSubscriptionSvc);
+  const participants = selected.value === "__entry__" ? (entryParticipantAccounts.value as any[]) : null;
+  return quotaAccountIds((cfg.accounts || []) as any[], svcs, participants);
+});
+
+export const quotaVisible = computed(() => {
+  if (isAllScope(selected.value)) return quotaAccounts.value.length > 0;
   return isSubscriptionSvc(activeSvc.value);
 });
 export const quotaSnapshot = ref<any>(null);
@@ -167,12 +186,7 @@ function accountName(id: string): string {
 
 export async function loadQuota(force = false) {
   if (isAllScope(selected.value)) {
-    const accs = Array.from(
-      new Set(scopedServices((cfg.services || []) as any[])
-        .filter(isSubscriptionSvc)
-        .map((s: any) => s.account)
-        .filter(Boolean))
-    ) as string[];
+    const accs = quotaAccounts.value;
     if (!accs.length) {
       quotaSnapshot.value = null;
       quotaSnapshots.value = [];

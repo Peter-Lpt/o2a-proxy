@@ -433,14 +433,28 @@ pub fn budget_to_effort(budget: Option<&Value>) -> Option<&'static str> {
 
 /// auto 模式下按上游 URL / 模型名推断思考参数风格（对齐 `_infer_thinking_style`）。
 pub fn infer_thinking_style(service: &Service) -> ThinkingMode {
+    infer_thinking_style_with_model(service, "")
+}
+
+/// 与 [`infer_thinking_style`] 同判据；服务未声明主模型时用这次请求的模型名补信号。
+///
+/// 入口的"账号直达"转发单元没有主模型，若只看 URL，通用网关上的 Kimi/DeepSeek
+/// 会被推断成 Effort（reasoning_effort），与同账号经服务转发的行为不一致。
+pub fn infer_thinking_style_with_model(service: &Service, model_hint: &str) -> ThinkingMode {
     let url = service.account.openai_url.to_lowercase();
-    let model = service.model.to_lowercase();
+    let model = if service.model.trim().is_empty() {
+        model_hint.to_lowercase()
+    } else {
+        service.model.to_lowercase()
+    };
     if url.contains("dashscope") || url.contains("qwen") || model.contains("qwen") {
         ThinkingMode::EnableThinking
     } else if url.contains("deepseek")
         || url.contains("moonshot")
         || url.contains("kimi")
         || model.contains("kimi")
+        || model.contains("deepseek")
+        || model.contains("moonshot")
     {
         ThinkingMode::Passthrough
     } else {

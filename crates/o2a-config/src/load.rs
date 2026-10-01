@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 use crate::model::{
-    coerce_int, entry_placeholder_account, normalize_pricing_value, truthy, Account, ClientKind,
-    ModelPolicy, ModelsMap, OpenaiApi, PricingMode, Service, ServiceKind, ThinkingMode,
-    UpstreamApi,
+    coerce_int, entry_placeholder_account, normalize_pricing_value, truthy, Account,
+    AccountDefaults, ClientKind, ModelPolicy, ModelsMap, OpenaiApi, PricingMode, Service,
+    ServiceKind, ThinkingMode, UpstreamApi,
 };
 use crate::paths::{normalize_openai_url, resolve_auth_path, resolve_config_path};
 
@@ -19,6 +19,47 @@ pub fn new_service_id() -> String {
     use rand::Rng;
     let n: u32 = rand::thread_rng().gen();
     format!("svc-{:08x}", n)
+}
+
+/// 账号级转发默认值：输出上限、1M 上下文标记、思考参数与计价声明。
+///
+/// 缺失即"未声明"（由消费方按端点/额度来源推断），类型非法只告警不猜测。
+pub fn parse_account_defaults(a: &Value, label: &str) -> AccountDefaults {
+    let max_tokens = a.get("max_tokens").and_then(|v| match v {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    });
+    if let Some(mt) = max_tokens {
+        if mt <= 0 {
+            tracing::warn!("[config] 账号 {label} 的 max_tokens 非法（{mt}），按未声明处理");
+        }
+    }
+    let context_1m = a.get("context_1m").map(truthy).unwrap_or(false);
+    let thinking_mode = parse_optional_thinking_mode(a.get("thinking_mode"), label);
+    let pricing_raw = match a.get("pricing") {
+        Some(v @ Value::Object(_)) => {
+            normalize_pricing_value(v); // 校验（非法 mode 回退 token）
+            Some(v.clone())
+        }
+        Some(v @ Value::String(ref raw)) if raw.trim().is_empty() || raw.trim() == "none" => {
+            Some(v.clone())
+        }
+        Some(other) => {
+            tracing::warn!(
+                "[config] 账号 {label} 的 pricing '{}' 非法，忽略（仅支持 none / 对象形式）",
+                other
+            );
+            None
+        }
+        None => None,
+    };
+    AccountDefaults {
+        max_tokens: max_tokens.filter(|mt| *mt > 0),
+        context_1m,
+        thinking_mode,
+        pricing_raw,
+    }
 }
 
 /// `services[].enabled` / `entry.enabled` 的统一解析（引擎与桌面端必须同口径）。
@@ -528,6 +569,7 @@ pub fn parse_accounts(config: &Value, auth: &HashMap<String, String>) -> Vec<Acc
                         .unwrap_or_else(|| format!("账号{}", i + 1))
                 });
             let embedded = a.get("api_key").and_then(Value::as_str).unwrap_or("");
+            let name_for_warn = name.clone();
             Account {
                 api_key: resolve_api_key(auth, &id, &name, embedded),
                 openai_url: normalize_openai_url(
@@ -552,6 +594,7 @@ pub fn parse_accounts(config: &Value, auth: &HashMap<String, String>) -> Vec<Acc
                     .trim()
                     .to_string(),
                 quota: a.get("quota").and_then(Value::as_object).cloned(),
+                defaults: parse_account_defaults(a, &name_for_warn),
                 id,
                 name,
             }
@@ -565,6 +608,26 @@ pub fn load_accounts_at(config_path: &Path) -> Vec<Account> {
     let config: Value = serde_json::from_str(&raw).unwrap_or(Value::Object(Map::new()));
     let auth = load_auth_from(&resolve_auth_path(config_path));
     parse_accounts(&config, &auth)
+}
+
+/// 账号级 thinking_mode：只把合法取值当"已声明"；空串/非法值/null 一律视为未声明
+/// （与 `max_tokens`、`pricing` 的处理一致，便于消费端用 `is_some()` 判断声明与否）。
+fn parse_optional_thinking_mode(v: Option<&Value>, label: &str) -> Option<ThinkingMode> {
+    let v = v.filter(|v| !v.is_null())?;
+    let raw = match v {
+        Value::String(s) => s.trim().to_string(),
+        other => other.to_string(),
+    };
+    match raw.as_str() {
+        // 取值判定与映射都走服务层同一套解析（大小写敏感，与服务级一致）
+        "auto" | "passthrough" | "effort" | "enable_thinking" | "none" => {
+            Some(parse_thinking_mode(Some(&Value::String(raw)), label))
+        }
+        _ => {
+            tracing::warn!("[config] 账号 {label} 的 thinking_mode '{raw}' 非法，按未声明处理");
+            None
+        }
+    }
 }
 
 fn parse_thinking_mode(v: Option<&Value>, svc_name: &str) -> ThinkingMode {
@@ -693,6 +756,7 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
                             .to_string(),
                         quota_source: "auto".to_string(),
                         quota: None,
+                        defaults: Default::default(),
                         id: id.clone(),
                         name,
                     };
@@ -749,7 +813,7 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
                 Value::Object(_) => {
                     normalize_pricing_value(&pricing_raw); // 校验（非法 mode 回退 token）
                 }
-                Value::String(s) if s.is_empty() || s == "none" => {}
+                Value::String(s) if s.trim().is_empty() || s.trim() == "none" => {}
                 Value::Null => {}
                 Value::String(s) => {
                     tracing::warn!(
@@ -953,6 +1017,7 @@ pub fn load_config_at(config_path: &Path) -> Vec<Service> {
                     api: String::new(),
                     quota_source: "auto".to_string(),
                     quota: None,
+                    defaults: Default::default(),
                 },
                 client: ClientKind::Auto,
                 host,
@@ -1247,5 +1312,159 @@ mod tests {
         let parsed = resolve_entry_settings(&cfg);
         let from_svc = EntrySettings::from_service(&svc);
         assert_eq!(from_svc, parsed, "两条解析路径必须给出同一份设置");
+    }
+
+    // ---------- parse_account_defaults：账号级参数解析矩阵 ----------
+
+    /// max_tokens：数字 / 数字字符串（trim 后）合法；<=0、非数字字符串、null、bool、数组、小数 → 未声明。
+    #[test]
+    fn parse_account_defaults_max_tokens_matrix() {
+        use serde_json::json;
+        let d = parse_account_defaults(&json!({"max_tokens": 123456}), "acc-1");
+        assert_eq!(d.max_tokens, Some(123456));
+        let d = parse_account_defaults(&json!({"max_tokens": "  2048  "}), "acc-1");
+        assert_eq!(d.max_tokens, Some(2048), "数字字符串 trim 后解析");
+        for (raw, why) in [
+            (json!(0), "0"),
+            (json!(-1), "负数"),
+            (json!("0"), "字符串 0"),
+            (json!("-9"), "字符串负数"),
+            (json!("abc"), "非数字字符串"),
+            (json!(1.5), "小数"),
+            (json!(null), "null"),
+            (json!(true), "bool"),
+            (json!([1]), "数组"),
+        ] {
+            let d = parse_account_defaults(&json!({"max_tokens": raw}), "acc-1");
+            assert_eq!(d.max_tokens, None, "max_tokens={why} 应视为未声明");
+        }
+        assert_eq!(
+            parse_account_defaults(&json!({}), "acc-1").max_tokens,
+            None,
+            "字段缺失 → 未声明"
+        );
+    }
+
+    /// context_1m：Python truthiness（真值 / 假值全覆盖；缺失 = false）。
+    #[test]
+    fn parse_account_defaults_context_1m_truthy_matrix() {
+        use serde_json::json;
+        for raw in [
+            json!(true),
+            json!(1),
+            json!("true"),
+            json!([1]),
+            json!({"a": 1}),
+        ] {
+            assert!(
+                parse_account_defaults(&json!({"context_1m": raw.clone()}), "acc-1").context_1m,
+                "context_1m={raw} 应为真"
+            );
+        }
+        for raw in [
+            json!(false),
+            json!(0),
+            json!(""),
+            json!([]),
+            json!({}),
+            json!(null),
+        ] {
+            assert!(
+                !parse_account_defaults(&json!({"context_1m": raw.clone()}), "acc-1").context_1m,
+                "context_1m={raw} 应为假"
+            );
+        }
+        assert!(!parse_account_defaults(&json!({}), "acc-1").context_1m);
+    }
+
+    /// thinking_mode：合法五态才当"已声明"；非法/空串/null/缺失一律 None（不覆盖推断）。
+    #[test]
+    fn parse_account_defaults_thinking_mode_matrix() {
+        use serde_json::json;
+        for (raw, want) in [
+            ("auto", ThinkingMode::Auto),
+            ("passthrough", ThinkingMode::Passthrough),
+            ("effort", ThinkingMode::Effort),
+            ("enable_thinking", ThinkingMode::EnableThinking),
+            ("none", ThinkingMode::None),
+        ] {
+            let d = parse_account_defaults(&json!({"thinking_mode": raw}), "acc-1");
+            assert_eq!(d.thinking_mode, Some(want), "thinking_mode={raw}");
+        }
+        // 非法值 / 空串 / null → 未声明（与 max_tokens、pricing 的处理一致）
+        for raw in [json!("bogus"), json!(""), json!(null), json!(7)] {
+            let d = parse_account_defaults(&json!({"thinking_mode": raw}), "acc-1");
+            assert_eq!(d.thinking_mode, None, "thinking_mode={raw} 应视为未声明");
+        }
+        // 前后空白容错；大小写与服务级同口径（必须小写）
+        let d = parse_account_defaults(&json!({"thinking_mode": " passthrough "}), "acc-1");
+        assert_eq!(d.thinking_mode, Some(ThinkingMode::Passthrough));
+        let d = parse_account_defaults(&json!({"thinking_mode": "Passthrough"}), "acc-1");
+        assert_eq!(d.thinking_mode, None, "大小写敏感，与服务级口径一致");
+        // 键缺失 → None
+        assert_eq!(
+            parse_account_defaults(&json!({}), "acc-1").thinking_mode,
+            None
+        );
+    }
+
+    /// pricing：对象原样保留（含非法 mode：校验只告警不改写）；"none"/空串原样；其它类型忽略。
+    #[test]
+    fn parse_account_defaults_pricing_matrix() {
+        use serde_json::json;
+        for raw in [
+            json!({"mode": "subscription", "plan": "glm"}),
+            json!({"mode": "free"}),
+            json!({"plan": "no-mode"}),            // mode 缺省 = token
+            json!({"mode": "bogus", "plan": "p"}), // 非法 mode 仍原样保留，由消费方回退 token
+        ] {
+            let d = parse_account_defaults(&json!({"pricing": raw.clone()}), "acc-1");
+            assert_eq!(d.pricing_raw, Some(raw.clone()), "pricing 对象应原样保留");
+        }
+        for raw in [json!("none"), json!("")] {
+            let d = parse_account_defaults(&json!({"pricing": raw.clone()}), "acc-1");
+            assert_eq!(d.pricing_raw, Some(raw.clone()));
+        }
+        // 非法类型 → 忽略（None）
+        for raw in [json!(123), json!(true), json!(["none"]), json!(null)] {
+            let d = parse_account_defaults(&json!({"pricing": raw.clone()}), "acc-1");
+            assert!(d.pricing_raw.is_none(), "pricing={raw} 应被忽略");
+        }
+        assert!(parse_account_defaults(&json!({}), "acc-1")
+            .pricing_raw
+            .is_none());
+    }
+
+    /// 无任何账号级字段 → 全"未声明"（与 AccountDefaults::default() 同形）。
+    #[test]
+    fn parse_account_defaults_absent_fields_are_all_defaults() {
+        use serde_json::json;
+        let d = parse_account_defaults(&json!({}), "acc-1");
+        assert_eq!(d.max_tokens, None);
+        assert!(!d.context_1m);
+        assert_eq!(d.thinking_mode, None);
+        assert!(d.pricing_raw.is_none());
+    }
+
+    /// 四个字段同时声明 → 各自独立生效（互不干扰）。
+    #[test]
+    fn parse_account_defaults_all_fields_together() {
+        use serde_json::json;
+        let d = parse_account_defaults(
+            &json!({
+                "max_tokens": "131072",
+                "context_1m": true,
+                "thinking_mode": "effort",
+                "pricing": {"mode": "subscription", "plan": "glm"}
+            }),
+            "acc-1",
+        );
+        assert_eq!(d.max_tokens, Some(131072));
+        assert!(d.context_1m);
+        assert_eq!(d.thinking_mode, Some(ThinkingMode::Effort));
+        assert_eq!(
+            d.pricing_raw,
+            Some(json!({"mode": "subscription", "plan": "glm"}))
+        );
     }
 }

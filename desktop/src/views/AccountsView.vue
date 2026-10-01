@@ -30,6 +30,43 @@
             </label>
           </div>
           <div class="model-hint" :class="{ err: accHint.err }">{{ accHint.text }}</div>
+          <div class="grid2">
+            <label>max_tokens（输出上限）
+              <input v-model="acc.max_tokens" type="number" min="1" step="1" placeholder="留空 = 未声明" />
+            </label>
+            <label class="inline"><input v-model="acc.context_1m" type="checkbox" /><span>1M 上下文（context_1m）</span></label>
+          </div>
+          <div class="grid2">
+            <label>思考透传 thinking_mode
+              <SelectBox
+                :model-value="accThinkingMode(acc)"
+                :options="ACC_THINKING_OPTIONS"
+                placeholder="自动（未声明）"
+                @update:model-value="(v: string) => setAccThinkingMode(acc, v)"
+              />
+            </label>
+            <label>计价 pricing
+              <div class="field-row">
+                <SelectBox
+                  :model-value="accPricingMode(acc)"
+                  :options="ACC_PRICING_MODES"
+                  placeholder="无（未声明）"
+                  style="flex: 1"
+                  @update:model-value="(v: string) => setAccPricingMode(acc, v)"
+                />
+                <input
+                  :value="accPricingPlan(acc)"
+                  type="text"
+                  spellcheck="false"
+                  :placeholder="accPricingMode(acc) ? 'plan（可留空）' : '选计价模式后可填'"
+                  :disabled="!accPricingMode(acc)"
+                  style="flex: 1"
+                  @input="setAccPricingPlan(acc, ($event.target as HTMLInputElement).value)"
+                />
+              </div>
+            </label>
+          </div>
+          <div class="model-hint">账号直达转发时的输出上限 / 上下文标记 / 思考参数 / 计价；留空 = 未声明（按端点与额度来源自动推断）。</div>
           <div class="form-actions">
             <button type="button" class="btn btn-primary" @click="$emit('save')">保存配置</button>
             <button type="button" class="btn" @click="editingAcc = null">收起</button>
@@ -42,6 +79,7 @@
           <div><span class="ep-lbl"><span class="ep-dot oa"></span>OpenAI</span><span class="ep-val">{{ acc.openai_url || "未配置" }}</span></div>
           <div><span class="ep-lbl"><span class="ep-dot an"></span>Anthropic</span><span class="ep-val">{{ acc.anthropic_url || "未配置" }}</span></div>
         </div>
+        <div v-if="accDefaultsText(acc)" class="acc-defaults">已声明：{{ accDefaultsText(acc) }}</div>
         <div class="form-actions">
           <button type="button" class="btn btn-sm" @click="editingAcc = acc.id">编辑账号</button>
           <button type="button" class="btn btn-sm btn-danger" @click="removeAccount(acc)">删除</button>
@@ -64,9 +102,21 @@ import { computed, ref } from "vue";
 import { api, fmtCost, fmtNum } from "../api";
 import { cfg } from "../stores/config";
 import { accKindClass, accKindLabel } from "../stores/services";
+import {
+  ACC_PRICING_MODES,
+  ACC_THINKING_OPTIONS,
+  accDefaultsText,
+  accPricingMode,
+  accPricingPlan,
+  accThinkingMode,
+  setAccPricingMode,
+  setAccPricingPlan,
+  setAccThinkingMode,
+} from "../stores/accountDefaults";
 import { askConfirm, showToast } from "../stores/ui";
 import { cacheKey, modelCache } from "../composables/useModels";
 import Icon from "../components/Icon.vue";
+import SelectBox from "../components/SelectBox.vue";
 
 const props = defineProps<{
   accStats: Record<string, any>;
@@ -90,11 +140,13 @@ const accStatsText = (acc: any) => {
   if (stt === "err") return "统计读取失败";
   if (!st) return "今日 —";
   const svcN = (cfg.services || []).filter((s: any) => s.account === acc.id).length;
+  // 无服务账号：引擎为它合成「账号直达」转发，记录挂在账号显示名下 → 标「直达」而不是「服务×0」
+  const scope = svcN ? `服务×${svcN}` : "直达";
   // 账号下存在按量计费服务才显示费用（订阅制账号只显示请求数）
   const noCost = (p: any) => p === "none" || (typeof p === "object" && (p?.mode === "subscription" || p?.mode === "free"));
   const showFee = (cfg.services || []).some((s: any) => s.account === acc.id && !noCost(s.pricing));
-  if (!showFee) return `服务×${svcN} · 今日 ${fmtNum(st.today.requests)} 次`;
-  return `服务×${svcN} · 今日 ¥${fmtCost(st.today.cost)} / ${fmtNum(st.today.requests)} 次 · 本月 ¥${fmtCost(st.month.cost)}`;
+  if (!showFee) return `${scope} · 今日 ${fmtNum(st.today.requests)} 次`;
+  return `${scope} · 今日 ¥${fmtCost(st.today.cost)} / ${fmtNum(st.today.requests)} 次 · 本月 ¥${fmtCost(st.month.cost)}`;
 };
 
 function setAccHint(text: string, err = false) {
