@@ -3,10 +3,12 @@
 //! docs/rust-rewrite.md §8）。
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, Timelike};
 use serde_json::{json, Map, Value};
@@ -98,6 +100,139 @@ fn now_local() -> DateTime<Local> {
 
 fn fmt_ts(dt: DateTime<Local>) -> String {
     dt.format("%Y-%m-%dT%H:%M:%S").to_string()
+}
+
+/// summary 读-改-写取锁的最长等待（毫秒）。超过就 warn 并退化为"尽力写入"：
+/// record() 跑在 spawn_blocking 里，等待必须有界，不能把写入路径无限拖住。
+/// 临界区里有 sync_all（实测单次约 4ms，磁盘繁忙时可以到几百 ms），所以这个
+/// 上限要留足余量；它是兜底阀门，不是常态等待时间。
+const SUMMARY_LOCK_WAIT_MS: u64 = 2000;
+
+/// 取锁失败后的固定轮询间隔。刻意不做指数退避：两个写方都以同样的频率重试时，
+/// 谁先撞上空档是公平的，被抢的一方几毫秒内就能拿到锁；而"赢家退避重置到最小、
+/// 输家退避涨到上限"会让赢家持续抢占、输家空转到超时，反而丢计。
+const SUMMARY_LOCK_POLL_INTERVAL: Duration = Duration::from_micros(500);
+
+/// 同进程内生成互不相同的临时文件名序号（配合 pid 避免跨进程撞名）。
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 持有跨进程文件锁的守卫。Drop 时显式 unlock；即便进程崩掉，内核在关闭 fd 时
+/// 也会自动释放 flock，因此不会留下需要人工清理的陈旧锁。
+struct SummaryLock(File);
+
+impl Drop for SummaryLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// 一致性自检结果：当天 JSONL 有效行数 vs summary 中各小时 requests 之和。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsistencyReport {
+    pub date: String,
+    /// 服务标识（service_id 优先、服务名兜底，与 summary 目录规则一致）。
+    pub service: String,
+    /// 属于本实例的 JSONL 有效记录数（一行一条、可解析、matches_record 命中）。
+    pub jsonl_records: i64,
+    /// summary 中 hours.*.requests 之和。
+    pub summary_requests: i64,
+    /// jsonl_records - summary_requests（>0 表示 summary 少计）。
+    pub diff: i64,
+}
+
+impl ConsistencyReport {
+    pub fn is_consistent(&self) -> bool {
+        self.diff == 0
+    }
+}
+
+/// 跨进程互斥：对指定路径做有界自旋的独占文件锁（标准库 File::lock/try_lock，
+/// Unix 下是 flock：以"打开文件描述"为粒度，同一进程内两个独立 File 也会互斥，
+/// 因此既能挡住多进程，也能挡住同进程内的多个 CacheStats 实例）。
+///
+/// 返回 None 表示没拿到锁（超时或系统调用失败），调用方退化为"尽力写入"：
+/// 宁可少计也绝不阻塞请求路径，日志已 warn，偏差交给一致性自检暴露。
+fn acquire_file_lock(path: &Path) -> Option<SummaryLock> {
+    if let Some(dir) = path.parent() {
+        if let Err(e) = fs::create_dir_all(dir) {
+            tracing::warn!(
+                "[CACHE] Failed to create summary dir: {} {e}",
+                dir.display()
+            );
+        }
+    }
+    // 锁文件只用来承载 flock，内容无意义：显式 truncate(false)，避免误清空
+    let file = match fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::warn!(
+                "[CACHE] Failed to open summary lock: {} {e}，退化为尽力写入",
+                path.display()
+            );
+            return None;
+        }
+    };
+    let deadline = Instant::now() + Duration::from_millis(SUMMARY_LOCK_WAIT_MS);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(SummaryLock(file)),
+            Err(TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    tracing::warn!(
+                        "[CACHE] Summary lock timeout after {}ms: {}，退化为尽力写入",
+                        SUMMARY_LOCK_WAIT_MS,
+                        path.display()
+                    );
+                    return None;
+                }
+                std::thread::sleep(SUMMARY_LOCK_POLL_INTERVAL);
+            }
+            Err(TryLockError::Error(e)) => {
+                tracing::warn!(
+                    "[CACHE] Failed to lock summary: {} {e}，退化为尽力写入",
+                    path.display()
+                );
+                return None;
+            }
+        }
+    }
+}
+
+/// summary 原子写：同目录临时文件 → write_all → sync_all → rename 覆盖。
+/// rename 在同一目录内是原子替换，读者要么看到旧内容要么看到新内容，不会读到半截
+/// JSON；任何一步失败都不动已有 summary（临时文件尽力清理），由调用方 warn。
+fn atomic_write_json(path: &Path, value: &Value) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("summary.json");
+    let tmp = dir.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(value.to_string().as_bytes())?;
+        f.write_all(b"\n")?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 impl CacheStats {
@@ -490,9 +625,12 @@ impl CacheStats {
         let rec = self.build_record(model, usage, error, meta, upstream_model, batch);
         let ts = rec["timestamp"].as_str().unwrap_or("").to_string();
 
-        // 写入 JSONL（追加写单行；不做跨进程文件锁 —— Python 用 fcntl，Rust 引擎为
-        // 单进程模型且记录行 < 4KB，主流平台 O_APPEND 小写入具备原子性；
-        // 桌面端对 JSONL 只读，无并发写方，差异已确认可接受）
+        // 写入 JSONL（追加写单行，不做跨进程文件锁）。聚合模式下 `--entry` 与
+        // `--service <id>` 是两个进程、可能同时写同一账号/服务的统计，靠 O_APPEND
+        // 保证单次 write 不覆盖他人内容：因此先把记录序列化成完整一行，再一次
+        // write_all 落盘。不能用 `writeln!(f, "{rec}")`——serde_json 的 Display 会把
+        // 一条记录拆成很多次 write_str，写入进程分片穿插后两行都会变成不可解析的
+        // 内容，读端按行解析时两条记录同时丢失。
         let filepath = self.cfg.stats_dir.join(format!("{}.jsonl", &ts[..10]));
         match fs::OpenOptions::new()
             .create(true)
@@ -500,7 +638,9 @@ impl CacheStats {
             .open(&filepath)
         {
             Ok(mut f) => {
-                if let Err(e) = writeln!(f, "{rec}") {
+                let mut line = rec.to_string();
+                line.push('\n');
+                if let Err(e) = f.write_all(line.as_bytes()) {
                     tracing::warn!("[CACHE] Failed to write record: {e}");
                 }
             }
@@ -517,6 +657,10 @@ impl CacheStats {
         };
         if let Some(prev) = prev {
             self.print_hourly_summary(&prev);
+            // 跨小时切换时才做一致性自检（每条 record 都跑要读一遍当天 JSONL，成本高）
+            if prev.len() >= 10 {
+                self.verify_day(&prev[..10]);
+            }
         }
 
         // 更新小时聚合
@@ -525,6 +669,10 @@ impl CacheStats {
         tracing::info!("{}", Self::format_log(&rec));
     }
 
+    /// 小时聚合的"读 summary → 累加 → 写回"。聚合模式下有多个写方（`--entry` 与
+    /// `--service <id>` 两个进程），因此整段读-改-写必须持有跨进程文件锁
+    /// （同目录 `<date>.json.lock`），写回走原子替换；否则并发时后写者覆盖先写者，
+    /// summary 会少计，进程写一半被杀还会留下截断的 JSON。
     fn update_hourly_summary(&self, rec: &Value) {
         let ts = rec["timestamp"].as_str().unwrap_or("");
         if ts.len() < 13 {
@@ -532,6 +680,11 @@ impl CacheStats {
         }
         let (date_str, hour_str) = (&ts[..10], &ts[11..13]);
         let summary_path = self.summary_root().join(format!("{date_str}.json"));
+
+        // 锁的生存期覆盖整个读-改-写；取不到锁时（None）继续"尽力写入"，
+        // 不在这里阻塞或提前返回。
+        let lock_path = self.summary_root().join(format!("{date_str}.json.lock"));
+        let _lock = acquire_file_lock(&lock_path);
 
         let mut summary: Value = fs::read_to_string(&summary_path)
             .ok()
@@ -568,16 +721,98 @@ impl CacheStats {
             "_coverage_sum": get_f("_coverage_sum") + rec["cache_coverage"].as_f64().unwrap_or(0.0),
         });
 
-        if let Ok(mut f) = fs::File::create(&summary_path) {
-            if let Err(e) = writeln!(f, "{summary}") {
-                tracing::warn!("[CACHE] Failed to write summary: {e}");
-            }
-        } else {
+        // 原子替换：失败时旧 summary 原样保留，只 warn 不 panic
+        if let Err(e) = atomic_write_json(&summary_path, &summary) {
             tracing::warn!(
-                "[CACHE] Failed to write summary: {}",
+                "[CACHE] Failed to write summary: {} {e}",
                 summary_path.display()
             );
         }
+    }
+
+    /// 读取某个日期的 summary（id 目录优先、名字目录兜底，与读端规则一致）。
+    fn read_summary_file(&self, date_str: &str) -> Option<Value> {
+        for d in self.summary_read_dirs() {
+            let p = d.join(format!("{date_str}.json"));
+            if let Ok(raw) = fs::read_to_string(&p) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+
+    /// 统计 JSONL 中属于本实例的有效记录数（口径与 update_hourly_summary 一致：
+    /// 错误状态也计数）。一行一条；空行与不可解析的行（例如写入被截断）跳过。
+    fn count_jsonl_records(&self, content: &str) -> i64 {
+        content
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|rec| self.matches_record(rec))
+            .count() as i64
+    }
+
+    /// 一致性自检：比较当天 JSONL 有效记录数与 summary 各小时 requests 之和。
+    /// 只返回报告、不写日志，便于测试与调用方自行判断；两边都无数据时返回 None。
+    pub fn check_day_consistency(&self, date_str: &str) -> Option<ConsistencyReport> {
+        let jsonl_path = self.cfg.stats_dir.join(format!("{date_str}.jsonl"));
+        let jsonl = fs::read_to_string(&jsonl_path).ok();
+        let summary = self.read_summary_file(date_str);
+        if jsonl.is_none() && summary.is_none() {
+            return None;
+        }
+        // JSONL 是一天一个文件、多服务共用，因此按本实例口径过滤
+        let jsonl_records = jsonl
+            .map(|content| self.count_jsonl_records(&content))
+            .unwrap_or(0);
+        let summary_requests = summary
+            .as_ref()
+            .and_then(|s| s.get("hours"))
+            .and_then(|h| h.as_object())
+            .map(|hours| {
+                hours
+                    .values()
+                    .map(|h| h["requests"].as_i64().unwrap_or(0))
+                    .sum::<i64>()
+            })
+            .unwrap_or(0);
+        let service = if !self.cfg.service_id.is_empty() {
+            self.cfg.service_id.clone()
+        } else {
+            self.cfg.service.clone()
+        };
+        Some(ConsistencyReport {
+            date: date_str.to_string(),
+            service,
+            jsonl_records,
+            summary_requests,
+            diff: jsonl_records - summary_requests,
+        })
+    }
+
+    /// 自检并打印偏差：不一致时 warn 出「JSONL 记录数 / summary 合计 / 差值 / 日期 / 服务」。
+    pub fn verify_day(&self, date_str: &str) -> Option<ConsistencyReport> {
+        let report = self.check_day_consistency(date_str)?;
+        if !report.is_consistent() {
+            tracing::warn!(
+                "[CACHE] 统计不一致 date={} service={} jsonl={} summary={} diff={}",
+                report.date,
+                report.service,
+                report.jsonl_records,
+                report.summary_requests,
+                report.diff
+            );
+        }
+        Some(report)
+    }
+
+    /// 自检今天（供引擎/测试显式调用；record 只在跨小时时内部触发）。
+    pub fn verify_today(&self) -> Option<ConsistencyReport> {
+        let date_str = fmt_ts(now_local())[..10].to_string();
+        self.verify_day(&date_str)
     }
 
     fn print_hourly_summary(&self, hour_str: &str) {

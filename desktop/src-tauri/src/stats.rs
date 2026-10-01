@@ -597,6 +597,16 @@ fn record_matches_entry(rec: &Value, entry: &(String, String)) -> bool {
     rec.get("via").and_then(|v| v.as_str()) == Some("entry")
 }
 
+/// 记录是否经入口转发（新记录带入口维度，老记录只有 via）。
+fn is_entry_record(rec: &Value) -> bool {
+    rec.get("via").and_then(|v| v.as_str()) == Some("entry")
+        || rec
+            .get("entry_id")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
+}
+
 /// 查询目标是不是入口本身（显示名或稳定 id）。
 fn entry_selector_hit(dir: &Path, service: &str, service_id: &str) -> bool {
     let Some((eid, ename)) = load_entry_identity(dir) else {
@@ -701,6 +711,9 @@ fn sum_by_model(records: &[Value], service: &str, service_id: &str, primary: &st
 /// 具体服务视图仍返回该服务的单条聚合。
 fn sum_by_service(records: &[Value], service: &str, service_id: &str, primary: &str) -> Vec<Value> {
     let mut map: BTreeMap<String, Agg> = BTreeMap::new();
+    // 每行里有多少条是经入口转发的：卡头按服务合计时这些已经算在行内，
+    // 页面顶部的"聚合"行只是它们的子集视图，据此把父子关系写清楚。
+    let mut entry_map: BTreeMap<String, i64> = BTreeMap::new();
     for rec in records {
         let svc = match rec.get("service").and_then(|v| v.as_str()) {
             Some(s) if !s.is_empty() => s.to_string(),
@@ -711,12 +724,16 @@ fn sum_by_service(records: &[Value], service: &str, service_id: &str, primary: &
         if !service.is_empty() && svc != service && !id_hit {
             continue;
         }
+        if is_entry_record(rec) {
+            *entry_map.entry(svc.clone()).or_insert(0) += 1;
+        }
         map.entry(svc).or_default().add_record(rec);
     }
     let mut out: Vec<Value> = map
         .into_iter()
         .map(|(name, agg)| {
             let mut v = agg.to_json();
+            v["entryRequests"] = json!(entry_map.get(&name).copied().unwrap_or(0));
             v["service"] = json!(name);
             v
         })
@@ -2432,6 +2449,67 @@ mod tests {
             "订阅制记录应保持 0 元，实际 {}",
             out["rangeAgg"]["cost"]
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 按服务行里附带"其中经聚合 N"：入口行是成员行的子集，页面据此把父子关系写清楚。
+    #[test]
+    fn by_service_rows_expose_entry_share() {
+        let dir = std::env::temp_dir().join(format!("o2a_entry_share_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("cache_stats")).unwrap();
+        let now = chrono::Local::now();
+        let date = now.format("%Y-%m-%d").to_string();
+        let hour = now.format("%H").to_string();
+        let rec = |minute: &str, entry: bool| {
+            let mut v = json!({
+                "timestamp": format!("{date}T{hour}:{minute}:00"),
+                "service": "oc",
+                "service_id": "svc-x",
+                "account": "acc-1",
+                "model": "m1",
+                "input_tokens": 10,
+                "output_tokens": 1,
+                "cost": 0.0,
+            });
+            if entry {
+                v["via"] = json!("entry");
+                v["entry_id"] = json!("svc-entry");
+            }
+            format!("{}\n", serde_json::to_string(&v).unwrap())
+        };
+        let mut jsonl = rec("10", true);
+        jsonl.push_str(&rec("11", true));
+        jsonl.push_str(&rec("12", false));
+        fs::write(dir.join("cache_stats").join(format!("{date}.jsonl")), jsonl).unwrap();
+        fs::write(
+            dir.join("config.json"),
+            json!({
+                "cache_stats_dir": "cache_stats",
+                "entry": {"enabled": true, "port": 11010},
+                "services": [{"id": "svc-x", "comment": "oc", "account": "acc-1",
+                              "listen_address": 11011, "model": "m1"}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let stats = dir.join("cache_stats");
+
+        // 服务视图：3 次里有 2 次经入口
+        let out = get_stats(&stats, "oc", "svc-x", "oc", "today", None, None, "", "").unwrap();
+        assert_eq!(out["byService"][0]["requests"], 3);
+        assert_eq!(out["byService"][0]["entryRequests"], 2);
+        assert_eq!(out["rangeAgg"]["requests"], 3);
+
+        // 入口视图：只含入口那 2 次，且每行 entryRequests == requests（该视图本身就是入口流量）
+        let entry = get_stats(&stats, "聚合", "", "聚合", "today", None, None, "", "").unwrap();
+        assert_eq!(entry["rangeAgg"]["requests"], 2);
+        assert_eq!(entry["byService"][0]["requests"], 2);
+        assert_eq!(entry["byService"][0]["entryRequests"], 2);
+
+        // 直连流量不会被算进入口份额
+        let direct_only = get_stats(&stats, "", "", "", "yesterday", None, None, "", "").unwrap();
+        assert_eq!(direct_only["rangeAgg"]["requests"], 0);
         let _ = fs::remove_dir_all(&dir);
     }
 }

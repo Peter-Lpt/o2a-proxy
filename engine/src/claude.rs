@@ -240,6 +240,11 @@ async fn pump_loop(
         let chunk = match next_chunk_bounded(&mut up, first_seen, STREAM_TIMEOUT).await {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
+                // 空流判据这里保持 `tr.is_started()`（需要一条真正被翻译器消费的 choices chunk），
+                // 不跟着其它路径放宽成「见过 data: 行」：上游只发无法翻译的 data 行时，
+                // 放宽后 `on_eof()` 在未开块的情况下一个事件都不发、统计还会被记成成功，
+                // 客户端由「可解析的错误帧」变成「什么都没有」——属于客户端可见行为变化，
+                // 因此只统一日志/统计的"留痕"要求，不动这里的判据。
                 if !tr.is_started() {
                     // 200 + 零事件不是「空回复」，是协议违规：不能上报成功
                     let msg = "upstream returned 200 with empty stream".to_string();
@@ -576,4 +581,289 @@ pub async fn handle_non_stream(
         .unwrap_or_default(),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    //! claude 模式的最小端到端：axum mock 上游 + 捕获型 StatsSink。
+    //! 覆盖空流留痕、正常流对照组，以及"200 + 非 JSON 直接 502 + 记录"这一
+    //! 作为对照参考、本次不改语义的行为。
+
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use axum::http::StatusCode;
+    use axum::response::Response;
+    use serde_json::{json, Value};
+
+    use o2a_config::{ClientKind, ModelsMap, PricingMode, ServiceKind, UpstreamApi};
+
+    use crate::handlers::build_router;
+    use crate::proxy::StatsMeta;
+    use crate::state::ServiceState;
+
+    /// 捕获型统计 sink：(model, usage, error)。
+    type Captured = (String, Value, Option<String>);
+
+    struct CapturingSink(Mutex<Vec<Captured>>);
+
+    impl crate::proxy::StatsSink for CapturingSink {
+        fn record(
+            &self,
+            _svc: &o2a_config::Service,
+            model: &str,
+            usage: &Value,
+            error: Option<&str>,
+            _meta: StatsMeta,
+        ) {
+            self.0.lock().unwrap().push((
+                model.to_string(),
+                usage.clone(),
+                error.map(String::from),
+            ));
+        }
+    }
+
+    /// claude 模式服务：anthropic 客户端 + openai 端点 + 未声明 api。
+    fn claude_service(openai_url: String) -> o2a_config::Service {
+        o2a_config::Service {
+            id: "svc-claude-t".into(),
+            name: "svc-claude-t".into(),
+            kind: ServiceKind::Upstream,
+            members: Vec::new(),
+            providers: Vec::new(),
+            account: o2a_config::Account {
+                id: "acc-1".into(),
+                name: "账号A".into(),
+                api_key: "sk-test".into(),
+                openai_url,
+                anthropic_url: String::new(),
+                api: String::new(),
+                quota_source: "auto".into(),
+                quota: None,
+                defaults: Default::default(),
+            },
+            client: ClientKind::Anthropic,
+            host: "127.0.0.1".into(),
+            port: 0,
+            model: "m-main".into(),
+            override_model: false,
+            max_tokens: 4096,
+            api: None,
+            upstream_api: UpstreamApi::OpenaiCompletions,
+            thinking_mode: o2a_config::ThinkingMode::Auto,
+            pricing_mode: PricingMode::Token,
+            pricing_extra: None,
+            pricing_raw: Value::String(String::new()),
+            auth_token: String::new(),
+            enabled: true,
+            autostart: false,
+            models: Vec::new(),
+            models_map: ModelsMap::default(),
+            model_policy: o2a_config::ModelPolicy::Clamp,
+            mode_override: None,
+            extra_upstream_headers: Vec::new(),
+            via_entry: false,
+            entry: None,
+        }
+    }
+
+    /// 绑定随机端口并起服务，返回 base url。
+    async fn serve_router(router: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    /// mock 上游：任何路径都回固定原始字节。
+    async fn spawn_raw_upstream(content_type: &'static str, body: Vec<u8>) -> String {
+        let handler = move |_req: axum::extract::Request| {
+            let body = body.clone();
+            async move {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", content_type)
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }
+        };
+        serve_router(
+            axum::Router::new()
+                .route("/{*tail}", axum::routing::post(handler))
+                .with_state(()),
+        )
+        .await
+    }
+
+    /// mock 上游：按行下发 SSE（每行间隔 delay），发完即关闭连接。
+    async fn spawn_sse_upstream(lines: Vec<String>, delay: Duration) -> String {
+        let handler = move |_req: axum::extract::Request| {
+            let lines = lines.clone();
+            async move {
+                let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
+                tokio::spawn(async move {
+                    for line in lines {
+                        if tx.send(Ok(line.into_bytes())).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(delay).await;
+                    }
+                });
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from_stream(
+                        tokio_stream::wrappers::ReceiverStream::new(rx),
+                    ))
+                    .unwrap()
+            }
+        };
+        serve_router(
+            axum::Router::new()
+                .route("/{*tail}", axum::routing::post(handler))
+                .with_state(()),
+        )
+        .await
+    }
+
+    async fn spawn_engine(svc: o2a_config::Service, sink: Arc<CapturingSink>) -> u16 {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let st = Arc::new(ServiceState::with_sink(svc, None, sink));
+        let router = build_router(st);
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        port
+    }
+
+    fn anthropic_body(stream: bool) -> Value {
+        json!({
+            "model": "claude-x",
+            "max_tokens": 100,
+            "stream": stream,
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+    }
+
+    fn post_messages(port: u16, body: Value) -> reqwest::RequestBuilder {
+        reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{port}/v1/messages"))
+            .json(&body)
+    }
+
+    async fn records(sink: &Arc<CapturingSink>) -> Vec<Captured> {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        sink.0.lock().unwrap().clone()
+    }
+
+    /// 空流：上游 200 但只有空行/注释行 → 保持 `is_started()` 判据，走错误收尾
+    /// （错误帧 + 一条 error 统计）。此处锁定"无产出必有记录"这一不变式。
+    #[tokio::test]
+    async fn stream_without_data_lines_records_error() {
+        let base = spawn_sse_upstream(
+            vec![": ping\n\n".to_string(), "\n".to_string()],
+            Duration::from_millis(5),
+        )
+        .await;
+        let sink = Arc::new(CapturingSink(Mutex::new(Vec::new())));
+        let port = spawn_engine(
+            claude_service(format!("{base}/v1/chat/completions")),
+            sink.clone(),
+        )
+        .await;
+
+        let resp = post_messages(port, anthropic_body(true))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let text = String::from_utf8_lossy(&resp.bytes().await.unwrap()).into_owned();
+        assert!(text.contains("empty stream"), "{text}");
+        assert!(text.contains("event: error"), "{text}");
+
+        let recs = records(&sink).await;
+        assert_eq!(recs.len(), 1, "空流必须留一条记录: {recs:?}");
+        assert!(
+            recs[0]
+                .2
+                .as_deref()
+                .unwrap_or_default()
+                .contains("empty stream"),
+            "{recs:?}"
+        );
+    }
+
+    /// 对照组：正常流式仍只记一条、error 为空、usage 抓取不变。
+    #[tokio::test]
+    async fn normal_stream_records_once_without_error() {
+        let lines = vec![
+            format!(
+                "data: {}\n\n",
+                json!({"id": "c1", "model": "up-m",
+                       "choices": [{"delta": {"content": "hi"}, "finish_reason": null}]})
+            ),
+            format!(
+                "data: {}\n\n",
+                json!({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 4}})
+            ),
+            "data: [DONE]\n\n".to_string(),
+        ];
+        let base = spawn_sse_upstream(lines, Duration::from_millis(5)).await;
+        let sink = Arc::new(CapturingSink(Mutex::new(Vec::new())));
+        let port = spawn_engine(
+            claude_service(format!("{base}/v1/chat/completions")),
+            sink.clone(),
+        )
+        .await;
+
+        let resp = post_messages(port, anthropic_body(true))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let text = String::from_utf8_lossy(&resp.bytes().await.unwrap()).into_owned();
+        assert!(text.contains("message_stop"), "{text}");
+
+        let recs = records(&sink).await;
+        assert_eq!(recs.len(), 1, "正常流式不应新增记录: {recs:?}");
+        assert!(recs[0].2.is_none());
+        assert_eq!(recs[0].1["input_tokens"], 10);
+        assert_eq!(recs[0].1["output_tokens"], 4);
+    }
+
+    /// 对照参考：claude 非流式「200 + 非 JSON」保持原有的 502 + 记录语义（本次不改）。
+    #[tokio::test]
+    async fn nonstream_non_json_keeps_502_and_records_error() {
+        let raw = b"<html>upstream gateway error</html>".to_vec();
+        let base = spawn_raw_upstream("text/html", raw).await;
+        let sink = Arc::new(CapturingSink(Mutex::new(Vec::new())));
+        let port = spawn_engine(
+            claude_service(format!("{base}/v1/chat/completions")),
+            sink.clone(),
+        )
+        .await;
+
+        let resp = post_messages(port, anthropic_body(false))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            502,
+            "claude 路径保持 502（不经客户端透传非 JSON body）"
+        );
+        let _ = resp.bytes().await.unwrap();
+
+        let recs = records(&sink).await;
+        assert_eq!(recs.len(), 1, "必须留一条统计: {recs:?}");
+        assert!(recs[0].2.is_some(), "claude 非 JSON 记录带 error: {recs:?}");
+    }
 }

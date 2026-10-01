@@ -47,21 +47,34 @@
 //! ## 入口路径上的模型策略（§4.3 / 决策 D2）
 //! 入口路径不静默改写模型名：白名单外的名字拒绝（400 + 最接近候选），
 //! 服务名（对非钉选服务）也不再被 clamp 成主模型 —— 缺省 `reject`。
+//! ## 未知 POST 路径
+//! 明确不支持的上游端点族（embeddings / audio / images / files / batches / moderations …）
+//! 直接 404，不按请求体形状转发；其余未知路径维持「按请求体形状判定」的兼容行为，
+//! 但记一条 warn（路径 + 判定结果），不再静默改写。
 //! ## 鉴权
 //! 一份凭证 —— 请求 token 匹配任一服务的 auth_token 即放行；
-//! 全部服务未配置 token 时放行（与独立端口行为一致）。
+//! 全部服务未配置 token 时放行（与独立端口行为一致）。集合非空时逐 token
+//! **常量时间**比较（`auth::constant_time_eq`），避免短路比较泄露 token 前缀。
 //! ## 参与账号与模型策略（entry.accounts / models / model / override_model）
 //! - `entry.accounts`：参与聚合的账号（id 或显示名），空 = 全部；桌面端写入、引擎在
 //!   启动与 `/_reload` 时按它过滤账号与服务（`--entry-accounts` 仅作回退）。账号没有
 //!   服务照样参与：入口为它合成账号直达服务（`acct-` 前缀，按账号端点 + 密钥转发）。
 //! - `entry.models`：聚合层模型白名单（入口的对外名集合由它说了算）。非空时 `/v1/models`
-//!   原样列出它、模型名路由只认它；白名单按**解析后的目标**判定，故裸名 / `账号名/模型名` /
-//!   `服务名/模型名` 三种写法算同一条目。空 = 不限制（对外名 = 各服务对外名 ∪ 参与账号
-//!   上游模型，跨账号同名展开为 `账号名/模型名`）。
+//!   只列**能调通的条目**（条目顺序即返回顺序；解析必然失败的条目剔除并 warn）、模型名路由
+//!   只认它；白名单按**解析后的目标**判定 —— 条目与请求都归一成 `(账号, 对外名)` 再比较，
+//!   故裸名 / `账号名/模型名` / `服务名/模型名` 三种写法算同一条目（写裸名 = 各账号的同名
+//!   目标都放行；写 `账号名/模型名` = 只放行该账号的这个模型，裸名调用只要解析目标就是
+//!   该账号同样放行）。
 //!   条目不要求某个服务已发布：没发布的名字按**账号归属**落到该账号配置顺序第一个非钉选服务
 //!   （`Route::Passthrough`，转发副本清空服务级 `models` 以免被二次拦截）；多账号都能兜底时
-//!   要求用 `账号名/模型名` 声明（不猜）。
-//!   主模型恒放行，不必重复写进白名单。
+//!   要求用 `账号名/模型名` 声明（不猜），错误信息只给配置侧可操作的指引。
+//!   主模型恒放行，不必重复写进白名单；`entry.models` 为空时主模型同样出现在 `/v1/models`
+//!   并能解析（未发布时按账号归属兜底）。`override_model=true` 时客户端模型名被忽略，
+//!   主模型必须能由配置唯一确定：若裸名解析不了，`resolve` 用的内部写法自动退到
+//!   `entry.models` 里指向同一模型的 `账号名/模型名` 条目（客户端发不出前缀）。
+//! - `entry.providers`：只收窄**裸名**归属（`narrowed`），不裁剪完整的账号裸名表 ——
+//!   其余账号仍可经 `账号名/模型名` 调用，并落到真正发布该名字的服务（别名链照常生效）；
+//!   值匹配不到账号/服务时 warn 并忽略。
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
@@ -104,6 +117,41 @@ struct AcctName {
     published: bool,
 }
 
+/// `entry.models` 解析后的白名单：条目与请求都归一成同一形状再比较。
+///
+/// - 裸名条目进 `bare`：各账号的同名目标都放行（历史语义），命中钉选服务名/id 时
+///   同时登记 `pinned`
+/// - `账号名/对外名` 与 `服务名/对外名` 归一成 `(账号下标, 对外名)` 进 `targets`：
+///   前缀是账号名（id 或显示名）按账号认，认不出账号再按服务名折算其所属账号
+#[derive(Default)]
+struct Whitelist {
+    bare: std::collections::HashSet<String>,
+    targets: std::collections::HashSet<(usize, String)>,
+    pinned: std::collections::HashSet<usize>,
+}
+
+impl Whitelist {
+    /// 该路由的目标是否被条目覆盖。
+    fn allows(&self, es: &EntryState, route: &Route) -> bool {
+        match route {
+            // 钉选服务：白名单条目写服务名或服务 id 都算命中（历史写法）
+            Route::Pinned(i) => {
+                self.pinned.contains(i) || {
+                    let svc = es.service(*i);
+                    self.bare.contains(&svc.name) || self.bare.contains(&svc.id)
+                }
+            }
+            Route::Named(i, ext) | Route::Passthrough(i, ext) => {
+                self.bare.contains(ext)
+                    || es
+                        .svc_acct
+                        .get(*i)
+                        .is_some_and(|a| self.targets.contains(&(*a, ext.clone())))
+            }
+        }
+    }
+}
+
 /// 入口聚合状态：服务状态表 + 名字表（可整体热替换，见 [`EntryApp`]）。
 ///
 /// 聚合单位 = 账号：裸名（模型名）按账号归并（`acct_bare` = 服务发布名 ∪ 上游 `/models`），
@@ -118,18 +166,28 @@ pub struct EntryState {
     /// 账号单元（下标即账号下标）
     accounts: Vec<AccountUnit>,
     /// 账号级裸名表：对外名 → 各账号归属（每账号至多一个；多账号 = 歧义重名）。
+    /// **保持完整**：providers 收窄只写进 [`EntryState::narrowed`]，这样其余账号仍可经
+    /// `账号名/对外名` 调到自己真正的发布服务（而不是退化到它的兜底服务）。
     acct_bare: HashMap<String, Vec<AcctName>>,
+    /// providers 收窄后的裸名归属：只影响裸名解析（第 ⓪ 步）与账号级歧义判定。
+    narrowed: HashMap<String, AcctName>,
+    /// 服务下标 → 账号下标（路由目标归一化用：白名单条目与请求都按账号比对）
+    svc_acct: Vec<usize>,
     /// 每个账号的对外名集合（账号前缀解析校验用）
     acct_name_sets: Vec<std::collections::HashSet<String>>,
-    /// 可用名字全集（候选提示与 /v1/models 用，确定性顺序；白名单非空时即白名单）
+    /// 可用名字全集（候选提示与 /v1/models 用，确定性顺序；白名单非空时即过滤后的白名单）
     pub candidates: Vec<String>,
-    /// 聚合模型白名单（canonical 对外名）；None = 不限制（entry.models 为空）
-    whitelist: Option<std::collections::HashSet<String>>,
+    /// 聚合模型白名单（解析后的目标集合）；None = 不限制（entry.models 为空）
+    whitelist: Option<Whitelist>,
     /// 每个账号的兜底转发服务下标（配置顺序第一个非钉选服务；没有服务的账号 = 账号直达
     /// 服务）。entry.models 声明的、以及只出现在上游模型列表的名字都按账号归属落到它。
     passthrough: Vec<Option<usize>>,
     /// 聚合主模型（对外名，可空）
     pub model: String,
+    /// 主模型的内部解析写法：`override_model=true` 或客户端没传模型名时用它路由。
+    /// 裸名解析不了（未发布 + 多账号可兜底）时退到 `entry.models` 里指向同一模型的
+    /// `账号名/模型名` 条目 —— 客户端发不出前缀，只能由配置指定提供方。
+    primary_spelling: String,
     /// 覆盖客户端模型：true = 忽略客户端模型名，一律按主模型路由
     pub override_model: bool,
 }
@@ -496,100 +554,289 @@ impl EntryState {
             }
             sets
         };
-        // 提供方指定：重名裸名收窄到指定账号（占用裸名），其余账号仍可经 账号名/模型名 调用。
-        // 值匹配优先级：账号 id → 账号显示名 → 服务 id → 服务显示名（折算所属账号）；都不匹配则忽略。
+        let svc_acct: Vec<usize> = svc_owner.iter().map(|(a, _)| *a).collect();
+        // 提供方指定：重名裸名收窄到指定账号。收窄**只**写进 `narrowed`（只作用于裸名解析
+        // 与账号级歧义判定），`acct_bare` 保持完整 —— 其余账号仍可经 账号名/模型名 调到自己
+        // 真正的发布服务（别名链 models_map 随之生效），而不是退化到它的第一个非钉选服务。
+        // 值匹配优先级：账号 id → 账号显示名 → 服务 id/显示名（折算所属账号）。
+        let mut narrowed: HashMap<String, AcctName> = HashMap::new();
         for (model, prov) in providers {
-            let Some(slots) = acct_bare.get_mut(model) else {
+            let Some(slots) = acct_bare.get(model) else {
+                tracing::warn!(
+                    "[ENTRY] entry.providers 条目 '{model}' → '{prov}' 未生效：对外名 '{model}' 不在名字表里"
+                );
                 continue;
             };
-            if slots.len() <= 1 {
-                continue;
-            }
             let owner = slots
                 .iter()
                 .copied()
                 .find(|&s| accounts[s.acct].key == *prov || accounts[s.acct].display == *prov)
                 .or_else(|| {
-                    slots.iter().copied().find(|&s| {
-                        let svc = states[s.svc]
-                            .service
-                            .read()
-                            .unwrap_or_else(|e| e.into_inner());
-                        svc.id == *prov || svc.name == *prov
-                    })
+                    // 兼容旧的服务值：服务 id/显示名 → 折算所属账号，再在该账号的槽里定位
+                    service_names
+                        .get(prov)
+                        .and_then(|idxs| idxs.first())
+                        .map(|&i| svc_acct[i])
+                        .and_then(|a| slots.iter().copied().find(|s| s.acct == a))
                 });
-            if let Some(o) = owner {
-                *slots = vec![o];
+            match owner {
+                Some(o) if slots.len() > 1 => {
+                    narrowed.insert(model.clone(), o);
+                }
+                Some(_) => tracing::warn!(
+                    "[ENTRY] entry.providers 条目 '{model}' → '{prov}' 未生效：该名字只有唯一提供方，无需收窄"
+                ),
+                None => tracing::warn!(
+                    "[ENTRY] entry.providers 条目 '{model}' → '{prov}' 未生效：提供方既不是参与账号也不是服务名（或该账号不提供这个名字）"
+                ),
             }
         }
         if !token_override.is_empty() {
             token_set = vec![token_override.to_string()];
         }
-        // 候选全集：先钉选服务的服务名（只有钉选式能用服务名调用），再每个对外名
-        // （歧义裸名展开为 账号名/模型名 形式）；内部 id（svc-*）可路由但不作为候选。
-        // 非钉选服务的服务名**不列入**：入口会把它判成「是服务名而不是模型名」，
-        // 列出去等于在 /v1/models 里挂一个调不通的名字。
-        let mut candidates: Vec<String> = Vec::new();
-        for (name, idxs) in &service_names {
-            if name.starts_with("svc-") || candidates.contains(name) {
-                continue;
-            }
-            if idxs.iter().any(|&i| {
-                states[i]
-                    .service
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .override_model
-            }) {
-                candidates.push(name.clone());
-            }
-        }
-        let mut bare_sorted: Vec<(&String, &Vec<AcctName>)> = acct_bare.iter().collect();
-        bare_sorted.sort_by(|a, b| a.0.cmp(b.0));
-        for (e, slots) in bare_sorted {
-            if slots.len() == 1 {
-                if !candidates.contains(e) {
-                    candidates.push(e.clone());
-                }
-            } else {
-                for s in slots {
-                    let c = format!("{}/{}", accounts[s.acct].display, e);
-                    if !candidates.contains(&c) {
-                        candidates.push(c);
-                    }
-                }
-            }
-        }
-        // 白名单（entry.models）非空 = 入口的对外名集合由它说了算：/v1/models 原样列出它、
-        // 路由只认它。条目不要求某个服务已发布 —— 没发布的名字走账号兜底归属（Route::Passthrough）。
-        let (candidates, whitelist) = if cfg.models.is_empty() {
-            (candidates, None)
-        } else {
-            let mut list: Vec<String> = Vec::new();
-            for name in &cfg.models {
-                if !name.is_empty() && !list.contains(name) {
-                    list.push(name.clone());
-                }
-            }
-            // 主模型恒放行（对齐服务层 apply_model_policy）
-            if !cfg.model.is_empty() && !list.contains(&cfg.model) {
-                list.push(cfg.model.clone());
-            }
-            let wl: std::collections::HashSet<String> = list.iter().cloned().collect();
-            (list, Some(wl))
-        };
-        Self {
+        let primary = cfg.model.trim().to_string();
+        let mut es = Self {
             states,
             token_set,
             service_names,
             accounts,
             acct_bare,
+            narrowed,
+            svc_acct,
             acct_name_sets,
-            candidates,
-            whitelist,
+            candidates: Vec::new(),
+            whitelist: None,
             passthrough,
-            model: cfg.model.clone(),
+            model: primary.clone(),
+            primary_spelling: primary,
             override_model: cfg.override_model,
+        };
+        // 白名单（entry.models）非空 = 入口的对外名集合由它说了算：条目先解析成目标集合，
+        // 再据此判定哪些条目真的能调通（/v1/models 里不挂调不通的名字）。
+        if !cfg.models.is_empty() {
+            es.whitelist = Some(es.build_whitelist(&cfg.models));
+        }
+        // 主模型恒放行；override_model=true 时客户端模型名被忽略，主模型必须能由配置唯一
+        // 确定 —— 裸名解析不了就退到 entry.models 里指向同一模型的 `账号名/模型名` 写法。
+        let spelling = es.pick_primary_spelling(&cfg.models);
+        es.primary_spelling = spelling;
+        let candidates = es.build_candidates(&cfg.models);
+        es.candidates = candidates;
+        // 配置级可见性：override 模式下主模型解析不了 = 每个请求都会 400，构建时就报错，
+        // 不让它看起来像一份正常配置。
+        if cfg.override_model && !es.model.is_empty() {
+            if let Err(e) = resolve(&es, es.primary_spelling.as_str()) {
+                tracing::error!(
+                    "[ENTRY] entry.override_model=true 但主模型 '{}' 无法唯一确定（每个请求都会 400）：{}；请在 entry.models 写 `账号名/{}` 指定提供方",
+                    es.model,
+                    e.message,
+                    es.model
+                );
+            }
+        }
+        es
+    }
+
+    /// 账号前缀 → 账号下标（账号 id 或显示名均可；空串不匹配）。
+    fn account_index(&self, label: &str) -> Option<usize> {
+        if label.is_empty() {
+            return None;
+        }
+        self.accounts
+            .iter()
+            .position(|a| a.key == label || a.display == label)
+    }
+
+    /// 服务是否钉选式（忽略客户端模型名）。
+    fn is_pinned(&self, i: usize) -> bool {
+        self.states[i]
+            .service
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .override_model
+    }
+
+    /// 该名字是否是聚合主模型（主模型恒放行）。
+    fn is_primary(&self, name: &str) -> bool {
+        !self.model.is_empty() && name == self.model
+    }
+
+    /// 裸名的**有效**归属：providers 收窄优先；未收窄时用完整的账号裸名表。
+    fn effective_slots(&self, m: &str) -> Option<Vec<AcctName>> {
+        if let Some(s) = self.narrowed.get(m) {
+            return Some(vec![*s]);
+        }
+        self.acct_bare.get(m).cloned()
+    }
+
+    /// 解析 entry.models 条目 → 白名单目标集合。条目与请求归一成同一形状：
+    /// - `账号名/对外名` 或 `服务名/对外名` → (账号下标, 对外名)
+    /// - 裸名 → 任意账号的同名目标；命中钉选服务名/id 时同时登记该钉选服务
+    fn build_whitelist(&self, entries: &[String]) -> Whitelist {
+        let mut wl = Whitelist::default();
+        for raw in entries {
+            let name = raw.trim();
+            if name.is_empty() {
+                continue;
+            }
+            if let Some((prefix, rest)) = name.split_once('/') {
+                if rest.is_empty() {
+                    tracing::warn!("[ENTRY] entry.models 条目 '{name}' 不可解析：模型名为空");
+                    continue;
+                }
+                // 前缀优先按**账号**认：`账号名/模型名` 是 entry.models 的主用法，而同一个
+                // 字符串也可能正好是别账号的服务名 —— 按账号归一才不会把目标算到别账号头上。
+                if let Some(a) = self.account_index(prefix) {
+                    wl.targets.insert((a, rest.to_string()));
+                    continue;
+                }
+                match self.service_names.get(prefix) {
+                    Some(idxs) if idxs.len() == 1 => {
+                        wl.targets.insert((self.svc_acct[idxs[0]], rest.to_string()));
+                    }
+                    Some(idxs) => {
+                        let accounts: std::collections::BTreeSet<usize> =
+                            idxs.iter().map(|&i| self.svc_acct[i]).collect();
+                        match accounts.iter().next() {
+                            // 重名服务但同属一个账号：目标相同，仍能唯一定位
+                            Some(&a) if accounts.len() == 1 => {
+                                wl.targets.insert((a, rest.to_string()));
+                            }
+                            _ => tracing::warn!(
+                                "[ENTRY] entry.models 条目 '{name}' 不可解析：服务名 '{prefix}' 由 {} 个服务共用且分属不同账号",
+                                idxs.len()
+                            ),
+                        }
+                    }
+                    None => tracing::warn!(
+                        "[ENTRY] entry.models 条目 '{name}' 不可解析：'{prefix}' 既不是参与账号也不是服务名"
+                    ),
+                }
+                continue;
+            }
+            // 裸名条目：各账号的同名目标都放行（历史语义）
+            wl.bare.insert(name.to_string());
+            if let Some(idxs) = self.service_names.get(name) {
+                if idxs.len() == 1 && self.is_pinned(idxs[0]) {
+                    wl.pinned.insert(idxs[0]);
+                }
+            }
+        }
+        // 主模型恒放行（对齐服务层 apply_model_policy）：不必重复写进 entry.models
+        if !self.model.is_empty() {
+            wl.bare.insert(self.model.clone());
+        }
+        wl
+    }
+
+    /// 主模型的内部解析写法：裸名解析不了时，退到 entry.models 里指向同一模型的
+    /// `账号名/模型名` 条目（override_model 模式下客户端发不出前缀，只能由配置指定提供方）。
+    fn pick_primary_spelling(&self, entries: &[String]) -> String {
+        if self.model.is_empty() {
+            return String::new();
+        }
+        if resolve(self, self.model.as_str()).is_ok() {
+            return self.model.clone();
+        }
+        for raw in entries {
+            let name = raw.trim();
+            let Some((_, rest)) = name.split_once('/') else {
+                continue;
+            };
+            if rest == self.model && resolve(self, name).is_ok() {
+                return name.to_string();
+            }
+        }
+        self.model.clone()
+    }
+
+    /// 候选列表（/v1/models 的对外名集合）。
+    ///
+    /// 白名单模式：条目顺序即返回顺序，但剔除**名字解析阶段必然失败**的条目（列出去等于挂一个
+    /// 调不通的名字），每条剔除都给 warn。非白名单：钉选服务名 + 唯一裸名（歧义裸名展开成
+    /// `账号名/模型名`；重复服务名无法唯一定位，不列入）。两种模式都保证主模型出现。
+    fn build_candidates(&self, entries: &[String]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if self.whitelist.is_some() {
+            for raw in entries {
+                let name = raw.trim();
+                if name.is_empty() || out.iter().any(|c| c == name) {
+                    continue;
+                }
+                match resolve(self, name) {
+                    Ok(_) => out.push(name.to_string()),
+                    Err(e) => tracing::warn!(
+                        "[ENTRY] entry.models 条目 '{name}' 不可解析，已从 /v1/models 剔除：{}",
+                        e.message
+                    ),
+                }
+            }
+            self.push_primary_candidate(&mut out);
+            return out;
+        }
+        // 钉选服务的服务名（只有钉选式能用服务名调用）；内部 id（svc-*）可路由但不作候选。
+        // 非钉选服务的服务名不列入（入口判它是服务名而不是模型名）；重复服务名无法唯一定位。
+        for (name, idxs) in &self.service_names {
+            if name.starts_with("svc-") || out.iter().any(|c| c == name) {
+                continue;
+            }
+            if idxs.len() == 1 && self.is_pinned(idxs[0]) {
+                out.push(name.clone());
+            } else if idxs.len() > 1 {
+                tracing::warn!(
+                    "[ENTRY] 服务名 '{name}' 由 {} 个服务共用，无法唯一定位，不列入 /v1/models",
+                    idxs.len()
+                );
+            }
+        }
+        let mut bare_sorted: Vec<(&String, &Vec<AcctName>)> = self.acct_bare.iter().collect();
+        bare_sorted.sort_by(|a, b| a.0.cmp(b.0));
+        for (e, slots) in bare_sorted {
+            if self.narrowed.contains_key(e) || slots.len() == 1 {
+                if !out.contains(e) {
+                    out.push(e.clone());
+                }
+            } else {
+                for s in slots {
+                    let c = format!("{}/{}", self.accounts[s.acct].display, e);
+                    if !out.contains(&c) {
+                        out.push(c);
+                    }
+                }
+            }
+        }
+        self.push_primary_candidate(&mut out);
+        out
+    }
+
+    /// 主模型恒出现在候选里（entry.models 为空时也一样），且只列能解析的写法：
+    /// 裸名解析不了（未发布 + 多账号可兜底）时改列各账号的 `账号名/主模型`。
+    fn push_primary_candidate(&self, out: &mut Vec<String>) {
+        if self.model.is_empty() {
+            return;
+        }
+        let spelling = &self.primary_spelling;
+        if resolve(self, spelling.as_str()).is_ok() {
+            if !out.iter().any(|c| c == spelling) {
+                out.push(spelling.clone());
+            }
+            return;
+        }
+        let mut any = false;
+        for a in 0..self.accounts.len() {
+            let c = format!("{}/{}", self.accounts[a].display, self.model);
+            if resolve(self, &c).is_ok() {
+                any = true;
+                if !out.contains(&c) {
+                    out.push(c);
+                }
+            }
+        }
+        if !any {
+            tracing::warn!(
+                "[ENTRY] 主模型 '{}' 当前无法解析，未列入 /v1/models；请把它写进 entry.models（未发布时写 账号名/模型名 指定提供方）",
+                self.model
+            );
         }
     }
 
@@ -606,20 +853,22 @@ impl EntryState {
         &self.accounts[a].display
     }
 
-    /// 歧义裸名清单（跨账号重名）：(模型名, 提供账号显示名列表)，确定性排序。
+    /// 歧义裸名清单（跨账号重名且未经 providers 收窄）：(模型名, 提供账号显示名列表)。
     pub fn ambiguous_names(&self) -> Vec<(String, Vec<String>)> {
         let mut out: Vec<(String, Vec<String>)> = self
             .acct_bare
-            .iter()
-            .filter(|(_, slots)| slots.len() > 1)
-            .map(|(k, slots)| {
-                (
-                    k.clone(),
-                    slots
-                        .iter()
-                        .map(|s| self.accounts[s.acct].display.clone())
-                        .collect(),
-                )
+            .keys()
+            .filter_map(|k| {
+                let slots = self.effective_slots(k)?;
+                (slots.len() > 1).then(|| {
+                    (
+                        k.clone(),
+                        slots
+                            .iter()
+                            .map(|s| self.accounts[s.acct].display.clone())
+                            .collect(),
+                    )
+                })
             })
             .collect();
         out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -635,9 +884,9 @@ impl EntryState {
             .clone()
     }
 
-    /// 路由目标的规范对外名（白名单口径）：钉选服务 = 服务显示名；唯一裸名 = 裸名；
+    /// 路由目标的规范对外名（错误信息用）：钉选服务 = 服务显示名；命名/兜底 = 唯一裸名，
     /// 跨账号重名 = `账号显示名/裸名`（与 candidates 的构造口径一致）。
-    fn canonical_name(&self, route: &Route) -> String {
+    fn target_label(&self, route: &Route) -> String {
         match route {
             Route::Pinned(i) => {
                 let svc = self.service(*i);
@@ -647,30 +896,61 @@ impl EntryState {
                     svc.name
                 }
             }
-            Route::Named(i, ext) => match self.acct_bare.get(ext) {
-                Some(slots) if slots.len() > 1 => slots
-                    .iter()
-                    .find(|s| s.svc == *i)
-                    .map(|s| format!("{}/{}", self.accounts[s.acct].display, ext))
+            Route::Named(i, ext) | Route::Passthrough(i, ext) => match self.effective_slots(ext) {
+                Some(slots) if slots.len() > 1 => self
+                    .svc_acct
+                    .get(*i)
+                    .map(|a| format!("{}/{}", self.accounts[*a].display, ext))
                     .unwrap_or_else(|| ext.clone()),
                 _ => ext.clone(),
             },
-            Route::Passthrough(_, ext) => ext.clone(),
         }
     }
 
-    /// 请求串是否在 entry.models 白名单内（白名单未启用恒 false：兜底归属只在白名单模式下生效）
-    fn entry_allows(&self, requested: &str) -> bool {
-        self.whitelist
-            .as_ref()
-            .map(|w| w.contains(requested))
-            .unwrap_or(false)
+    /// 该裸名可以按账号归属兜底的账号列表（确定性顺序）：用于第 ④ 步的「唯一/歧义」判定。
+    fn declared_owners(&self, name: &str) -> Vec<usize> {
+        let mut owners: Vec<usize> = Vec::new();
+        // 带前缀条目（账号名/服务名 + `/`）直接指定了提供方 → 只有它算候选
+        if let Some(wl) = &self.whitelist {
+            for (a, n) in &wl.targets {
+                if n == name && self.passthrough.get(*a).is_some_and(|t| t.is_some()) {
+                    owners.push(*a);
+                }
+            }
+        }
+        if owners.is_empty()
+            && (self.is_primary(name)
+                || self
+                    .whitelist
+                    .as_ref()
+                    .is_some_and(|wl| wl.bare.contains(name)))
+        {
+            // 裸名条目 / 主模型：所有能兜底的账号都算候选
+            // （唯一 → 直接兜底；多个 → 要求把提供方写进配置）
+            for (a, t) in self.passthrough.iter().enumerate() {
+                if t.is_some() {
+                    owners.push(a);
+                }
+            }
+        }
+        owners.sort_unstable();
+        owners.dedup();
+        owners
     }
 
     /// 该账号能否兜底转发这个名字（白名单模式下，名字没有任何服务发布时按账号归属落到
-    /// 它的兜底服务）：请求串或余下部分任一在 entry.models 内即可。
-    fn entry_passthrough(&self, acct: usize, requested: &str, rest: &str) -> Option<usize> {
-        if !(self.entry_allows(requested) || self.entry_allows(rest)) {
+    /// 它的兜底服务）：要求条目的目标就是 `(账号, 名字)`（或该名字是主模型）。
+    fn entry_passthrough(&self, acct: usize, name: &str) -> Option<usize> {
+        let allowed = match &self.whitelist {
+            Some(wl) => {
+                wl.bare.contains(name)
+                    || wl.targets.contains(&(acct, name.to_string()))
+                    || self.is_primary(name)
+            }
+            // 白名单未启用：只有主模型能按账号归属兜底，其余名字维持「未知模型」
+            None => self.is_primary(name),
+        };
+        if !allowed {
             return None;
         }
         self.passthrough.get(acct).copied().flatten()
@@ -814,6 +1094,54 @@ pub fn proto_of(path: &str, payload: &Value) -> Proto {
         return Proto::Anthropic;
     }
     Proto::Chat
+}
+
+/// 入口明确不支持的上游端点族（路径关键字）：它们不是对话协议，转发只会把请求塞错链路。
+const UNSUPPORTED_ENDPOINT_MARKERS: [&str; 10] = [
+    "embedding",
+    "audio",
+    "image",
+    "files",
+    "batches",
+    "moderations",
+    "finetune",
+    "uploads",
+    "vector_store",
+    "assistants",
+];
+
+/// 路径是否命中明确不支持的上游端点族（返回命中的关键字，供日志说明）。
+fn unsupported_endpoint(path: &str) -> Option<&'static str> {
+    let p = path.to_ascii_lowercase();
+    UNSUPPORTED_ENDPOINT_MARKERS
+        .iter()
+        .copied()
+        .find(|m| p.contains(m))
+}
+
+/// 入口认识的对话端点路径族（与 [`proto_of`] 的路径线索同一口径）：
+/// 其余路径维持「按请求体形状判定」的兼容行为，但会记一条 warn（不再静默）。
+fn entry_known_path(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    p.contains("/messages")
+        || p.contains("/responses")
+        || p.contains("/completions")
+        || p.contains("/chat")
+}
+
+/// 逐 token 常量时间比较：任一命中即放行（语义与单服务 auth 一致）。
+///
+/// 不用 `Vec::contains`：短路比较会按 token 顺序提前返回，把凭证前缀泄露给本机监听者。
+/// 集合为空 = 不校验，由调用方判断（与 [`auth::check`] 的口径一致）。
+pub(crate) fn token_matches(tokens: &[String], supplied: &str) -> bool {
+    if supplied.is_empty() {
+        return false;
+    }
+    let mut ok = false;
+    for t in tokens {
+        ok |= auth::constant_time_eq(supplied, t);
+    }
+    ok
 }
 
 /// 上游协议能力 → (分派模式, 声明 api)。Err = 该账号的上游协议接不了这种入站协议。
@@ -969,37 +1297,27 @@ fn candidates_message(es: &EntryState, m: &str, extra: Option<String>) -> Resolv
     err(StatusCode::BAD_REQUEST, msg)
 }
 
-/// 名字解析 + 聚合白名单门禁：解析出的目标（canonical 对外名）必须在 entry.models 内。
+/// 名字解析 + 聚合白名单门禁：解析出的**目标**（钉选服务，或 `(账号, 对外名)`）
+/// 必须被 entry.models 的条目覆盖。
 ///
-/// 按**目标**而非请求字符串判定，所以 `deepseek`、`aliyun/deepseek`、`oc-go/deepseek`
-/// 三种写法算同一条目 —— 勾一次，三种调用方式同时放行 / 同时拒绝。
+/// 条目与请求都归一成同一形状再比较，所以 `deepseek`、`aliyun/deepseek`、
+/// `oc-go/deepseek` 三种写法算同一条目 —— 勾一次，三种调用方式同时放行 / 同时拒绝。
 pub(crate) fn resolve(es: &EntryState, model: &str) -> Result<Route, ResolveError> {
     let route = resolve_raw(es, model)?;
     let Some(wl) = &es.whitelist else {
         return Ok(route);
     };
-    // 目标名（canonical）或请求串任一命中即放行：白名单条目可能写成「账号名/模型名」
-    // 整串（目标名是裸名时靠请求串命中），也可能写成裸名（目标名带前缀时靠裸名命中）——
-    // 三种写法按同一条目处理。想只放行重名里的一个账号，把条目写成 账号名/模型名。
-    let name = es.canonical_name(&route);
-    // 钉选服务兼容历史写法：白名单里填服务 id 也算命中
-    let pinned_id_ok = matches!(&route, Route::Pinned(i) if wl.contains(&es.service(*i).id));
-    let ext = match &route {
-        Route::Named(_, e) | Route::Passthrough(_, e) => Some(e.as_str()),
-        _ => None,
-    };
-    if wl.contains(&name)
-        || ext.is_some_and(|e| wl.contains(e))
-        || wl.contains(model.trim())
-        || pinned_id_ok
-    {
+    // 按**目标**判定：条目与请求都归一成「钉选服务」或「(账号, 对外名)」再比较，
+    // 不再有「原始请求串相等」这条子句（它会把别账号的同名目标也放行）。
+    if wl.allows(es, &route) {
         return Ok(route);
     }
     Err(candidates_message(
         es,
         model,
         Some(format!(
-            "model '{name}' is not in the entry whitelist (entry.models)."
+            "model '{}' is not in the entry whitelist (entry.models).",
+            es.target_label(&route)
         )),
     ))
 }
@@ -1009,8 +1327,9 @@ pub(crate) fn resolve(es: &EntryState, model: &str) -> Result<Route, ResolveErro
 /// 与第 ④ 步（裸名账号级唯一匹配）同一口径，抽成小函数复用，避免两处判断走样：
 /// 该账号发布了这个名字 → 归属服务直连（`Named`）；只在上游模型列表里 → 兜底转发
 /// （`Passthrough`）；跨账号重名 → 400 + `账号名/模型名` 候选（不猜账号）。
+/// providers 收窄只影响这里的归属（`effective_slots`），账号前缀解析仍用完整表。
 fn bare_route(es: &EntryState, m: &str) -> Option<Result<Route, ResolveError>> {
-    match es.acct_bare.get(m) {
+    match es.effective_slots(m) {
         Some(slots) if slots.len() == 1 => Some(Ok(if slots[0].published {
             Route::Named(slots[0].svc, m.to_string())
         } else {
@@ -1032,6 +1351,39 @@ fn bare_route(es: &EntryState, m: &str) -> Option<Result<Route, ResolveError>> {
         }
         None => None,
     }
+}
+
+/// 「多账号可兜底、无法唯一确定提供方」的错误：给**配置侧**可操作的指引。
+///
+/// `override_model=true` 时客户端模型名被忽略，请求里发不出 `账号名/模型名` —— 只能让配置
+/// （entry.models 的带前缀条目，或 entry.providers）把提供方定下来，所以这里不引导客户端改请求。
+fn provider_guide(es: &EntryState, m: &str, owners: &[usize]) -> ResolveError {
+    let alts: Vec<String> = owners
+        .iter()
+        .map(|a| format!("{}/{}", es.acct_display(*a), m))
+        .collect();
+    let hint = format!(
+        "declare the provider in entry.models (e.g. \"{}\") or entry.providers",
+        alts.first().cloned().unwrap_or_default()
+    );
+    let msg = if m == es.model && es.override_model {
+        format!(
+            "entry.override_model=true pins every request to the primary model '{m}', but it is not published by any service and {} accounts can serve it; the request model is ignored, so {hint}",
+            owners.len()
+        )
+    } else if m == es.model {
+        format!(
+            "primary model '{m}' is not published by any service and {} accounts can serve it; {hint}",
+            owners.len()
+        )
+    } else {
+        format!(
+            "model '{m}' is not published by any service and {} accounts can serve it; {hint} (an entry.models bare name matches every account, rewrite it as \"{}\" to fix the provider)",
+            owners.len(),
+            alts.first().cloned().unwrap_or_default()
+        )
+    };
+    err(StatusCode::BAD_REQUEST, msg)
 }
 
 /// §4.4 名字解析（顺序即契约，见模块文档）。
@@ -1155,7 +1507,7 @@ pub(crate) fn resolve_raw(es: &EntryState, model: &str) -> Result<Route, Resolve
         let (_, a, rest) = unique[0];
         if !es.acct_name_sets[*a].contains(rest) {
             // entry.models 声明了该名字但该账号没有任何服务发布它 → 按账号归属落到兜底服务
-            if let Some(svc) = es.entry_passthrough(*a, m, rest) {
+            if let Some(svc) = es.entry_passthrough(*a, rest) {
                 return Ok(Route::Passthrough(svc, rest.clone()));
             }
             // 账号前缀也失败：若此前服务前缀已命中但校验失败（账号名==服务名场景），
@@ -1171,7 +1523,8 @@ pub(crate) fn resolve_raw(es: &EntryState, model: &str) -> Result<Route, Resolve
                 )
             }));
         }
-        // 集合成员可能因「providers 指定」收窄而缺席裸名表：该账号仍可按前缀调用
+        // 账号前缀用**完整**的账号裸名表：providers 收窄不裁剪它，所以这里总能找到该账号
+        // 真正发布这个对外名的服务（别名链 models_map 照常生效），不会退化到兜底服务。
         let slot = es
             .acct_bare
             .get(rest)
@@ -1181,7 +1534,7 @@ pub(crate) fn resolve_raw(es: &EntryState, model: &str) -> Result<Route, Resolve
             // 该账号的服务发布了这个名字 → 归属服务直连；只在上游模型列表里 → 兜底转发
             Some(s) if s.published => Route::Named(s.svc, rest.clone()),
             Some(s) => Route::Passthrough(s.svc, rest.clone()),
-            // providers 收窄摘掉了该账号：仍按账号前缀落到它的兜底服务（不猜错账号）
+            // 该账号的表里没有这个名字（理论上被上面的集合校验挡住）：兜底转发，不猜错账号
             None => match es.passthrough.get(*a).copied().flatten() {
                 Some(t) => Route::Passthrough(t, rest.clone()),
                 None => {
@@ -1200,39 +1553,18 @@ pub(crate) fn resolve_raw(es: &EntryState, model: &str) -> Result<Route, Resolve
         });
     }
     // 4) 裸名账号级唯一匹配：整串命中裸名表的情况已由第 ⓪ 步（[`bare_route`]）处理并返回，
-    //    走到这里 = 裸名表里没有这个名字。先看 entry.models 是否声明了它（按账号归属兜底），
-    //    再回退到「服务前缀曾命中但校验失败」的原错误（不猜）
-    if es.entry_allows(m) {
-        let owners: Vec<usize> = es
-            .passthrough
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.is_some())
-            .map(|(a, _)| a)
-            .collect();
-        match owners.len() {
-            1 => {
-                return Ok(Route::Passthrough(
-                    es.passthrough[owners[0]].unwrap(),
-                    m.to_string(),
-                ))
-            }
-            n if n > 1 => {
-                let alts: Vec<String> = owners
-                    .iter()
-                    .map(|a| format!("{}/{}", es.acct_display(*a), m))
-                    .collect();
-                return Err(err(
-                    StatusCode::BAD_REQUEST,
-                    format!(
-                        "model '{m}' is not published by any service; {} accounts can serve it, declare one of these in entry.models and call it by that name: {}",
-                        n,
-                        alts.join(", ")
-                    ),
-                ));
-            }
-            _ => {}
+    //    走到这里 = 裸名表里没有这个名字。看 entry.models / 主模型是否声明了它（按账号归属
+    //    兜底）；多账号都能兜底时给配置侧的提供方指引（不猜账号），不引导客户端改请求。
+    let owners = es.declared_owners(m);
+    match owners.len() {
+        1 => {
+            return Ok(Route::Passthrough(
+                es.passthrough[owners[0]].unwrap(),
+                m.to_string(),
+            ))
         }
+        n if n > 1 => return Err(provider_guide(es, m, &owners)),
+        _ => {}
     }
     match pending {
         Some(e) => Err(e),
@@ -1510,10 +1842,11 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Respons
             StatusCode::OK,
         );
     }
-    // 一份凭证：匹配任一服务 auth_token 即放行（管理端点同样在鉴权之后）
+    // 一份凭证：匹配任一服务 auth_token 即放行（管理端点同样在鉴权之后）。
+    // 逐 token 常量时间比较，不用 Vec::contains（短路比较会泄露 token 前缀）。
     if !es.token_set.is_empty() {
         let supplied = auth::extract_client_token(&headers);
-        if supplied.is_empty() || !es.token_set.contains(&supplied) {
+        if !token_matches(&es.token_set, &supplied) {
             return auth::error_response();
         }
     }
@@ -1578,6 +1911,21 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Respons
             StatusCode::METHOD_NOT_ALLOWED,
         );
     }
+    // 明确不支持的上游端点族（embeddings / audio / images / files / batches / moderations …）：
+    // 入口没有这些协议，若继续走「未知路径 → 按请求体形状」会把非对话请求静默当成
+    // chat/responses 打到上游（客户端只会拿到上游的怪异报错，统计里还多一条无意义记录）。
+    if let Some(marker) = unsupported_endpoint(&path) {
+        tracing::warn!(
+            "[ENTRY] 不支持的上游端点 POST '{path}'（命中 '{marker}'）：直接 404，不转发"
+        );
+        return entry_error(err(
+            StatusCode::NOT_FOUND,
+            format!(
+                "endpoint '{path}' is not supported by the unified entry; supported endpoints: \
+                 /v1/messages, /v1/chat/completions, /v1/responses"
+            ),
+        ));
+    }
 
     let body: Vec<u8> = match axum::body::to_bytes(req.into_body(), MAX_BODY_SIZE).await {
         Ok(b) => b.into(),
@@ -1603,13 +1951,21 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Respons
         .unwrap_or("")
         .to_string();
     // 主模型策略（对齐单层服务）：override_model 开 = 忽略客户端模型名、一律钉主模型；
-    // 关 = 按名路由，主模型只在客户端没传模型名时兜底。
+    // 关 = 按名路由，主模型只在客户端没传模型名时兜底。用 `primary_spelling`：主模型裸名
+    // 解析不了时它已经退到 entry.models 里指向同一模型的 `账号名/模型名` 写法。
     let want = if (es.override_model || model.trim().is_empty()) && !es.model.is_empty() {
-        es.model.clone()
+        es.primary_spelling.clone()
     } else {
         model.clone()
     };
     let proto = proto_of(&path, &payload);
+    // 其它未知路径保持「按请求体形状判定」的兼容行为，但不再静默：记路径与判定结果。
+    if !entry_known_path(&path) {
+        tracing::warn!(
+            "[ENTRY] 未知 POST 路径 '{path}'：按请求体形状判定为入站协议 {}，按兼容行为转发",
+            proto.as_str()
+        );
+    }
     let (idx, ext, passthrough) = match resolve(&es, &want) {
         Ok(Route::Pinned(i)) => (i, None, false),
         Ok(Route::Named(i, ext)) => (i, Some(ext), false),

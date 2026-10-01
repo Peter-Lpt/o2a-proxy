@@ -182,6 +182,8 @@ pub async fn passthrough(
 
     if !stream {
         // 读失败必须显式失败：不能把上游断流伪装成 200 + 空 body
+        // （状态码先取出：`up` 随后按值交给 read_body_timed，日志要报真实上游状态码）
+        let up_status = up.status();
         let raw = match read_body_timed(up).await {
             Ok(b) => b,
             Err(fail) => {
@@ -222,6 +224,23 @@ pub async fn passthrough(
                 .and_then(|v| v.as_array())
                 .is_some_and(|a| !a.is_empty());
             st.task_finish(classify(fr, has_tool));
+        } else {
+            // 上游 200 但响应体不是 JSON：客户端可见行为不变（仍原样透传 body 与 200），
+            // 但这次失败不能静默——日志 + 统计各留一条，否则整条请求在统计里完全不存在。
+            // 统计必须带 error：usage 为空且 error 为 None 时 stats_sink 会短路，什么都不会落盘。
+            let snippet = String::from_utf8_lossy(&raw);
+            tracing::error!(
+                "[codex][passthrough] upstream returned {up_status} but response body is not JSON: \
+                 model={model} url={target} body={}",
+                clip(&snippet, 500)
+            );
+            st.stats.record(
+                svc,
+                &model,
+                &json!({}),
+                Some("upstream returned 200 with non-JSON body"),
+                stats_meta(req_start, None, 0),
+            );
         }
         tracing::info!("[passthrough] completed bytes={}", raw.len());
         return (
@@ -303,13 +322,16 @@ async fn pump_passthrough(
 ) -> PumpOutcome {
     let mut line_buf: Vec<u8> = Vec::new();
     let mut first_seen = false;
-    let mut forwarded = false;
+    // 空流判据：只有见过真实 `data:` 行才算有产出（空行与 `:` 注释行不算）。
+    // 与 direct / claude 收尾路径统一口径；只用「是否转发了任意行」会把
+    // 只发心跳注释的流误判成成功，且空 usage 会被 stats_sink 短路成零记录。
+    let mut saw_data = false;
     loop {
         let chunk = match next_chunk_bounded(&mut up, first_seen, STREAM_TIMEOUT).await {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
-                if !forwarded {
-                    // 200 + 零事件：上游没产出任何东西，不能当成功
+                if !saw_data {
+                    // 200 + 零数据行：上游没产出任何东西，不能当成功
                     let msg = "upstream returned 200 with empty stream".to_string();
                     tracing::error!("[codex][passthrough] {msg}");
                     send_openai_stream_error(tx, &msg).await;
@@ -328,7 +350,6 @@ async fn pump_passthrough(
         line_buf.extend_from_slice(&chunk);
         while let Some(line) = split_line(&mut line_buf) {
             // 逐行原样转发（含非 data 行），对齐 Python stream_write(resp, line)
-            forwarded = true;
             if !raw_line(tx, &line).await {
                 return PumpOutcome::ClientGone; // 客户端断连：静默退出，取消上游
             }
@@ -339,6 +360,7 @@ async fn pump_passthrough(
             if !line.starts_with("data:") {
                 continue;
             }
+            saw_data = true;
             if first_chunk_ts.is_none() {
                 *first_chunk_ts = Some(Instant::now());
             }
@@ -559,12 +581,20 @@ async fn pump_openai(
 ) -> PumpOutcome {
     let mut line_buf: Vec<u8> = Vec::new();
     let mut first_seen = false;
+    // Responses 转换路径的产出判据：翻译器是否真的产出过事件。这一路**故意比
+    // “见过 data: 行”更严**——放宽后，上游只发无效 data 行的流会走 tr.finish()
+    // 正常收尾，客户端由“错误帧”变成“静默成功”，属于客户端可见行为变化，故保持现状。
     let mut forwarded = false;
+    // Chat 直通路径的产出判据：只有见过真实 `data:` 行才算有产出，
+    // 与 passthrough / direct / claude 统一（空行与 `:` 注释行不算）。
+    let mut saw_data = false;
     loop {
         let chunk = match next_chunk_bounded(&mut up, first_seen, STREAM_TIMEOUT).await {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
-                if !forwarded {
+                // 各路径沿用各自判据，但“无产出”都必须进入错误收尾（错误帧 + 统计）
+                let produced = if is_responses { forwarded } else { saw_data };
+                if !produced {
                     // 200 + 零事件：上游什么都没产出
                     let msg = "upstream returned 200 with empty stream".to_string();
                     tracing::error!("[codex] {msg}");
@@ -605,13 +635,13 @@ async fn pump_openai(
             if !is_responses {
                 // Chat 直通：原样转发每行（含非 data 行，对齐 Python stream_write(resp, line)），
                 // 仅旁路抓 usage / finish_reason
-                forwarded = true;
                 if !raw_line(tx, line.as_bytes()).await {
                     return PumpOutcome::ClientGone;
                 }
                 if !line.starts_with("data:") {
                     continue;
                 }
+                saw_data = true;
                 if first_chunk_ts.is_none() {
                     *first_chunk_ts = Some(Instant::now());
                 }
@@ -782,6 +812,8 @@ pub async fn openai_non_stream(
             }
         }
     };
+    // 状态码先取出：`up` 随后按值交给 read_body_timed，非 JSON 日志要报真实上游状态码
+    let up_status = up.status();
     let raw = match read_body_timed(up).await {
         Ok(b) => b,
         Err(fail) => {
@@ -866,7 +898,21 @@ pub async fn openai_non_stream(
         }
         Err(e) => {
             if !is_responses {
-                // Chat 直通：任何解析异常都原样返回上游响应
+                // Chat 直通：任何解析异常都原样返回上游响应（客户端可见行为不变），
+                // 但必须留痕——日志 + 统计，且统计带 error，否则空 usage 会被 stats_sink 短路。
+                let snippet = String::from_utf8_lossy(&raw);
+                tracing::error!(
+                    "[codex] upstream returned {up_status} but response body is not JSON: \
+                     model={model} url={target} body={}",
+                    clip(&snippet, 500)
+                );
+                st.stats.record(
+                    svc,
+                    &model,
+                    &json!({}),
+                    Some("upstream returned 200 with non-JSON body"),
+                    stats_meta(req_start, None, 0),
+                );
                 return (
                     StatusCode::OK,
                     [(
@@ -905,7 +951,7 @@ mod tests {
     use o2a_config::{ClientKind, ModelsMap, OpenaiApi, PricingMode, ServiceKind, UpstreamApi};
 
     use crate::handlers::build_router;
-    use crate::proxy::StatsMeta;
+    use crate::proxy::{StatsMeta, StatsSink};
     use crate::state::ServiceState;
 
     use super::has_usage_tokens;
@@ -1001,13 +1047,13 @@ mod tests {
         }
     }
 
-    /// 起服务并打一次非流式请求，返回落到的统计记录。
-    async fn post_and_collect(
+    /// 起服务并打一次请求，返回 (状态码, 响应体字节, 落到的统计记录)。
+    async fn post_full(
         mut svc: o2a_config::Service,
         upstream_base: &str,
         inbound_path: &str,
         inbound_body: Value,
-    ) -> Vec<Captured> {
+    ) -> (u16, Vec<u8>, Vec<Captured>) {
         svc.account.openai_url = format!("{upstream_base}/v1/chat/completions");
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -1026,12 +1072,87 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status().as_u16(), 200);
-        let _ = resp.text().await;
+        let status = resp.status().as_u16();
+        let body = resp.bytes().await.unwrap().to_vec();
         // 统计 sink 为进程内捕获（同步 record），稍等只作缓冲余量
         tokio::time::sleep(Duration::from_millis(30)).await;
         let out = sink.0.lock().unwrap().clone();
-        out
+        (status, body, out)
+    }
+
+    /// 起服务并打一次请求，断言 200，返回落到的统计记录。
+    async fn post_and_collect(
+        svc: o2a_config::Service,
+        upstream_base: &str,
+        inbound_path: &str,
+        inbound_body: Value,
+    ) -> Vec<Captured> {
+        let (status, _body, recs) = post_full(svc, upstream_base, inbound_path, inbound_body).await;
+        assert_eq!(status, 200);
+        recs
+    }
+
+    /// 通用 mock 上游：注册好的 router 绑定随机端口。
+    async fn serve_router(router: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    /// mock 上游：任何路径都回固定的原始字节（用于 200 + 非 JSON 场景）。
+    async fn spawn_raw_upstream(content_type: &'static str, body: Vec<u8>) -> String {
+        let handler = move |_req: axum::extract::Request| {
+            let body = body.clone();
+            async move {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", content_type)
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }
+        };
+        serve_router(
+            axum::Router::new()
+                .route("/{*tail}", axum::routing::post(handler))
+                .with_state(()),
+        )
+        .await
+    }
+
+    /// mock 上游：按行下发 SSE（每行间隔 delay），发完即关闭连接。
+    async fn spawn_sse_upstream(lines: Vec<String>, delay: Duration) -> String {
+        let handler = move |_req: axum::extract::Request| {
+            let lines = lines.clone();
+            async move {
+                let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
+                tokio::spawn(async move {
+                    for line in lines {
+                        if tx.send(Ok(line.into_bytes())).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(delay).await;
+                    }
+                });
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from_stream(
+                        tokio_stream::wrappers::ReceiverStream::new(rx),
+                    ))
+                    .unwrap()
+            }
+        };
+        serve_router(
+            axum::Router::new()
+                .route("/{*tail}", axum::routing::post(handler))
+                .with_state(()),
+        )
+        .await
     }
 
     /// Chat 整包透传的非流式分支（api=openai-completions）。
@@ -1149,5 +1270,181 @@ mod tests {
                 assert!(recs.is_empty(), "全零/缺失 usage 不应产生记录: {recs:?}");
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // 200 + 非 JSON 留痕 / 空流判据统一
+    // -----------------------------------------------------------------------
+
+    /// 非流式「上游 200 + 非 JSON 体」：客户端可见行为不变（仍 200、body 逐字节原样），
+    /// 但两条此前静默透传的分支都必须留下恰好一条带 error 的统计。
+    /// （修复前该断言失败：两条分支都不调用 stats.record，记录数为 0。）
+    #[tokio::test]
+    async fn nonstream_non_json_body_is_reported_and_passed_through() {
+        let raw = b"<html><body>upstream gateway error</body></html>".to_vec();
+        // (分支说明, 服务 api, 入站路径, 入站 body)
+        let cases: Vec<(&str, OpenaiApi, &str, Value)> = vec![
+            (
+                "Chat 整包透传",
+                OpenaiApi::OpenaiCompletions,
+                "/chat/completions",
+                json!({"model": "x", "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "Responses 入的 Chat 直通",
+                OpenaiApi::OpenaiResponses,
+                "/v1/responses",
+                json!({"model": "x", "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+        ];
+        for (label, api, path, body) in cases {
+            let base = spawn_raw_upstream("text/html", raw.clone()).await;
+            let (status, resp_body, recs) = post_full(service(api), &base, path, body).await;
+            assert_eq!(status, 200, "{label}");
+            assert_eq!(resp_body, raw, "{label}: 必须原样透传上游 body");
+            assert_eq!(recs.len(), 1, "{label}: 必须留一条统计 {recs:?}");
+            assert_eq!(
+                recs[0].2.as_deref(),
+                Some("upstream returned 200 with non-JSON body"),
+                "{label}"
+            );
+            assert!(
+                recs[0].1.as_object().is_some_and(|m| m.is_empty()),
+                "{label}: usage 应为空对象"
+            );
+        }
+    }
+
+    /// 流式「上游 200 + 只有空行/注释行后关闭」：三条收尾路径都必须留一条记录。
+    /// 修复前 Chat 整包透传 / Chat 直通把「见过任意行」当有产出 → 正常收尾 + 空 usage
+    /// → stats_sink 短路 → 记录数为 0；统一为 data: 行判据后记录数为 1 且 error 非空。
+    #[tokio::test]
+    async fn stream_without_data_lines_records_error() {
+        let cases: Vec<(&str, OpenaiApi, &str, Value)> = vec![
+            (
+                "Chat 整包透传",
+                OpenaiApi::OpenaiCompletions,
+                "/chat/completions",
+                json!({"model": "x", "stream": true,
+                       "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "Responses 入的 Chat 直通",
+                OpenaiApi::OpenaiResponses,
+                "/v1/responses",
+                json!({"model": "x", "stream": true,
+                       "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "Responses 转换",
+                OpenaiApi::OpenaiResponses,
+                "/v1/responses",
+                json!({"model": "x", "stream": true, "input": "hi"}),
+            ),
+        ];
+        for (label, api, path, body) in cases {
+            let base = spawn_sse_upstream(
+                vec![": ping\n\n".to_string(), "\n".to_string()],
+                Duration::from_millis(5),
+            )
+            .await;
+            let (status, resp_body, recs) = post_full(service(api), &base, path, body).await;
+            assert_eq!(status, 200, "{label}");
+            assert_eq!(recs.len(), 1, "{label}: 空流必须留一条记录 {recs:?}");
+            assert!(
+                recs[0]
+                    .2
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("empty stream"),
+                "{label}: {recs:?}"
+            );
+            // 各路径沿用自己现有的错误收尾：OpenAI 形状错误帧仍然可见
+            let text = String::from_utf8_lossy(&resp_body);
+            assert!(text.contains("empty stream"), "{label}: {text}");
+        }
+    }
+
+    /// 对照组：正常 JSON 非流式与正常流式仍各自只记一条、error 为空、usage 不变
+    /// （证明本次修复没有引入多余记录或改写记录内容）。
+    #[tokio::test]
+    async fn normal_json_and_normal_stream_records_stay_unchanged() {
+        let base = spawn_json_upstream(chat_completion(Some(
+            json!({"prompt_tokens": 5, "completion_tokens": 2}),
+        )))
+        .await;
+        let (_, _, recs) = post_full(
+            service(OpenaiApi::OpenaiCompletions),
+            &base,
+            "/chat/completions",
+            json!({"model": "x", "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+        assert_eq!(recs.len(), 1, "正常非流式不应新增记录: {recs:?}");
+        assert!(recs[0].2.is_none());
+        assert_eq!(recs[0].1["output_tokens"], 2);
+
+        let lines = vec![
+            format!(
+                "data: {}\n\n",
+                json!({"choices": [{"delta": {"content": "hi"}, "finish_reason": null}]})
+            ),
+            format!(
+                "data: {}\n\n",
+                json!({"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": 3}})
+            ),
+            "data: [DONE]\n\n".to_string(),
+        ];
+        let base = spawn_sse_upstream(lines, Duration::from_millis(5)).await;
+        let (_, _, recs) = post_full(
+            service(OpenaiApi::OpenaiCompletions),
+            &base,
+            "/chat/completions",
+            json!({"model": "x", "stream": true,
+                   "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+        assert_eq!(recs.len(), 1, "正常流式不应新增记录: {recs:?}");
+        assert!(recs[0].2.is_none());
+        assert_eq!(recs[0].1["output_tokens"], 3);
+    }
+
+    /// 确认"空 usage 会被 stats_sink 短路"这一前提成立，从而证明本修复必须带 error：
+    /// 真实 sink 下「空 usage + 无 error」不落盘，「空 usage + error」落盘一条。
+    #[test]
+    fn stats_sink_persists_empty_usage_only_with_error() {
+        // CACHE_STATS_ENABLED 是进程级 env，m5 的 env 测试会并发改写，串行化
+        let _env = crate::m5_quota::tests::env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let sink = crate::stats_sink::O2aStatsSink {
+            registry: Arc::new(o2a_stats::StatsRegistry::new(
+                dir.path().to_path_buf(),
+                30,
+                None,
+            )),
+        };
+        let svc = service(OpenaiApi::OpenaiCompletions);
+
+        // 空 usage 且 error 为 None → 短路，什么都不写
+        sink.record(&svc, "m-main", &json!({}), None, StatsMeta::default());
+        // 空 usage 但带 error → 必须落盘（本次新增的三处记录正是这个形状）
+        sink.record(
+            &svc,
+            "m-main",
+            &json!({}),
+            Some("upstream returned 200 with non-JSON body"),
+            StatsMeta::default(),
+        );
+
+        let mut text = String::new();
+        for f in std::fs::read_dir(dir.path()).unwrap().flatten() {
+            text.push_str(&std::fs::read_to_string(f.path()).unwrap_or_default());
+        }
+        assert_eq!(
+            text.matches("upstream returned 200 with non-JSON body")
+                .count(),
+            1,
+            "空 usage 只有带 error 才落盘: {text}"
+        );
     }
 }

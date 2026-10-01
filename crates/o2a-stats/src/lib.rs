@@ -9,4 +9,4 @@ pub mod stats;
 pub use pyround::{py_round, thousands};
 pub use query::{get_account_summary, ServiceSummaryRef, StatsEnv};
 pub use registry::{is_cache_stats_enabled, StatsRegistry};
-pub use stats::{CacheStats, CacheStatsConfig, Usage};
+pub use stats::{CacheStats, CacheStatsConfig, ConsistencyReport, Usage};

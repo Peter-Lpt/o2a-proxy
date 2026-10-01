@@ -181,7 +181,12 @@
         <div v-if="isAllScope(selected) && breakdownRows.length" class="card svc-stats-card">
           <div class="fc-h">
             <span>{{ rangeLabel }}{{ accountMode ? "按账号" : "按服务" }}</span>
-            <span class="model-stats-total">共 {{ fmtNum(breakdownTotal) }} 次</span>
+            <span
+              class="model-stats-total"
+              :title="accountMode
+                ? '按参与账号合计（每个账号一行，记录只计一次）'
+                : '按服务合计（每条记录只计一次）；「聚合」行是这些行里经入口转发的那部分，不重复计入'"
+            >共 {{ fmtNum(breakdownTotal) }} 次</span>
           </div>
           <div class="model-stats-list">
             <!-- 聚合视图：聚合单位是账号，同一账号下的多个成员服务合并为一行 -->
@@ -197,7 +202,11 @@
               </div>
             </template>
             <template v-else>
-              <div v-if="entryStatRow" class="ms-row entry-row" :title="'聚合端口 · 只统计经入口转发的请求（via=entry）'">
+              <div
+                v-if="entryStatRow"
+                class="ms-row entry-row"
+                :title="'聚合端口：只统计经入口转发的请求。这些请求已分别计入下方成员服务行（各行的「其中经聚合」即此数），所以不重复计入合计'"
+              >
                 <span class="m svc">聚合<span class="svc-port">:{{ entryStatRow.port }}</span></span>
                 <span class="n">{{ fmtNum(entryStatRow.requests) }} 次</span>
                 <span class="n">{{ fmtNum(entryStatRow.errors) }} 错</span>
@@ -213,6 +222,12 @@
                 <span class="n" :title="`${fmtNum(s.requests)} 次请求`">{{ fmtNum(s.requests) }} 次</span>
                 <span class="n" :title="`错误 ${fmtNum(s.errors)} 次`">{{ fmtNum(s.errors) }} 错</span>
                 <span class="n" :title="`${fmtNum(s.input + s.read + s.output)} tok（输入+缓存读+输出）`">{{ fmtNum(s.input + s.read + s.output) }} tok</span>
+                <span class="n meta-sm" :title="`命中率 ${fmtPct(s.hitRate)}`">命中 {{ fmtPct(s.hitRate) }}</span>
+                <span
+                  v-if="Number(s.entryRequests) > 0"
+                  class="n meta-sm"
+                  :title="`该行 ${fmtNum(s.requests)} 次里有 ${fmtNum(s.entryRequests)} 次经聚合入口转发（已计入本行，也计入上方「聚合」行）`"
+                >其中经聚合 {{ fmtNum(s.entryRequests) }}</span>
                 <span v-if="s.avgDurationMs" class="n meta-sm" :title="`平均耗时 ${fmtMs(s.avgDurationMs)}`">{{ fmtMs(s.avgDurationMs) }}</span>
                 <span v-if="showCost" class="c" :title="`费用 ¥${fmtCost(s.cost)}`">¥{{ fmtCost(s.cost) }}</span>
               </div>

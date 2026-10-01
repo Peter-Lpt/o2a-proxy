@@ -50,7 +50,10 @@ pub fn check(st: &ServiceState, headers: &HeaderMap, path: &str) -> bool {
 }
 
 /// 常量时间字符串比较：提前返回会把 token 前缀泄露给本机监听者，改成逐字节累积差异。
-fn constant_time_eq(a: &str, b: &str) -> bool {
+///
+/// `pub(crate)`：统一入口的 token 集合有多条候选，逐条比较也必须走同一口径
+/// （见 `entry::token_matches`），否则入口侧又会退化成短路比较。
+pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     if a.len() != b.len() {
         return false;

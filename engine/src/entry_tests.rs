@@ -1398,8 +1398,11 @@ fn whitelist_narrows_candidates_in_config_order() {
     assert!(msg.contains("entry whitelist"), "{msg}");
 }
 
-/// entry.models 是入口层的权威声明：条目原样列出（不要求服务已发布），
+/// entry.models 是入口层的权威声明：能解析的条目按配置顺序列出（不要求服务已发布），
 /// 没发布的名字按账号归属兜底；多账号都能兜底时要求改用 账号名/模型名 声明。
+///
+/// 修正点：`ghost-model` 这种「裸名 + 多账号可兜底」的条目在名字解析阶段必然 400，
+/// 按 `/v1/models` 只列能调通名字的原则剔除（旧断言把「列一个调不通的名字」固化了）。
 #[test]
 fn whitelist_advertises_entries_verbatim_and_routes_by_account() {
     let es = entry_state_cfg(
@@ -1408,17 +1411,20 @@ fn whitelist_advertises_entries_verbatim_and_routes_by_account() {
     );
     assert_eq!(
         es.candidates,
-        vec![
-            "ghost-model".to_string(),
-            "wb/other-model".to_string(),
-            "qwen3.8-flash".to_string()
-        ],
-        "条目原样列出，顺序即 /v1/models 顺序"
+        vec!["wb/other-model".to_string(), "qwen3.8-flash".to_string()],
+        "能解析的条目按配置顺序列出；不可解析的裸名条目被剔除"
     );
-    // 两个账号都有非钉选服务 → 裸名归属有歧义，不猜
-    let (_, msg) = resolve_err(&es, "ghost-model");
+    assert!(
+        !es.candidates.contains(&"ghost-model".to_string()),
+        "调不通的名字不得出现在 /v1/models：{:?}",
+        es.candidates
+    );
+    // 两个账号都有非钉选服务 → 裸名归属有歧义，不猜；错误给配置侧指引
+    let (status, msg) = resolve_err(&es, "ghost-model");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(msg.contains("not published by any service"), "{msg}");
     assert!(msg.contains("oc-go/ghost-model"), "{msg}");
+    assert!(msg.contains("entry.models"), "{msg}");
     // 按账号前缀声明就能落到该账号的兜底服务
     let (i, ext) = resolve_ok(&es, "wb/other-model");
     assert_eq!((i, ext), (1, Some("other-model".to_string())));
@@ -1493,7 +1499,7 @@ fn whitelist_selects_one_owner_of_an_ambiguous_name() {
     assert!(msg.contains("entry whitelist"), "{msg}");
 }
 
-/// 钉选服务的白名单条目 = 服务显示名。
+/// 钉选服务的白名单条目 = 服务显示名（历史写法：服务 id 也认）。
 #[test]
 fn whitelist_entry_for_a_pinned_service_is_its_display_name() {
     let es = entry_state_cfg(sample_services(), cfg_models(&["step"]));
@@ -1501,6 +1507,295 @@ fn whitelist_entry_for_a_pinned_service_is_its_display_name() {
     assert_eq!((i, ext), (2, None::<String>));
     let (_, msg) = resolve_err(&es, "qwen3.8-flash");
     assert!(msg.contains("entry whitelist"), "{msg}");
+    // 服务 id 同样放行（白名单条目为服务名或服务 id）
+    let es = entry_state_cfg(sample_services(), cfg_models(&["svc-c"]));
+    let (i, ext) = resolve_ok(&es, "svc-c");
+    assert_eq!((i, ext), (2, None::<String>));
+    resolve_ok(&es, "step");
+}
+
+/// 条目写 `账号名/模型名`（该名字只有这一个账号提供）：带前缀与**裸名**调用算同一条目。
+#[test]
+fn whitelist_account_prefixed_entry_allows_bare_call_of_same_target() {
+    let es = entry_state_cfg(sample_services(), cfg_models(&["wb/claude-sonnet-4"]));
+    let (i, ext) = resolve_ok(&es, "wb/claude-sonnet-4");
+    assert_eq!((i, ext), (1, Some("claude-sonnet-4".to_string())));
+    // 裸名调用解析目标同为账号 wb → 放行（旧实现只认原始串，这里会 400）
+    let (i, ext) = resolve_ok(&es, "claude-sonnet-4");
+    assert_eq!((i, ext), (1, Some("claude-sonnet-4".to_string())));
+    // 同一目标的条目只列一次，且能解析
+    assert_eq!(
+        es.candidates,
+        vec!["wb/claude-sonnet-4".to_string()],
+        "标题写法的白名单条目按原样列出"
+    );
+    // 条目用的是账号 id 也认
+    let es = entry_state_cfg(
+        sample_services(),
+        cfg_models(&["acc-svc-b/claude-sonnet-4"]),
+    );
+    resolve_ok(&es, "acc-svc-b/claude-sonnet-4");
+    resolve_ok(&es, "claude-sonnet-4");
+}
+
+/// 条目写 `账号名/未发布模型名`：带前缀条目已经把提供方定下来了，
+/// 所以裸名调用也按该账号兜底（不再因为「裸名 + 多账号可兜底」报歧义）。
+#[test]
+fn whitelist_prefixed_entry_for_unpublished_name_owns_the_bare_name() {
+    let es = entry_state_cfg(sample_services(), cfg_models(&["wb/brand-new"]));
+    let (i, ext) = resolve_ok(&es, "wb/brand-new");
+    assert_eq!((i, ext), (1, Some("brand-new".to_string())));
+    assert!(is_passthrough(&es, "wb/brand-new"));
+    let (i, ext) = resolve_ok(&es, "brand-new");
+    assert_eq!((i, ext), (1, Some("brand-new".to_string())));
+    assert!(is_passthrough(&es, "brand-new"));
+}
+
+/// 条目写 `服务名/模型名`：放行该服务承载的那个目标（含裸名调用）。
+#[test]
+fn whitelist_service_prefixed_entry_allows_the_carried_target() {
+    let es = entry_state_cfg(sample_services(), cfg_models(&["oc-go/qwen3.8-flash"]));
+    let (i, ext) = resolve_ok(&es, "oc-go/qwen3.8-flash");
+    assert_eq!((i, ext), (0, Some("qwen3.8-flash".to_string())));
+    let (i, ext) = resolve_ok(&es, "qwen3.8-flash");
+    assert_eq!((i, ext), (0, Some("qwen3.8-flash".to_string())));
+    // 别的账号的模型仍被拒
+    let (_, msg) = resolve_err(&es, "wb/claude-sonnet-4");
+    assert!(msg.contains("entry whitelist"), "{msg}");
+}
+
+/// 条目与请求归一成 `(账号, 对外名)` 比较，不再有「原始串相等」这条子句：
+/// `aliyun/m` 的前缀同时是某账号显示名与**另一账号的服务名**时，条目按账号归一
+/// （entry.models 的主用法）；请求 `aliyun/m` 被服务前缀优先解析到那个服务 ——
+/// 两者目标不同，必须拒绝，不得因为请求串恰好等于条目而放行别账号。
+#[test]
+fn whitelist_entry_does_not_leak_to_other_account_by_raw_string() {
+    let es = entry_state_cfg(
+        vec![
+            // 账号 aliyun 的模型 m
+            acct(
+                svc("svc-a1", "one", "a-main", false, vec!["m"], vec![]),
+                "acc-a",
+                "aliyun",
+            ),
+            // 账号 wb 有个**服务**也叫 aliyun，同样发布 m
+            acct(
+                svc("svc-b", "aliyun", "b-main", false, vec!["m"], vec![]),
+                "acc-b",
+                "wb",
+            ),
+        ],
+        cfg_models(&["aliyun/m"]),
+    );
+    let (status, msg) = resolve_err(&es, "aliyun/m");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(msg.contains("entry whitelist"), "{msg}");
+    // 该条目调不通（请求永远走服务前缀 → wb）→ 从 /v1/models 剔除并 warn
+    assert!(
+        !es.candidates.contains(&"aliyun/m".to_string()),
+        "{:?}",
+        es.candidates
+    );
+}
+
+/// 核心不变式：`/v1/models` 返回的每个名字，名字解析都不返回 400。
+#[test]
+fn every_advertised_name_resolves() {
+    let cases: Vec<(&str, EntryState)> = vec![
+        ("默认全集", entry_state(sample_services())),
+        (
+            "白名单（含不可解析条目）",
+            entry_state_cfg(
+                sample_services(),
+                cfg_models(&[
+                    "claude-sonnet-4",
+                    "qwen3.8-flash",
+                    "ghost-model",
+                    "step",
+                    "oc-go",
+                ]),
+            ),
+        ),
+        (
+            "providers 收窄",
+            entry_state_with(
+                sample_services(),
+                &[("deepseek-v4.1-flash".to_string(), "svc-a".to_string())],
+                "",
+            ),
+        ),
+        (
+            "重复服务名",
+            entry_state(vec![
+                svc("svc-a", "dup", "m1", true, vec![], vec![]),
+                svc("svc-b", "dup", "m2", true, vec![], vec![]),
+            ]),
+        ),
+    ];
+    for (label, es) in cases {
+        for c in &es.candidates {
+            assert!(
+                crate::entry::resolve(&es, c).is_ok(),
+                "{label}: 候选 '{c}' 解析失败（/v1/models 不得挂调不通的名字）"
+            );
+        }
+    }
+    // 重复服务名不能唯一定位 → 不列入
+    let dup = entry_state(vec![
+        svc("svc-a", "dup", "m1", true, vec![], vec![]),
+        svc("svc-b", "dup", "m2", true, vec![], vec![]),
+    ]);
+    assert!(
+        !dup.candidates.contains(&"dup".to_string()),
+        "{:?}",
+        dup.candidates
+    );
+}
+
+/// entry.models 为空时，主模型也要出现在 /v1/models 并能解析
+/// （未发布的按账号归属兜底到该账号的转发服务）。
+#[test]
+fn primary_model_listed_and_resolvable_without_whitelist() {
+    let one = vec![acct(
+        svc("svc-a", "one", "m-a", false, vec!["m-a"], vec![]),
+        "acc-1",
+        "solo",
+    )];
+    let cfg = EntrySettings {
+        model: "brand-new-main".to_string(),
+        ..Default::default()
+    };
+    let es = entry_state_cfg(one, cfg);
+    assert!(
+        es.candidates.contains(&"brand-new-main".to_string()),
+        "{:?}",
+        es.candidates
+    );
+    let (i, ext) = resolve_ok(&es, "brand-new-main");
+    assert_eq!((i, ext), (0, Some("brand-new-main".to_string())));
+    assert!(is_passthrough(&es, "brand-new-main"));
+}
+
+/// 多账号可兜底 + override_model=true：主模型裸名解析不了 → 错误只给配置侧指引
+/// （客户端模型名被忽略，改请求没用），/v1/models 不挂调不通的裸名，改列账号前缀写法。
+#[test]
+fn ambiguous_primary_model_guides_config_in_override_mode() {
+    let cfg = EntrySettings {
+        model: "brand-new".to_string(),
+        override_model: true,
+        ..Default::default()
+    };
+    let es = entry_state_cfg(sample_services(), cfg);
+    let (status, msg) = resolve_err(&es, "brand-new");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(msg.contains("entry.override_model=true"), "{msg}");
+    assert!(msg.contains("entry.models"), "{msg}");
+    assert!(msg.contains("oc-go/brand-new"), "{msg}");
+    assert!(
+        !es.candidates.contains(&"brand-new".to_string()),
+        "{:?}",
+        es.candidates
+    );
+    assert!(
+        es.candidates.contains(&"oc-go/brand-new".to_string()),
+        "主模型要以可解析的账号前缀形式出现：{:?}",
+        es.candidates
+    );
+    assert!(
+        es.candidates.contains(&"wb/brand-new".to_string()),
+        "{:?}",
+        es.candidates
+    );
+}
+
+/// override_model=true 且 entry.models 指定了提供方：主模型按该条目路由，
+/// 客户端发什么都不影响（不再出现「配置看起来正常但每个请求 400」）。
+#[tokio::test]
+async fn e2e_override_model_uses_declared_provider_for_unpublished_primary() {
+    let cfg = EntrySettings {
+        model: "brand-new".to_string(),
+        override_model: true,
+        models: vec!["wb/brand-new".to_string()],
+        ..Default::default()
+    };
+    let (port, caps) = spawn_entry_cfg(sample_services(), cfg).await;
+    let resp = post_entry(port, "/v1/messages", &anthropic_post("whatever"), None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(last_model(&caps[1]), "brand-new");
+    assert!(caps[0].lock().unwrap().is_empty(), "oc-go 不应收到请求");
+}
+
+/// 多 token 集合：任一命中即放行，都不命中 401；长度不同的 token 不 panic。
+#[test]
+fn token_set_allows_any_match_and_is_length_safe() {
+    let mut services = sample_services();
+    services[0].auth_token = "tk-alpha".to_string();
+    services[1].auth_token = "tk-beta".to_string();
+    let es = entry_state(services);
+    assert_eq!(es.token_set.len(), 2);
+    assert!(crate::entry::token_matches(&es.token_set, "tk-alpha"));
+    assert!(crate::entry::token_matches(&es.token_set, "tk-beta"));
+    assert!(!crate::entry::token_matches(&es.token_set, "tk-gamma"));
+    // 长度不同（含空串）不 panic，直接不匹配
+    assert!(!crate::entry::token_matches(&es.token_set, ""));
+    assert!(!crate::entry::token_matches(&es.token_set, "x"));
+    assert!(!crate::entry::token_matches(
+        &es.token_set,
+        "tk-alpha-longer"
+    ));
+}
+
+/// 多 token 集合的入口级鉴权：任意服务 token 都能过，陌生 token 401。
+#[tokio::test]
+async fn e2e_any_service_token_is_accepted() {
+    let mut services = sample_services();
+    services[0].auth_token = "tk-a".to_string();
+    services[1].auth_token = "tk-b".to_string();
+    // svc-c 未配置 token；集合非空时仍要求命中集合里的任一 token
+    let (port, _caps) = spawn_entry(services).await;
+    for tk in ["tk-a", "tk-b"] {
+        let resp = post_entry(port, "/v1/messages", &anthropic_post("step"), Some(tk)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "token {tk} 应放行");
+    }
+    let resp = post_entry(port, "/v1/messages", &anthropic_post("step"), Some("tk-c")).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let resp = post_entry(port, "/v1/messages", &anthropic_post("step"), None).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "缺凭证也要 401");
+}
+
+/// 明确不支持的上游端点：404 + JSON 错误体，且**不转发**到任何上游。
+#[tokio::test]
+async fn e2e_unsupported_endpoint_is_404_without_forwarding() {
+    let (port, caps) = spawn_entry_cfg(sample_services(), cfg_models(&["qwen3.8-flash"])).await;
+    for path in [
+        "/v1/embeddings",
+        "/v1/audio/transcriptions",
+        "/v1/images/generations",
+        "/v1/files",
+        "/v1/batches",
+        "/v1/moderations",
+    ] {
+        let resp = post_entry(port, path, &anthropic_post("qwen3.8-flash"), None).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+        let body: Value = resp.json().await.unwrap();
+        let msg = body
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(msg.contains("not supported"), "{path}: {body}");
+    }
+    for c in &caps {
+        assert!(c.lock().unwrap().is_empty(), "不支持的端点不得转发到上游");
+    }
+}
+
+/// 其它未知路径保持兼容：仍按请求体形状判定并转发（只是多一条 warn）。
+#[tokio::test]
+async fn e2e_unknown_custom_path_keeps_body_shape_compat() {
+    let (port, caps) = spawn_entry_cfg(sample_services(), cfg_models(&["qwen3.8-flash"])).await;
+    let resp = post_entry(port, "/custom", &anthropic_post("qwen3.8-flash"), None).await;
+    assert_eq!(resp.status(), StatusCode::OK, "自定义端点不应被 404 拦掉");
+    assert_eq!(last_model(&caps[0]), "qwen3.8-flash");
 }
 
 #[tokio::test]
@@ -1525,9 +1820,48 @@ async fn e2e_models_listing_follows_the_whitelist() {
         .collect();
     assert_eq!(
         ids,
-        vec!["claude-sonnet-4", "qwen3.8-flash", "ghost-model"],
-        "entry.models 原样列出（含尚未被任何服务发布的声明）"
+        vec!["claude-sonnet-4", "qwen3.8-flash"],
+        "能解析的条目按配置顺序列出；裸名 + 多账号可兜底的 ghost-model 被剔除"
     );
+}
+
+/// HTTP 层不变式：/v1/models 返回的每个名字都能真正调用（不返回 400）。
+#[tokio::test]
+async fn e2e_every_advertised_model_can_be_called() {
+    let (port, _) = spawn_entry_cfg(
+        sample_services(),
+        cfg_models(&[
+            "claude-sonnet-4",
+            "qwen3.8-flash",
+            "ghost-model",
+            "step",
+            "oc-go",
+        ]),
+    )
+    .await;
+    let body: Value = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{port}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ids: Vec<String> = body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["id"].as_str().map(String::from))
+        .collect();
+    assert!(!ids.is_empty(), "{body}");
+    for id in &ids {
+        let resp = post_entry(port, "/v1/messages", &anthropic_post(id), None).await;
+        assert_ne!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "列出的 '{id}' 必须能调用"
+        );
+    }
 }
 
 /// 白名单声明的名字不在任何服务白名单里：按账号归属透传，并跳过服务层白名单
@@ -1786,7 +2120,8 @@ fn whitelist_gates_upstream_names_by_target() {
     assert!(msg.contains("entry whitelist"), "{msg}");
 }
 
-/// providers 收窄后，未被选中的账号仍可按 账号名/模型名 调用（收窄前该路径会 panic）。
+/// providers 收窄只影响**裸名**归属：未被选中的账号仍可按 账号名/模型名 调到自己的
+/// 发布服务（Named，走服务自身别名链），而不是退化到该账号的兜底服务（旧行为）。
 #[test]
 fn provider_narrowed_account_prefix_still_resolves() {
     let cross = vec![
@@ -1806,7 +2141,60 @@ fn provider_narrowed_account_prefix_still_resolves() {
     assert_eq!(i, 0, "裸名归指定提供方");
     let (i, ext) = resolve_ok(&es, "wb/m");
     assert_eq!((i, ext.as_deref()), (1, Some("m")));
-    assert!(is_passthrough(&es, "wb/m"), "收窄后按账号前缀兜底转发");
+    assert!(
+        !is_passthrough(&es, "wb/m"),
+        "账号前缀要落到真正发布该名字的服务（收窄不得裁剪别的账号的裸名表）"
+    );
+}
+
+/// providers 收窄不裁剪其它账号的裸名表：账号前缀仍定位到**真正发布者**，
+/// 服务层别名链（models_map）随之生效，不会退化成兜底服务。
+#[test]
+fn provider_narrowing_keeps_real_publisher_for_prefixed_calls() {
+    let es = entry_state_with(
+        vec![
+            acct(
+                svc("svc-a1", "one", "a-main", false, vec!["m"], vec![]),
+                "acc-1",
+                "aliyun",
+            ),
+            // 账号 wb 的第一个非钉选服务不发布 m（它是兜底目标）
+            acct(
+                svc(
+                    "svc-w1",
+                    "wb-first",
+                    "w1-main",
+                    false,
+                    vec!["other"],
+                    vec![],
+                ),
+                "acc-2",
+                "wb",
+            ),
+            // 真正发布 m 的是第二个服务，并带别名链
+            acct(
+                svc(
+                    "svc-w2",
+                    "wb-holder",
+                    "w2-main",
+                    false,
+                    vec!["m"],
+                    vec![("m", "real-m")],
+                ),
+                "acc-2",
+                "wb",
+            ),
+        ],
+        &[("m".to_string(), "aliyun".to_string())],
+        "",
+    );
+    let (i, ext) = resolve_ok(&es, "wb/m");
+    assert_eq!(i, 2, "账号前缀必须落到真正发布 m 的服务（wb-holder）");
+    assert_eq!(ext.as_deref(), Some("m"));
+    assert!(
+        !is_passthrough(&es, "wb/m"),
+        "不是兜底转发，服务层 models_map 别名链照常生效"
+    );
 }
 
 /// 账号直达服务的计价与协议：额度型 quota_source → 订阅不记价；auto → token 计价。
