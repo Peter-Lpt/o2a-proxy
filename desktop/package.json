@@ -9,7 +9,7 @@
     "dev:tauri": "tauri dev",
     "dev:dual": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-dual.ps1",
     "build": "vue-tsc --noEmit && vite build",
-    "test:units": "node src/stores/quotaScope.test.ts && node src/stores/accountDefaults.test.ts",
+    "test:units": "node src/stores/quotaScope.test.ts && node src/stores/accountDefaults.test.ts && node src/stores/entryShape.test.ts",
     "preview": "vite preview",
     "tauri": "tauri"
   },

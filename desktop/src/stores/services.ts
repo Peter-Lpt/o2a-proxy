@@ -7,6 +7,14 @@
  */
 import { computed, reactive, ref, watch } from "vue";
 import { cfg, status, selected, selectedSvc, page, isSvcEnabled, ALL } from "./config";
+import {
+  ENTRY_SERVICE_ID_FALLBACK,
+  ensureEntryMirror,
+  entryDisplayNameOf,
+  entryServiceIdOf,
+  findEntryService,
+  listableServices,
+} from "./entryShape";
 import { range } from "./stats";
 import { api } from "../api";
 import { showToast } from "./ui";
@@ -15,12 +23,7 @@ import { cacheKey, modelCache, performFetchModels } from "../composables/useMode
 // ---------- 列表与运行态 ----------
 
 export const serviceList = computed(() =>
-  (cfg.services || []).filter(
-    (s: any) =>
-      // 显式声明的入口服务由顶部「聚合」标签代表，不在普通服务列表里再出现一次
-      (String(s.kind || "").trim() !== "entry" || s === selectedSvc.value) &&
-      (s.comment || s === selectedSvc.value)
-  )
+  listableServices(cfg.services as any[], selectedSvc.value)
 );
 
 export const runningMap = computed<Record<string, boolean>>(() => {
@@ -272,47 +275,16 @@ export const floatService = computed(() =>
  * 才补字段导致「未保存改动」误报。
  */
 export function ensureEntryCfg(c: any) {
-  // 磁盘上聚合已经是 services[] 里的一条服务（保存时会折进去），配置页仍然编辑一份
-  // `entry` 镜像：读取时从入口服务派生，保存时再同步回服务。这样表单绑定不用改，
-  // 而磁盘只有一种形状。
-  const explicit = (c.services || []).find(
-    (s: any) => String(s.kind || "").trim() === "entry"
-  );
-  if ((!c.entry || typeof c.entry !== "object") && explicit) {
-    c.entry = {
-      enabled: typeof explicit.enabled === "boolean" ? explicit.enabled : false,
-      listen: typeof explicit.autostart === "boolean" ? explicit.autostart : true,
-      port: Number(explicit.listen_address) > 0 ? Number(explicit.listen_address) : 11010,
-      auth_token: typeof explicit.auth_token === "string" ? explicit.auth_token : "",
-      accounts: Array.isArray(explicit.members) ? explicit.members.slice() : [],
-      models: Array.isArray(explicit.models) ? explicit.models.slice() : [],
-      model: typeof explicit.model === "string" ? explicit.model : "",
-      override_model:
-        typeof explicit.override_model === "boolean" ? explicit.override_model : false,
-      providers:
-        explicit.providers && typeof explicit.providers === "object"
-          ? { ...explicit.providers }
-          : {},
-    };
-  }
-  if (!c.entry || typeof c.entry !== "object") c.entry = {};
-  const e = c.entry;
-  if (typeof e.enabled !== "boolean") e.enabled = false;
-  if (!Number.isFinite(e.port) || Number(e.port) <= 0) e.port = 11010;
-  if (typeof e.auth_token !== "string") e.auth_token = "";
-  if (typeof e.listen !== "boolean") e.listen = true; // 缺省 = 启用即自动监听
-  if (!e.providers || typeof e.providers !== "object") e.providers = {};
-  if (!Array.isArray(e.accounts)) e.accounts = []; // 参与账号（id）；空 = 全部
-  if (!Array.isArray(e.models)) e.models = []; // 模型白名单（对外名）；空 = 不限制
-  if (typeof e.model !== "string") e.model = "";
-  if (typeof e.override_model !== "boolean") e.override_model = false;
+  // 规则本身在 stores/entryShape.ts（纯函数、有 Node 单测）：磁盘上聚合已经是
+  // services[] 里的一条服务，配置页仍编辑一份 `entry` 镜像（读入时从服务派生、
+  // 保存时折回服务），这样表单绑定不用改，而磁盘只有一种形状。
+  ensureEntryMirror(c);
 }
 
 /** services[] 里显式声明的入口服务（新写法）；没有则聚合只存在于顶层 entry 块。 */
-export const entryExplicitService = computed<any | null>(() => {
-  const list = (cfg.services || []) as any[];
-  return list.find((s: any) => String(s.kind || "").trim() === "entry") || null;
-});
+export const entryExplicitService = computed<any | null>(() =>
+  findEntryService(cfg.services as any[])
+);
 
 /**
  * 聚合的配置镜像：**可写**的真实对象（表单直接 v-model 到它）。
@@ -327,11 +299,8 @@ export const entryCfg = computed<any>(() => {
 });
 
 /** 聚合的显示名：优先磁盘上的入口服务 comment，其次镜像，最后默认「聚合」。 */
-export const entryDisplayName = computed(
-  () =>
-    String(entryExplicitService.value?.comment || "").trim() ||
-    String(cfg.entry?.comment || "").trim() ||
-    "聚合"
+export const entryDisplayName = computed(() =>
+  entryDisplayNameOf(cfg.services as any[], cfg.entry)
 );
 
 export const entryRunning = computed(() => !!status.entry?.running);
@@ -340,14 +309,10 @@ export const entryPortLive = computed(() => Number(status.entry?.port) || Number
 
 /** 入口服务的稳定 id：services[] 里显式声明的入口优先，否则为加载期编译出的固定 id。
  *  统计、实时、日历按它查询入口实体，与普通服务同一套取数路径。 */
-export const ENTRY_SERVICE_ID_FALLBACK = "svc-entry";
-export const entryServiceId = computed(() => {
-  const explicit = (cfg.services || []).find(
-    (s: any) => String(s.kind || "").trim() === "entry"
-  );
-  const id = String(explicit?.id || "").trim();
-  return id || ENTRY_SERVICE_ID_FALLBACK;
-});
+export { ENTRY_SERVICE_ID_FALLBACK };
+export const entryServiceId = computed(() =>
+  entryServiceIdOf(cfg.services as any[], cfg.entry)
+);
 
 /** 非钉选服务的对外名集合（models 白名单 ∪ 别名键 ∪ 主模型）。 */
 function svcExternalNames(s: any): string[] {
