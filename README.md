@@ -313,8 +313,29 @@ o2a-engine                      # 读 /etc/o2a-proxy/config.json
 但桌面端保存时会把它折进 `services[]` 并删掉块本身 —— 磁盘上只保留一种形状。
 「聚合」页编辑的就是这条服务（面板内部维护一份镜像，读入时从服务派生、保存时同步回服务）。
 
-> 升级提示：旧引擎不认 `services[]` 里的 `kind: "entry"`，因此**面板与引擎要同版本升级**；
-> 升级后用面板保存一次配置即完成形状收口（无需手工改 `config.json`）。
+#### 从旧构建升级
+
+旧引擎不认 `services[]` 里的 `kind: "entry"`，所以**面板与引擎要同版本升级**。步骤：
+
+1. **退出面板**（它会带走自己托管的引擎子进程），确认端口已释放。
+2. **同时替换面板与引擎**为同一版本。
+3. **打开面板并保存一次配置**：聚合会被折进 `services[]` 并删除顶层 `entry` 块，
+   磁盘上只剩一种形状。保存前会校验 `config.json` / `auth.json` / `service_ids.json` 能否解析，
+   任一份损坏就**拒绝保存**并提示恢复路径（不会写出半截配置）。
+4. **批处理旧统计**（旧记录可能带 `via` 等旁挂字段、或缺少 `no_cost` 快照）：
+
+   ```bash
+   # 先预览（默认 dry-run，不改任何文件）
+   python3 scripts/migrate_stats_records.py --stats-dir data/cache_stats --config config.json
+   # 确认条数无误后落盘；逐文件备份为 *.bak-migrate
+   python3 scripts/migrate_stats_records.py --stats-dir data/cache_stats --config config.json --apply
+   ```
+
+   脚本是幂等的：中途若又跑了旧引擎（它仍会按旧形态写记录），重跑一次即可兜住。
+
+5. **回滚**：`*.bak-migrate` 是旧统计的原文件副本；配置的 `*.bak` 是上一次保存的内容
+   （两者都由保存/迁移时自动留下）。只有在确实要让面板重新生成服务 id 时才删除
+   `service_ids.json` —— 代价是历史统计的 id 归属丢失，不可逆。
 
 **升级旧统计**：旧记录可能带 `via` 等旁挂字段、也可能缺 `no_cost` 快照，用
 `scripts/migrate_stats_records.py` 一次批处理即可（默认 dry-run，`--apply` 落盘且逐文件备份为

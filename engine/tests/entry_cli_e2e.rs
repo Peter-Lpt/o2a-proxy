@@ -956,3 +956,72 @@ fn entry_exposes_stats_across_accounts() {
         assert_eq!(one["account"], acc, "{one}");
     }
 }
+
+/// 账号级 `thinking_mode` 是真实载体：声明 passthrough 时客户端带来的思考参数要原样
+/// 传到上游；不声明时同一请求不带该字段（两者行为必须看得出差别）。
+#[test]
+fn account_thinking_mode_passthrough_reaches_upstream() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    // 三种声明：passthrough（原样到上游）/ none（不带思考参数）/ 不声明
+    let mut seen_thinking: Vec<serde_json::Value> = Vec::new();
+    for declared in ["passthrough", "none", ""] {
+        let mock = rt.block_on(spawn_mock(&["m1"]));
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let port = free_port();
+        let extra = if declared.is_empty() {
+            json!({})
+        } else {
+            json!({"thinking_mode": declared})
+        };
+        let mut pinned = service("svc-pin", free_port(), &["m1"]);
+        pinned["override_model"] = json!(true);
+        write_config(
+            &dir,
+            port,
+            vec![account(&mock.base, extra)],
+            vec![pinned],
+            json!({}),
+        );
+        let engine = spawn_engine(&dir, port);
+
+        let (code, body) = http_post(
+            &rt,
+            &format!("{}/v1/messages", engine.base()),
+            &engine.token,
+            &json!({
+                "model": "m1",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": false,
+                "thinking": {"type": "enabled", "budget_tokens": 2048},
+            }),
+        );
+        assert_eq!(code, 200, "declared={declared}: {body}");
+        let hits = mock.hits.lock().unwrap().clone();
+        assert_eq!(hits.len(), 1, "declared={declared}: {hits:?}");
+        seen_thinking.push(hits[0].1.get("thinking").cloned().unwrap_or(json!(null)));
+    }
+    // 声明 passthrough：思考参数原样到上游
+    assert_eq!(
+        seen_thinking[0]["type"], "enabled",
+        "声明 passthrough 时上游应收到 thinking: {:?}",
+        seen_thinking[0]
+    );
+    assert_eq!(
+        seen_thinking[0]["budget_tokens"], 2048,
+        "{:?}",
+        seen_thinking[0]
+    );
+    // 声明 none：客户端带了思考也不能往上送（有些上游对未知字段直接 400）
+    assert!(
+        seen_thinking[1].is_null(),
+        "声明 none 时上游不该出现 thinking 字段: {:?}",
+        seen_thinking[1]
+    );
+    // 对照组（不声明）：同样不带，说明这个开关真的在起作用而不是恒透传
+    assert!(
+        seen_thinking[2].is_null(),
+        "没声明时上游不该出现 thinking 字段: {:?}",
+        seen_thinking[2]
+    );
+}
