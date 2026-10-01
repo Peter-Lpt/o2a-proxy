@@ -1,0 +1,639 @@
+//! 引擎二进制的端到端契约测试（收编此前的脚本验证）。
+//!
+//! 覆盖此前只能在仓库外手工跑的场景：
+//! - 以 `--service <入口 id>` 启动入口，/health 与 /status 上报运行事实
+//! - 一条真实请求落盘后的记录形态（入口维度、账号快照、转发单元种类）
+//! - 热重载按服务 diff 生效：白名单更新 + 端口真正换绑
+//! - 不支持的端点直接 404 且不转发；自定义路径保留按请求体形状的兼容行为
+//! - 账号级转发默认值（max_tokens / context_1m）作用在账号直达转发上
+//! - SIGTERM 优雅关闭并释放端口
+//!
+//! 每个用例自带临时配置、临时统计目录与假上游，端口动态选取，互不干扰。
+
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+// ---------------------------------------------------------------------------
+// 假上游
+// ---------------------------------------------------------------------------
+
+/// 假上游：记录收到的请求（路径 + 请求体），`GET /models` 回模型列表，
+/// 其它路径回一条带 usage 的 chat completion。
+struct MockUpstream {
+    base: String,
+    hits: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+async fn spawn_mock(models: &[&str]) -> MockUpstream {
+    use axum::body::Bytes;
+    use axum::extract::State;
+    use axum::routing::any;
+    use axum::Router;
+
+    /// (收到的请求, 上游模型列表)：把复杂类型收进别名，避免 handler 签名过长。
+    type MockState = (Arc<Mutex<Vec<(String, Value)>>>, Vec<String>);
+
+    let hits: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let models: Vec<String> = models.iter().map(|m| m.to_string()).collect();
+    let state: MockState = (hits.clone(), models);
+
+    let app = Router::new()
+        .fallback(any(
+            |State((hits, models)): State<MockState>,
+             method: axum::http::Method,
+             uri: axum::http::Uri,
+             body: Bytes| async move {
+                if method == axum::http::Method::GET {
+                    let data: Vec<Value> = models
+                        .iter()
+                        .map(|m| json!({"id": m, "object": "model"}))
+                        .collect();
+                    return axum::Json(json!({"object": "list", "data": data}));
+                }
+                let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                hits.lock()
+                    .unwrap()
+                    .push((uri.path().to_string(), payload.clone()));
+                let model = payload
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("m1")
+                    .to_string();
+                axum::Json(json!({
+                    "id": "chatcmpl-1",
+                    "object": "chat.completion",
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }],
+                    "usage": {"prompt_tokens": 11, "completion_tokens": 3, "total_tokens": 14},
+                }))
+            },
+        ))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    MockUpstream {
+        base: format!("http://127.0.0.1:{port}/v1"),
+        hits,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 夹具
+// ---------------------------------------------------------------------------
+
+fn free_port() -> u16 {
+    let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    l.local_addr().unwrap().port()
+}
+
+/// 引擎子进程守卫：测试结束（含 panic）都要收掉，避免残留监听。
+struct Engine {
+    child: Child,
+    port: u16,
+    dir: PathBuf,
+    token: String,
+    _tmp: tempfile::TempDir,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Engine {
+    fn base(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn stats_dir(&self) -> PathBuf {
+        self.dir.join("cache_stats")
+    }
+
+    /// 当天 JSONL 里的全部记录。
+    fn records(&self) -> Vec<Value> {
+        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let path = self.stats_dir().join(format!("{date}.jsonl"));
+        let mut out = Vec::new();
+        // 记录由引擎异步落盘，给一点时间
+        for _ in 0..50 {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                out = text
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                    .collect();
+                if !out.is_empty() {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        out
+    }
+}
+
+/// 写一份配置：入口 + 若干账号/服务由调用方给出片段。
+fn write_config(
+    dir: &Path,
+    entry_port: u16,
+    accounts: Vec<Value>,
+    services: Vec<Value>,
+    entry_extra: Value,
+) {
+    let mut entry = json!({
+        "enabled": true,
+        "listen": true,
+        "port": entry_port,
+        "accounts": ["acc-1"],
+        "models": ["m1"],
+    });
+    if let Some(obj) = entry.as_object_mut() {
+        if let Some(extra) = entry_extra.as_object() {
+            for (k, v) in extra {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    let cfg = json!({
+        "auth_token": "tok-e2e",
+        "cache_stats_enabled": true,
+        "cache_stats_dir": dir.join("cache_stats").to_string_lossy(),
+        "accounts": accounts,
+        "entry": entry,
+        "services": services,
+    });
+    std::fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+    std::fs::write(dir.join("auth.json"), "{}").unwrap();
+}
+
+/// 启动引擎：撞端口时换端口重试（动态端口仍有极小概率被别的进程抢走）。
+fn spawn_engine(dir: &Path, port: u16) -> Engine {
+    let bin = env!("CARGO_BIN_EXE_o2a-engine");
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("engine.log");
+    let mut last: Option<(Child, u16)> = None;
+    for _ in 0..3 {
+        let try_port = if last.is_none() { port } else { free_port() };
+        if try_port != port {
+            // 端口变了要同步写进配置
+            let cfg_path = dir.join("config.json");
+            let mut cfg: Value =
+                serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+            cfg["entry"]["port"] = json!(try_port);
+            std::fs::write(&cfg_path, cfg.to_string()).unwrap();
+        }
+        let file = std::fs::File::create(&log).unwrap();
+        let child = Command::new(bin)
+            .arg("--service")
+            .arg("svc-entry")
+            .arg("--config")
+            .arg(dir.join("config.json"))
+            .arg("--auth")
+            .arg(dir.join("auth.json"))
+            .stdout(Stdio::from(file.try_clone().unwrap()))
+            .stderr(Stdio::from(file.try_clone().unwrap()))
+            .spawn()
+            .expect("engine spawn");
+        if wait_port(try_port, Duration::from_secs(10)) {
+            return Engine {
+                child,
+                port: try_port,
+                dir: dir.to_path_buf(),
+                token: "tok-e2e".to_string(),
+                _tmp: tmp,
+            };
+        }
+        let mut child = child;
+        let _ = child.kill();
+        let _ = child.wait();
+        last = Some((child, try_port));
+        // 端口被占的日志留在 tmp 里；重试换端口
+    }
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    panic!("引擎未能在 10s 内监听（日志尾部）:\n{}", tail(&text, 1200));
+}
+
+fn tail(s: &str, n: usize) -> String {
+    let start = s.len().saturating_sub(n);
+    s[start..].to_string()
+}
+
+fn wait_port(port: u16, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+/// GET（用用例自己的 runtime 驱动：reqwest 未启用 blocking 特性）。
+fn http_get(rt: &tokio::runtime::Runtime, url: &str, token: Option<&str>) -> (u16, Value) {
+    rt.block_on(async move {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let mut req = client.get(url);
+        if let Some(t) = token {
+            req = req.header("Authorization", format!("Bearer {t}"));
+        }
+        let resp = req.send().await.expect("GET");
+        let status = resp.status().as_u16();
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        (status, body)
+    })
+}
+
+fn http_post(
+    rt: &tokio::runtime::Runtime,
+    url: &str,
+    token: &str,
+    payload: &Value,
+) -> (u16, Value) {
+    let (url, token, payload) = (url.to_string(), token.to_string(), payload.clone());
+    rt.block_on(async move {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap();
+        let resp = client
+            .post(url)
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&payload)
+            .send()
+            .await
+            .expect("POST");
+        let status = resp.status().as_u16();
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        (status, body)
+    })
+}
+
+fn account(openai_url: &str, extra: Value) -> Value {
+    let mut a = json!({
+        "id": "acc-1",
+        "name": "a1",
+        "api_key": "sk-x",
+        "openai_url": openai_url,
+    });
+    if let Some(extra) = extra.as_object() {
+        for (k, v) in extra {
+            a[k] = v.clone();
+        }
+    }
+    a
+}
+
+fn service(id: &str, listen: u16, models: &[&str]) -> Value {
+    json!({
+        "id": id,
+        "comment": id,
+        "account": "acc-1",
+        "listen_address": listen,
+        "model": models.first().copied().unwrap_or("m1"),
+        "models": models,
+        "override_model": false,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 用例
+// ---------------------------------------------------------------------------
+
+/// 入口以服务方式启动：运行事实、模型列表、一条真实请求的记录形态、优雅关闭。
+#[test]
+fn entry_service_serves_and_records_request_shape() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mock = rt.block_on(spawn_mock(&["m1"]));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let port = free_port();
+    write_config(
+        &dir,
+        port,
+        vec![account(&mock.base, json!({}))],
+        vec![service("svc-1", free_port(), &["m1"])],
+        json!({}),
+    );
+    let engine = spawn_engine(&dir, port);
+
+    let (status, health) = http_get(&rt, &format!("{}/health", engine.base()), None);
+    assert_eq!(status, 200);
+    assert_eq!(health["mode"], "entry");
+    assert_eq!(health["port"], port, "health 应带真实端口: {health}");
+
+    let (status, st) = http_get(
+        &rt,
+        &format!("{}/status", engine.base()),
+        Some(&engine.token),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(st["port"], port, "status 应上报真实端口: {st}");
+    assert!(st["services"].as_i64().unwrap_or(0) >= 1, "{st}");
+    assert!(st["names"].as_i64().unwrap_or(0) >= 1, "{st}");
+
+    let (_, models) = http_get(
+        &rt,
+        &format!("{}/v1/models", engine.base()),
+        Some(&engine.token),
+    );
+    assert_eq!(models["data"][0]["id"], "m1", "{models}");
+
+    let (code, body) = http_post(
+        &rt,
+        &format!("{}/v1/chat/completions", engine.base()),
+        &engine.token,
+        &json!({"model": "m1", "messages": [{"role": "user", "content": "hi"}]}),
+    );
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["choices"][0]["message"]["content"], "ok");
+
+    // 落盘记录：入口维度 + 账号快照 + 转发单元种类 + 老口径 via
+    let recs = engine.records();
+    assert_eq!(recs.len(), 1, "一条请求应落一条记录: {recs:?}");
+    let rec = &recs[0];
+    assert_eq!(rec["service"], "svc-1");
+    assert_eq!(rec["account"], "acc-1");
+    assert_eq!(rec["account_name"], "a1");
+    assert_eq!(rec["member_kind"], "service");
+    assert_eq!(rec["entry_id"], "svc-entry");
+    assert_eq!(rec["via"], "entry");
+    assert_eq!(rec["input_tokens"], 11);
+    assert_eq!(rec["output_tokens"], 3);
+
+    // 假上游确实收到了这次转发
+    assert_eq!(mock.hits.lock().unwrap().len(), 1);
+}
+
+/// 热重载走服务 diff：白名单更新 + 端口真正换绑。
+#[test]
+fn entry_reload_updates_names_and_rebinds_port() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mock = rt.block_on(spawn_mock(&["m1", "m2"]));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let first = free_port();
+    write_config(
+        &dir,
+        first,
+        vec![account(&mock.base, json!({}))],
+        vec![service("svc-1", free_port(), &["m1", "m2"])],
+        json!({}),
+    );
+    let engine = spawn_engine(&dir, first);
+    let (_, models) = http_get(
+        &rt,
+        &format!("{}/v1/models", engine.base()),
+        Some(&engine.token),
+    );
+    assert_eq!(models["data"].as_array().unwrap().len(), 1, "{models}");
+
+    // 改白名单 + 换端口后重载
+    let second = free_port();
+    write_config(
+        &dir,
+        second,
+        vec![account(&mock.base, json!({}))],
+        vec![service("svc-1", free_port(), &["m1", "m2"])],
+        json!({"models": ["m1", "m2"]}),
+    );
+    // 注意：write_config 会把端口写回 first；这里显式改成本次的新端口
+    let cfg_path = dir.join("config.json");
+    let mut cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    cfg["entry"]["port"] = json!(second);
+    std::fs::write(&cfg_path, cfg.to_string()).unwrap();
+
+    let (code, body) = http_post(
+        &rt,
+        &format!("{}/_reload", engine.base()),
+        &engine.token,
+        &json!({}),
+    );
+    assert_eq!(code, 200, "{body}");
+    assert!(
+        wait_port(second, Duration::from_secs(8)),
+        "新端口应开始监听"
+    );
+    let (_, models) = http_get(
+        &rt,
+        &format!("http://127.0.0.1:{second}/v1/models"),
+        Some(&engine.token),
+    );
+    assert_eq!(
+        models["data"].as_array().unwrap().len(),
+        2,
+        "白名单更新应即时生效: {models}"
+    );
+}
+
+/// 不支持的端点直接 404 且不转发；自定义路径保留按请求体形状的兼容行为。
+#[test]
+fn entry_rejects_unsupported_endpoint_and_keeps_custom_path_compat() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mock = rt.block_on(spawn_mock(&["m1"]));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let port = free_port();
+    write_config(
+        &dir,
+        port,
+        vec![account(&mock.base, json!({}))],
+        vec![service("svc-1", free_port(), &["m1"])],
+        json!({}),
+    );
+    let engine = spawn_engine(&dir, port);
+
+    let (code, body) = http_post(
+        &rt,
+        &format!("{}/v1/embeddings", engine.base()),
+        &engine.token,
+        &json!({"model": "m1", "input": "hi"}),
+    );
+    assert_eq!(code, 404, "不支持的端点应 404: {body}");
+    assert_eq!(
+        mock.hits.lock().unwrap().len(),
+        0,
+        "不支持的端点不得转发到上游"
+    );
+
+    let (code, _) = http_post(
+        &rt,
+        &format!("{}/custom/llm", engine.base()),
+        &engine.token,
+        &json!({"model": "m1", "messages": [{"role": "user", "content": "hi"}]}),
+    );
+    assert_eq!(code, 200, "自定义路径按请求体形状兼容转发");
+    assert_eq!(mock.hits.lock().unwrap().len(), 1);
+}
+
+/// 账号级转发默认值作用在"账号直达"转发上：输出上限按声明取值。
+#[test]
+fn account_defaults_drive_account_direct_forwarding() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mock = rt.block_on(spawn_mock(&["m1"]));
+
+    let cases: [(Value, i64); 2] = [
+        (json!({"max_tokens": 123456}), 123456),
+        (json!({"context_1m": true}), 1_000_000),
+    ];
+    for (extra, want) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let port = free_port();
+        // 服务为钉选式（override_model 默认 true）→ 入口为该账号合成"账号直达"转发单元
+        let mut pinned = service("svc-pin", free_port(), &["m1"]);
+        pinned["override_model"] = json!(true);
+        write_config(
+            &dir,
+            port,
+            vec![account(&mock.base, extra.clone())],
+            vec![pinned],
+            json!({}),
+        );
+        let engine = spawn_engine(&dir, port);
+        mock.hits.lock().unwrap().clear();
+
+        let (code, body) = http_post(
+            &rt,
+            &format!("{}/v1/messages", engine.base()),
+            &engine.token,
+            &json!({
+                "model": "m1",
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": "hi"}],
+            }),
+        );
+        assert_eq!(code, 200, "{body}");
+        // 客户端显式传了 max_tokens → 以其为准
+        let hits = mock.hits.lock().unwrap().clone();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(
+            hits[0].1["max_tokens"], 64,
+            "客户端显式值优先: {:?}",
+            hits[0]
+        );
+
+        // 不带 max_tokens → 用账号级默认值
+        mock.hits.lock().unwrap().clear();
+        let (code, body) = http_post(
+            &rt,
+            &format!("{}/v1/messages", engine.base()),
+            &engine.token,
+            &json!({"model": "m1", "messages": [{"role": "user", "content": "hi"}]}),
+        );
+        assert_eq!(code, 200, "{body}");
+        let hits = mock.hits.lock().unwrap().clone();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(
+            hits[0].1["max_tokens"], want,
+            "账号级默认值应生效（{extra}）: {:?}",
+            hits[0]
+        );
+    }
+}
+
+/// SIGTERM 走优雅关闭：退出码为 0（不是被信号杀死）且端口释放。
+#[cfg(unix)]
+#[test]
+fn entry_shuts_down_gracefully_on_sigterm() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mock = rt.block_on(spawn_mock(&["m1"]));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let port = free_port();
+    write_config(
+        &dir,
+        port,
+        vec![account(&mock.base, json!({}))],
+        vec![service("svc-1", free_port(), &["m1"])],
+        json!({}),
+    );
+    let mut engine = spawn_engine(&dir, port);
+
+    let pid = engine.child.id() as i32;
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let status = loop {
+        match engine.child.try_wait().unwrap() {
+            Some(st) => break st,
+            None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            None => panic!("SIGTERM 后 8s 仍未退出"),
+        }
+    };
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "应走优雅关闭（默认处置的信号终止会得到 None/143）"
+    );
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
+        "端口应已释放"
+    );
+    // 进程已回收，避免 Drop 再 kill
+    let _ = engine.child.wait();
+}
+
+/// 额度查询按账号优先：账号没有任何服务时也能查到（不再返回 account not found）。
+#[test]
+fn quota_lookup_finds_account_without_any_service() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mock = rt.block_on(spawn_mock(&["m1"]));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let port = free_port();
+    // 只有账号、没有服务；额度来源声明为本地统计（不需要外部网络）
+    write_config(
+        &dir,
+        port,
+        vec![account(&mock.base, json!({"quota_source": "local"}))],
+        vec![],
+        json!({}),
+    );
+    let engine = spawn_engine(&dir, port);
+
+    let (status, body) = http_get(
+        &rt,
+        &format!("{}/quota?account=acc-1", engine.base()),
+        Some(&engine.token),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        !body.to_string().contains("account not found"),
+        "账号存在（只是没有服务）时不应报 account not found: {body}"
+    );
+
+    // 不存在的账号仍然如实报错
+    let (status, body) = http_get(
+        &rt,
+        &format!("{}/quota?account=acc-none", engine.base()),
+        Some(&engine.token),
+    );
+    assert_eq!(status, 200);
+    assert!(
+        body.to_string().contains("account not found"),
+        "不存在的账号应报 account not found: {body}"
+    );
+}

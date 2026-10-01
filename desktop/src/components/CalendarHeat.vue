@@ -39,19 +39,39 @@
            无插槽内容时不渲染任何节点，布局与原来一致 -->
       <slot name="aside" :dim="dim" />
     </div>
+    <!-- 口径说明：热力图数字跟随当前模型过滤与聚合作用域，和旁边 KPI/图表同源 -->
+    <div class="cal-hint" :title="scopeHintTitle">{{ scopeHint }}</div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref, watch } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { api } from "../api";
 import { fmtNum } from "../format";
 
-const props = defineProps<{ service: string; showCost?: boolean }>();
+// model / via 与统计页其余卡片同口径：日历数字跟随当前模型过滤与聚合作用域。
+// 取数在 Rust 侧完成过滤（不在这里按记录二次筛选），避免与 KPI 对不上。
+const props = defineProps<{
+  service: string;
+  showCost?: boolean;
+  model?: string;
+  via?: string;
+}>();
 const emit = defineEmits<{
   select: [start: string, end: string];
   quick: [key: string];
 }>();
+
+// 卡片底部的口径说明：把当前生效的筛选写清楚，避免用户误以为热力图是全量
+const scopeHint = computed(() => {
+  const parts: string[] = [];
+  if (props.via === "entry") parts.push("仅聚合入口流量");
+  if (props.model) parts.push(`仅模型 ${props.model}`);
+  return parts.length ? `口径跟随当前筛选：${parts.join(" · ")}` : "口径：全部流量 · 全部模型";
+});
+const scopeHintTitle = computed(
+  () => `${scopeHint.value}（与上方 KPI、图表同一份过滤后的记录）`
+);
 
 const BLUE = [79, 140, 255]; // --blue
 const DOWS = ["一", "二", "三", "四", "五", "六", "日"];
@@ -204,7 +224,13 @@ async function load() {
     const { year, month } = view.value;
     const first = toISO(new Date(year, month, 1));
     const last = toISO(new Date(year, month + 1, 0));
-    const d = await api.getDaily(props.service, first, last);
+    const d = await api.getDaily(
+      props.service,
+      first,
+      last,
+      props.model || undefined,
+      props.via || undefined
+    );
     const map: Record<string, { requests: number; tokens: number; cost: number }> = {};
     (d?.daily || []).forEach((x: any) => {
       map[x.date] = {
@@ -232,6 +258,14 @@ watch(
   () => {
     start.value = null;
     end.value = null;
+    load();
+  }
+);
+// 模型过滤 / 聚合作用域变化时重新取数：热力图必须跟着整页口径走
+// （保留当前点选区间，只刷新数值）
+watch(
+  () => [props.model, props.via],
+  () => {
     load();
   }
 );

@@ -140,7 +140,7 @@
             <button class="icon-btn" :class="{ spinning: statsLoading }" title="刷新" @click="loadStats()"><Icon name="refresh" :size="12" /></button>
           </div>
         </div>
-        <CalendarHeat v-if="calOpen" :service="statsService" :show-cost="showCost" @select="onCalSelect" @quick="onCalQuick">
+        <CalendarHeat v-if="calOpen" :service="statsService" :show-cost="showCost" :model="modelFilter" :via="statsVia" @select="onCalSelect" @quick="onCalQuick">
           <!-- 右侧留白：模型消耗占比环形图（口径跟随日历「请求 / 费用」维度） -->
           <template #aside="{ dim }">
             <ModelShare :models="stats.byModel || []" :dim="dim" />
@@ -215,10 +215,12 @@
                 <span v-if="entryStatRow.avgDurationMs" class="n meta-sm">{{ fmtMs(entryStatRow.avgDurationMs) }}</span>
                 <span v-if="showCost" class="c">¥{{ fmtCost(entryStatRow.cost) }}</span>
               </div>
-              <div v-for="s in serviceStats" :key="s.service" class="ms-row">
-                <!-- 账号直达（参与账号没有独立服务）在 byService 里是一条名字等于账号名的伪服务，
-                     没有监听端口，别显示成 ":?" -->
-                <span class="m svc" :title="s.service">{{ s.service }}<template v-if="svcKnown(s.service)"><span class="svc-port" :title="'监听端口'">:{{ svcPort(s.service) }}</span></template><span v-else class="svc-port" title="账号直达：没有独立监听端口，经聚合入口直转">·账号直达</span></span>
+              <div v-for="s in serviceRows" :key="s.service" class="ms-row">
+                <!-- 行首归因三态：当前配置/运行态里的服务 → 显示监听端口；
+                     参与账号（引擎合成的账号直达转发，记录挂在账号显示名下）→ 「账号直达」；
+                     两者都不是 → 已从配置移除的历史服务名，不能再显示成「账号直达」，
+                     否则用户会去找一个并不存在的入口转发 -->
+                <span class="m svc" :title="s.attr.tip">{{ s.service }}<template v-if="s.attr.kind === 'service'"><span class="svc-port" title="监听端口">:{{ s.attr.port }}</span></template><span v-else-if="s.attr.kind === 'account'" class="svc-port" title="账号直达：没有独立监听端口，经聚合入口直转">·账号直达</span><span v-else class="svc-port" title="该服务已从配置中移除，历史记录保留原名（当前没有同名服务或账号）">·历史（已不在配置中）</span></span>
                 <span class="n" :title="`${fmtNum(s.requests)} 次请求`">{{ fmtNum(s.requests) }} 次</span>
                 <span class="n" :title="`错误 ${fmtNum(s.errors)} 次`">{{ fmtNum(s.errors) }} 错</span>
                 <span class="n" :title="`${fmtNum(s.input + s.read + s.output)} tok（输入+缓存读+输出）`">{{ fmtNum(s.input + s.read + s.output) }} tok</span>
@@ -293,6 +295,7 @@ import {
   statsError,
   statsLoading,
   statsService,
+  statsVia,
   onCalSelect,
   onCalQuick,
   onRangeSelect,
@@ -434,6 +437,10 @@ const modelStats = computed(() => {
 // 「全部」视图：按服务汇总（后端 byService）；「聚合」视图：聚合单位是账号
 // （后端 byAccount，名称已按 config.json 的 accounts 解析好）。
 const serviceStats = computed(() => stats.byService || []);
+// 行首归因在渲染前算好（三态：服务端口 / 账号直达 / 已移除的历史服务）
+const serviceRows = computed(() =>
+  (serviceStats.value as any[]).map((s: any) => ({ ...s, attr: svcAttribution(s.service) }))
+);
 const accountStats = computed(() => stats.byAccount || []);
 const entryScope = computed(() => selected.value === "__entry__");
 // 账号口径只在后端确实给了 byAccount 时生效：半升级（新前端 + 旧后端）下
@@ -459,6 +466,43 @@ function svcKnown(name: string): boolean {
   const n = String(name || "");
   if ((serviceList.value as any[]).some((x) => String(x.comment || "") === n)) return true;
   return (status.services || []).some((x: any) => !x.isEntry && String(x.name || "") === n);
+}
+
+/** 名字是不是某个账号（引擎的账号直达服务记在账号显示名 name || id 下，
+ *  历史记录里也可能直接是账号 id）。 */
+function isAccountName(name: string): boolean {
+  const n = String(name || "");
+  if (!n) return false;
+  return (cfg.accounts || []).some((a: any) => {
+    const id = String(a.id || "");
+    const display = String(a.name || a.id || "");
+    return n === id || (!!display && n === display);
+  });
+}
+
+/** 按服务行的行首归因，三态：
+ *  - 当前配置/运行态里的服务 → 显示监听端口；
+ *  - 属于某个账号（账号直达）→ 显示「账号直达」；
+ *  - 既不是服务也不是账号 → 该名字是已从配置移除的历史服务（读取层保留了旧记录里的
+ *    原名，或 service_id 失联后回退显示名）。之前这一态被并入「账号直达」，
+ *    会引导用户去找一个不存在的入口转发。 */
+type SvcAttribution =
+  | { kind: "service"; port: number | string; tip: string }
+  | { kind: "account"; tip: string }
+  | { kind: "history"; tip: string };
+
+function svcAttribution(name: string): SvcAttribution {
+  const n = String(name || "");
+  if (svcKnown(n)) {
+    return { kind: "service", port: svcPort(n), tip: `${n} · 监听端口` };
+  }
+  if (isAccountName(n)) {
+    return { kind: "account", tip: "账号直达：没有独立监听端口，经聚合入口直转" };
+  }
+  return {
+    kind: "history",
+    tip: `「${n}」已从配置中移除，历史记录保留原名（当前没有同名服务或账号）`,
+  };
 }
 
 // 账号 id → 显示名（config 里查不到就用 id 兜底；unknown 交给调用方回退服务名）
@@ -530,19 +574,12 @@ const chartRead = computed(() => chartData.value.read);
 const chartOutput = computed(() => chartData.value.output);
 const chartHit = computed(() => chartData.value.hit);
 
-// 实时调用同样跟随模型过滤：选中模型后，实时列表 / 迷你走势 / 近5min汇总
-// 只统计该模型的请求（记录自带 model 字段，客户端过滤即可）。
-// livePool 统一口径：只保留当天记录并按完整时间戳倒序（最新在前），
-// 跨天残留的旧记录不会出现在实时列表 / 走势 / 汇总任一处。
-const livePool = computed(() => {
-  const today = todayLiveRecords(liveRecords.value);
-  // 聚合选中 = 只看经入口转发的实时请求（记录自带 via 字段）
-  const scoped =
-    selected.value === "__entry__" ? today.filter((r: any) => r.via === "entry") : today;
-  return !modelFilter.value
-    ? scoped
-    : scoped.filter((r: any) => r.model === modelFilter.value);
-});
+// 实时调用跟随模型过滤与聚合作用域：这两层过滤已在 Rust 侧「截断最近 80 条之前」
+// 完成（stores/stats.ts 的 loadLive 把 modelFilter / statsVia 传给后端），
+// 这里只保留当天过滤这一层展示兜底（跨天残留的旧记录不渲染成当天时刻）。
+// 不再在 JS 里按 via 二次过滤：入口维度还包含"只有 entry_id、没有 via"的新记录，
+// 前端那层会把这些后端判定为入口的稀疏流量重新筛掉，口径与 KPI 打架。
+const livePool = computed(() => todayLiveRecords(liveRecords.value));
 
 const liveSpark = computed(() =>
   livePool.value.slice(-40).map((r: any) => Number(r.cache_hit_rate || 0))

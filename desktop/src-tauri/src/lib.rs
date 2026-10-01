@@ -1499,6 +1499,8 @@ async fn get_daily(
     service: String,
     start: String,
     end: String,
+    model: Option<String>,
+    via: Option<String>,
 ) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
@@ -1510,6 +1512,8 @@ async fn get_daily(
             &primary_service(&state),
             &start,
             &end,
+            model.as_deref().unwrap_or(""),
+            via.as_deref().unwrap_or(""),
         )
     })
     .await
@@ -1517,7 +1521,12 @@ async fn get_daily(
 }
 
 #[tauri::command]
-async fn get_live(app: tauri::AppHandle, service: String) -> Result<serde_json::Value, String> {
+async fn get_live(
+    app: tauri::AppHandle,
+    service: String,
+    model: Option<String>,
+    via: Option<String>,
+) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let svc_name = resolve_service_name(&state, &service);
@@ -1526,6 +1535,8 @@ async fn get_live(app: tauri::AppHandle, service: String) -> Result<serde_json::
             &svc_name,
             &service,
             &primary_service(&state),
+            model.as_deref().unwrap_or(""),
+            via.as_deref().unwrap_or(""),
         )
     })
     .await

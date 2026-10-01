@@ -24,6 +24,8 @@
 //!
 //! 聚合单位 = 账号：裸名按账号归并（`acct_bare`），同账号多服务同名不算重名；名字来源 =
 //! 服务发布对外名 ∪ 账号上游 `/models`（引擎启动/热载时拉取，失败回退服务发布名）。
+//! 拉取超时 `entry.upstream_timeout_ms`（缺省 5000ms，夹取 500..60000）；失败账号在装配日志
+//! 与 `/status` 的 `upstream_failed` 可见，唯一裸名会额外告警「可能还有没取到列表的提供方」。
 //! 跨账号同名才是重名，消歧用 `账号名/模型名`；重名提供方指定（entry.providers）值为
 //! 账号 id/显示名（兼容旧服务值，折算所属账号）。账号没有服务也参与（账号直达）。
 //! ## 协议适配（本轮新增）
@@ -78,6 +80,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
@@ -190,6 +193,15 @@ pub struct EntryState {
     primary_spelling: String,
     /// 覆盖客户端模型：true = 忽略客户端模型名，一律按主模型路由
     pub override_model: bool,
+    /// 上游模型列表拉取：实际发起拉取的账号数（没有端点或密钥的账号不计入）
+    pub upstream_total: usize,
+    /// 上游模型列表拉取失败的账号显示名（配置顺序；日志与 `/status` 可见）
+    pub upstream_failed: Vec<String>,
+    /// 拉取失败的账号归并键（与 `upstream_failed` 同序）：退化留痕判断用，
+    /// 与「唯一裸名的既有提供方」比对，避免对不构成退化的名字误报。
+    upstream_failed_keys: Vec<String>,
+    /// 成功拉到的上游模型名去重总数（跨账号同名只算一个）
+    pub upstream_names: usize,
 }
 
 /// 对外名集合（非钉选服务）：白名单 ∪ 别名键 ∪ 主模型，去重保序。
@@ -317,37 +329,120 @@ pub fn account_direct_services(
         .collect()
 }
 
+/// 上游 `/models` 拉取超时的缺省值与夹取区间（毫秒）：太小会把慢网关误判成失败，
+/// 太大则入口启动/热重载被一个坏账号拖住。配置项 `entry.upstream_timeout_ms`。
+const UPSTREAM_TIMEOUT_DEFAULT_MS: u64 = 5_000;
+const UPSTREAM_TIMEOUT_MIN_MS: u64 = 500;
+const UPSTREAM_TIMEOUT_MAX_MS: u64 = 60_000;
+
+/// 从磁盘配置的 `entry.upstream_timeout_ms` 解析拉取超时。
+///
+/// 缺失 = [`UPSTREAM_TIMEOUT_DEFAULT_MS`]；数值越界夹取到
+/// [`UPSTREAM_TIMEOUT_MIN_MS`]..[`UPSTREAM_TIMEOUT_MAX_MS`]；类型非法（字符串 / 负数 /
+/// 小数等）告警并按默认值回退 —— 一个笔误的超时值不该让整个入口装配失败。
+/// 只在装配时（[`assemble_entry_state`]）解析，热重载走同一条路径，因此也自动生效。
+fn upstream_timeout(cfg_raw: &Value) -> Duration {
+    let Some(raw) = cfg_raw.pointer("/entry/upstream_timeout_ms") else {
+        return Duration::from_millis(UPSTREAM_TIMEOUT_DEFAULT_MS);
+    };
+    let Some(ms) = raw.as_u64() else {
+        tracing::warn!(
+            "[ENTRY] entry.upstream_timeout_ms={raw} 非法（需为非负整数毫秒），回退默认 {UPSTREAM_TIMEOUT_DEFAULT_MS}ms"
+        );
+        return Duration::from_millis(UPSTREAM_TIMEOUT_DEFAULT_MS);
+    };
+    let clamped = ms.clamp(UPSTREAM_TIMEOUT_MIN_MS, UPSTREAM_TIMEOUT_MAX_MS);
+    if clamped != ms {
+        tracing::warn!(
+            "[ENTRY] entry.upstream_timeout_ms={ms} 超出 [{UPSTREAM_TIMEOUT_MIN_MS}, {UPSTREAM_TIMEOUT_MAX_MS}]，夹取为 {clamped}ms"
+        );
+    }
+    Duration::from_millis(clamped)
+}
+
+/// 上游 `/models` 拉取结果：名字表 + 可见性计数（装配日志与 `/status` 用）。
+///
+/// 拉取失败的账号**缺席** `names`（该账号退回「只认服务发布名」）；失败清单单独带出来，
+/// 让日志与 `/status` 能说清「哪个账号没取到」，而不是只剩名字表的静默变化。
+pub struct UpstreamFetch {
+    /// 账号归并键 → 上游模型名；失败的账号缺席
+    pub names: HashMap<String, Vec<String>>,
+    /// 实际发起拉取的账号数（没有端点或密钥、压根没发请求的账号不计入）
+    pub total: usize,
+    /// 拉取失败的账号显示名（配置顺序；供日志与 `/status` 列出）
+    pub failed: Vec<String>,
+    /// 拉取失败的账号归并键（与 `failed` 同序）：退化留痕时用来排除
+    /// 「唯一裸名的既有提供方自己就是失败账号」这种不构成退化的情形。
+    pub failed_keys: Vec<String>,
+}
+
 /// 账号归并键 → 上游 `/models` 模型名：并发拉取，单账号失败只告警并缺席
 /// （该账号退回「只认服务发布名」），不阻塞入口启动。
-pub async fn fetch_upstream_names(accounts: &[Account]) -> HashMap<String, Vec<String>> {
+///
+/// `timeout` 由 [`upstream_timeout`] 从 `entry.upstream_timeout_ms` 解析；拉取结束后按账号
+/// 汇总一条结论（成功 N / 失败 M，失败时列出显示名），失败可见性不靠调用方拼装。
+pub async fn fetch_upstream_names(accounts: &[Account], timeout: Duration) -> UpstreamFetch {
     let mut jobs = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
     for a in accounts {
+        let key = account_key(&a.id, &a.name);
+        let label = account_display(&a.id, &a.name);
         let Some(url) = models_url(&a.openai_url) else {
+            skipped.push(label);
             continue;
         };
         if a.api_key.trim().is_empty() {
+            skipped.push(label);
             continue;
         }
-        let key = account_key(&a.id, &a.name);
-        let label = account_display(&a.id, &a.name);
         let api_key = a.api_key.clone();
-        let job = tokio::spawn(async move { fetch_models_once(&url, &api_key).await });
+        let job = tokio::spawn(async move { fetch_models_once(&url, &api_key, timeout).await });
         jobs.push((key, label, job));
     }
-    let mut out = HashMap::new();
+    let total = jobs.len();
+    let mut names = HashMap::new();
+    let mut failed: Vec<String> = Vec::new();
+    let mut failed_keys: Vec<String> = Vec::new();
     for (key, label, job) in jobs {
         match job.await {
-            Ok(Some(names)) => {
-                tracing::info!("[ENTRY] 账号 '{label}' 上游模型 {} 个", names.len());
-                out.insert(key, names);
+            Ok(Some(list)) => {
+                tracing::info!("[ENTRY] 账号 '{label}' 上游模型 {} 个", list.len());
+                names.insert(key, list);
             }
             Ok(None) => {
-                tracing::warn!("[ENTRY] 账号 '{label}' 上游模型列表拉取失败，该账号回退服务发布名")
+                tracing::warn!("[ENTRY] 账号 '{label}' 上游模型列表拉取失败，该账号回退服务发布名");
+                failed_keys.push(key);
+                failed.push(label);
             }
-            Err(e) => tracing::warn!("[ENTRY] 账号 '{label}' 上游模型任务失败: {e}"),
+            Err(e) => {
+                tracing::warn!("[ENTRY] 账号 '{label}' 上游模型任务失败: {e}");
+                failed_keys.push(key);
+                failed.push(label);
+            }
         }
     }
-    out
+    // 装配/重载时按账号汇总：成功 N / 失败 M，失败时把账号显示名列全（避免只打一行
+    // 「某账号失败」，用户看不出名字表里少了谁）。
+    let ok = names.len();
+    if failed.is_empty() {
+        tracing::info!(
+            "[ENTRY] 上游模型列表：成功 {ok} / 尝试 {total} 个账号，跳过 {} 个（无端点或密钥）",
+            skipped.len()
+        );
+    } else {
+        tracing::warn!(
+            "[ENTRY] 上游模型列表：成功 {ok} / 失败 {} 个账号（尝试 {total}，跳过 {}），失败账号：{}",
+            failed.len(),
+            skipped.len(),
+            failed.join(", ")
+        );
+    }
+    UpstreamFetch {
+        names,
+        total,
+        failed,
+        failed_keys,
+    }
 }
 
 /// 与桌面端 `models_url` 同口径：去掉 `/chat/completions` 后请求 `/models`。
@@ -363,11 +458,9 @@ fn models_url(base: &str) -> Option<String> {
 }
 
 /// 拉一个账号的上游模型列表（不设 UA：部分网关按 UA 拦截；失败返回 None）。
-async fn fetch_models_once(url: &str, api_key: &str) -> Option<Vec<String>> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(5))
-        .build()
-        .ok()?;
+/// `timeout` 由调用方传入（`entry.upstream_timeout_ms` 解析结果），不再写死。
+async fn fetch_models_once(url: &str, api_key: &str, timeout: Duration) -> Option<Vec<String>> {
+    let client = reqwest::Client::builder().timeout(timeout).build().ok()?;
     let resp = client
         .get(url)
         .bearer_auth(api_key.trim())
@@ -544,6 +637,19 @@ impl EntryState {
                 }
             }
         }
+        // 上游名字的可见计数：跨账号同名只算一个（`/status` 的 upstream_names 口径）。
+        let upstream_names: usize = {
+            let mut uniq: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for names in upstream.values() {
+                for n in names {
+                    let n = n.trim();
+                    if !n.is_empty() {
+                        uniq.insert(n);
+                    }
+                }
+            }
+            uniq.len()
+        };
         let acct_name_sets: Vec<std::collections::HashSet<String>> = {
             let mut sets: Vec<std::collections::HashSet<String>> =
                 (0..accounts.len()).map(|_| Default::default()).collect();
@@ -610,6 +716,12 @@ impl EntryState {
             model: primary.clone(),
             primary_spelling: primary,
             override_model: cfg.override_model,
+            // 上游拉取计数在装配路径（assemble_entry_state）里按本次拉取结果回填；
+            // build_with 只负责成功名单（`upstream_names`），失败清单默认空。
+            upstream_total: 0,
+            upstream_failed: Vec::new(),
+            upstream_failed_keys: Vec::new(),
+            upstream_names,
         };
         // 白名单（entry.models）非空 = 入口的对外名集合由它说了算：条目先解析成目标集合，
         // 再据此判定哪些条目真的能调通（/v1/models 里不挂调不通的名字）。
@@ -875,6 +987,52 @@ impl EntryState {
         out
     }
 
+    /// 退化路由留痕：本次装配有账号拉取失败时，逐个提示**唯一裸名**。
+    ///
+    /// 为什么需要：某名字本来两个账号都提供（应报歧义 400），其中一个账号的 `/models`
+    /// 拉取失败后就只剩一个槽，裸名会静默路由到剩下那个账号 —— 用户从界面上看不出发生过
+    /// 这件事。这里把「该名字可能也由失败账号提供，它们本次列表未取到」写进日志，
+    /// 并给出消歧写法。**只写日志，不改路由结果**：失败账号仍按既有语义回退服务发布名。
+    ///
+    /// 失败账号自己就是这个唯一裸名的提供方时不提示：它的发布名本来就在表里，
+    /// 不存在「名单少了一个提供方」的静默变化。
+    pub fn warn_degraded_bare_routes(&self) {
+        if self.upstream_failed.is_empty() {
+            return;
+        }
+        let mut names: Vec<&String> = self
+            .acct_bare
+            .iter()
+            .filter(|(name, slots)| {
+                slots.len() == 1
+                    && !self.narrowed.contains_key(*name)
+                    && !self
+                        .upstream_failed_keys
+                        .contains(&self.accounts[slots[0].acct].key)
+            })
+            .map(|(name, _)| name)
+            .collect();
+        // HashMap 顺序不定：排序保证日志可读、可断言。
+        names.sort();
+        let failed = self.upstream_failed.join(", ");
+        // 大名单 + 少量失败账号时逐条打会刷屏：只列前若干条，其余给总数
+        const DETAIL_LIMIT: usize = 10;
+        let total = names.len();
+        for name in names.iter().take(DETAIL_LIMIT) {
+            let owner = self.accounts[self.acct_bare[*name][0].acct].display.clone();
+            tracing::warn!(
+                "[ENTRY] 裸名 '{name}' 本次只命中账号 '{owner}'；账号 {failed} 的上游模型列表拉取失败，\
+                 '{name}' 可能也由它们提供，如需明确指定请用 账号名/{name}"
+            );
+        }
+        if total > DETAIL_LIMIT {
+            tracing::warn!(
+                "[ENTRY] 另有 {} 个唯一裸名同样可能由失败账号 {failed} 提供（未逐条列出）；如需明确指定请用 账号名/模型名",
+                total - DETAIL_LIMIT
+            );
+        }
+    }
+
     /// 服务当前配置的拷贝（适配时按请求改写副本，不落库）。
     pub fn service(&self, i: usize) -> Service {
         self.states[i]
@@ -980,11 +1138,13 @@ async fn assemble_entry_state(
         .unwrap_or("")
         .trim()
         .to_string();
+    // 上游拉取超时从磁盘配置现读（缺失 = 5000ms，越界夹取，非法值告警回退默认）：
+    // 热重载与启动共用本函数，所以配置改动随热重载自动生效。
+    let timeout = upstream_timeout(&cfg_raw);
 
-    let accounts = crate::pick_accounts(
-        o2a_config::load_accounts_at(&engine.config_path),
-        &cfg.accounts,
-    );
+    let loaded_accounts = o2a_config::load_accounts_at(&engine.config_path);
+    let configured_total = loaded_accounts.len();
+    let accounts = crate::pick_accounts(loaded_accounts, &cfg.accounts);
     // 普通服务（入口自身不参与转发单元的装载），再按参与账号收窄。
     let services: Vec<Service> =
         crate::select_services(o2a_config::load_config_at(&engine.config_path), None)
@@ -992,7 +1152,7 @@ async fn assemble_entry_state(
             .filter(|s| !s.is_entry())
             .collect();
     let members = crate::pick_by_accounts(services, &cfg.accounts);
-    let upstream = fetch_upstream_names(&accounts).await;
+    let upstream = fetch_upstream_names(&accounts, timeout).await;
     let directs = account_direct_services(&accounts, &members, &top_token);
 
     let mut states: Vec<Arc<ServiceState>> = Vec::new();
@@ -1009,7 +1169,47 @@ async fn assemble_entry_state(
         tracing::info!("入口装载(账号直达): {}", d.name);
         states.push(engine.build_service_state(d));
     }
-    let es = Arc::new(EntryState::build_with(states, accounts, upstream, cfg));
+    // 名字表为空要给出明确结论（入口照样绑端口，但 /v1/models 空、所有请求 400）：
+    // 按「没有参与账号 / 账号被 entry.accounts 过滤 / 账号都没有可用服务且上游也没取到」
+    // 分别说清原因，并给出可操作建议。这里只记 error，不改既有启动语义。
+    if accounts.is_empty() || states.is_empty() {
+        let reason = if accounts.is_empty() {
+            if configured_total == 0 {
+                "config.json 里没有配置任何账号"
+            } else {
+                "配置里有账号，但都不在参与清单 entry.accounts（或启动参数 --entry-accounts）里"
+            }
+        } else {
+            "参与账号都没有可用服务（缺端点或密钥），上游模型列表也没取到"
+        };
+        tracing::error!(
+            "[ENTRY] 入口名字表为空（{reason}）：入口仍会绑定端口，但 /v1/models 返回空、所有请求都会 400。\
+             请检查 entry.accounts 参与账号勾选、账号端点（openai_url/anthropic_url）与 Key（auth.json 或 accounts[].api_key）"
+        );
+    }
+    let UpstreamFetch {
+        names,
+        total,
+        failed,
+        failed_keys,
+    } = upstream;
+    let mut es = EntryState::build_with(states, accounts, names, cfg);
+    es.upstream_total = total;
+    es.upstream_failed = failed;
+    es.upstream_failed_keys = failed_keys;
+    // 退化路由留痕：本次有账号拉取失败时，唯一裸名可能还有没取到列表的提供方（只写日志）。
+    es.warn_degraded_bare_routes();
+    let es = Arc::new(es);
+    // 有转发单元但一个可调用名字都没有（上游列表没取到、服务也没发布名字）：
+    // 与"没有账号/没有服务"同样致命，单独说清，避免只看到空 /v1/models 不知所以。
+    if !es.states.is_empty() && es.candidates.is_empty() {
+        tracing::error!(
+            "[ENTRY] 入口没有任何可调用的对外名（转发单元 {} 个）：/v1/models 会返回空、所有请求都会 400。\
+             请检查参与账号的上游 /models 是否可达（entry.upstream_timeout_ms 当前配置）、\
+             以及服务是否发布了对外名或配置 entry.models 白名单",
+            es.states.len()
+        );
+    }
     // 重名检测提示（启用门禁在桌面端；引擎侧把歧义裸名打出来）
     for (name, accounts) in es.ambiguous_names() {
         tracing::warn!(
@@ -1019,9 +1219,11 @@ async fn assemble_entry_state(
         );
     }
     tracing::info!(
-        "[ENTRY] 装配完成：{} 个转发单元 / {} 个对外名",
+        "[ENTRY] 装配完成：{} 个转发单元 / {} 个对外名；上游模型成功拉取 {} 个名字，拉取失败 {} 个账号",
         es.states.len(),
-        es.candidates.len()
+        es.candidates.len(),
+        es.upstream_names,
+        es.upstream_failed.len()
     );
     Ok(es)
 }
@@ -1803,6 +2005,11 @@ fn status_response(app: &EntryApp, es: &EntryState) -> Response {
             "services": es.states.len(),
             "names": es.candidates.len(),
             "selectable": true,
+            // 上游模型列表拉取的可见性（桌面端与用户据此判断名字表是否完整）：
+            // 失败账号缺席会让裸名静默退化，所以失败清单必须看得见。
+            "upstream_total": es.upstream_total,
+            "upstream_failed": es.upstream_failed,
+            "upstream_names": es.upstream_names,
         }),
         StatusCode::OK,
     )

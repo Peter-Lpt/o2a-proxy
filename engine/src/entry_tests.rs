@@ -2402,12 +2402,16 @@ async fn fetch_upstream_names_parses_list_and_fails_soft() {
     ok.openai_url = format!("http://{addr}/v1");
     let mut bad = acct_entry("acc-2", "bad");
     bad.openai_url = "http://127.0.0.1:1/v1".to_string();
-    let out = crate::entry::fetch_upstream_names(&[ok, bad]).await;
+    let out = crate::entry::fetch_upstream_names(&[ok, bad], Duration::from_secs(5)).await;
     assert_eq!(
-        out.get("acc-1").cloned().unwrap_or_default(),
+        out.names.get("acc-1").cloned().unwrap_or_default(),
         vec!["a-model".to_string(), "b-model".to_string()]
     );
-    assert!(!out.contains_key("acc-2"), "拉取失败的账号缺席");
+    assert!(!out.names.contains_key("acc-2"), "拉取失败的账号缺席");
+    // 失败可见性随名字表一起带出：尝试 2 个账号，失败的显示名在清单里
+    assert_eq!(out.total, 2);
+    assert_eq!(out.failed, vec!["bad".to_string()]);
+    assert_eq!(out.failed_keys, vec!["acc-2".to_string()]);
 }
 
 /// 账号直达端到端：无服务账号的上游模型经入口转发到账号端点（Anthropic 入站 → OpenAI 上游）。
@@ -2670,4 +2674,312 @@ async fn engine_reload_swaps_entry_table_in_place() {
     );
 
     engine.shutdown_all().await;
+}
+
+// ---------------------------------------------------------------------------
+// 上游模型列表拉取：超时可配置、失败可见、退化留痕、空名字表结论
+// ---------------------------------------------------------------------------
+
+/// 捕获 tracing 输出（断言日志用）。`set_default` 是线程局部的，而 `#[tokio::test]`
+/// 默认单线程运行时，装配路径与它 `tokio::spawn` 的拉取任务都跑在同一线程上。
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl LogBuffer {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).to_string()
+    }
+}
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+    type Writer = LogBuffer;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// 安装日志捕获；返回 (缓冲区, guard)。guard 存活期间当前线程的 tracing 事件写进缓冲区。
+fn capture_logs() -> (LogBuffer, tracing::subscriber::DefaultGuard) {
+    let buf = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    (buf, guard)
+}
+
+/// 把一份 config.json 写进临时目录并装配入口实例（不绑端口）。
+/// 返回临时目录：调用方必须持有它到测试结束（引擎在装配/重载时会再读盘）。
+async fn entry_app_from_config(cfg: Value) -> (tempfile::TempDir, Arc<crate::entry::EntryApp>) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.json");
+    std::fs::write(&cfg_path, cfg.to_string()).unwrap();
+    let engine = Arc::new(crate::state::EngineState::new(cfg_path.clone(), None).unwrap());
+    let entry_svc = o2a_config::load_config_at(&cfg_path)
+        .into_iter()
+        .find(|s| s.is_entry())
+        .expect("entry 块应编译出入口服务");
+    let app = crate::entry::build_entry_app(&engine, &entry_svc)
+        .await
+        .unwrap();
+    (dir, app)
+}
+
+/// 起一个 `GET /v1/models` 桩，返回端口。
+async fn spawn_models_stub(body: &'static str) -> u16 {
+    let app = axum::Router::new().route(
+        "/v1/models",
+        axum::routing::get(move || async move {
+            axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body))
+                .unwrap()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    port
+}
+
+/// 拉一次入口 `/status`（HTTP 口径，与桌面端读到的字段一致）。
+async fn entry_status(app: Arc<crate::entry::EntryApp>, token: &str) -> Value {
+    let router = crate::entry::build_router(app);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let mut req = reqwest::Client::new().get(format!("http://127.0.0.1:{port}/status"));
+    if !token.is_empty() {
+        req = req.bearer_auth(token);
+    }
+    req.send().await.unwrap().json().await.unwrap()
+}
+
+/// 1) 拉取超时可配置：`entry.upstream_timeout_ms=200`（夹取到下限 500ms）时装配在几百毫秒内
+/// 返回，而不是默认的 5s；「只接受 TCP 连接、不回响应」的账号计入失败清单。
+#[tokio::test]
+async fn upstream_timeout_is_configurable_and_slow_account_is_reported() {
+    // 桩：只 accept、不回任何字节，并持有连接（不 drop），让客户端一直等到自己的超时。
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    let cfg = json!({
+        "auth_token": "tk",
+        "accounts": [
+            {"id": "acc-slow", "name": "slow", "api_key": "k",
+             "openai_url": format!("http://{addr}/v1")},
+        ],
+        "entry": {"enabled": true, "port": 19021, "accounts": ["acc-slow"],
+                  "upstream_timeout_ms": 200},
+        "services": [
+            {"id": "svc-slow", "comment": "slow", "account": "acc-slow",
+             "listen_address": 11550, "model": "s-main", "override_model": false},
+        ],
+    });
+    let (buf, _guard) = capture_logs();
+    let t0 = std::time::Instant::now();
+    let (_dir, app) = entry_app_from_config(cfg).await;
+    let elapsed = t0.elapsed();
+    let es = app.state();
+    // 断言窗口刻意宽松（>=200ms 且 <3s）：200ms 会夹取到下限 500ms，仍远早于默认 5s，
+    // CI 抖动也不会误判。
+    assert!(
+        elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(3),
+        "配置 200ms（夹取 500ms）应远早于默认 5s 返回，实测 {elapsed:?}"
+    );
+    assert_eq!(es.upstream_total, 1, "一个账号参与拉取");
+    assert_eq!(
+        es.upstream_failed,
+        vec!["slow".to_string()],
+        "超时账号必须计入失败清单"
+    );
+    let logs = buf.text();
+    assert!(logs.contains("夹取为 500ms"), "越界值要有夹取告警：{logs}");
+    assert!(
+        logs.contains("失败账号：slow"),
+        "失败清单要出现在按账号汇总的日志里：{logs}"
+    );
+}
+
+/// 2) 失败可见：一个账号正常、一个不可达；`/status` 带出总账号数、失败账号显示名与名字数，
+/// 且正常账号拉到的名字确实进了名字表。
+#[tokio::test]
+async fn status_reports_upstream_fetch_failures() {
+    let port = spawn_models_stub(r#"{"data":[{"id":"m-a"}]}"#).await;
+    let cfg = json!({
+        "auth_token": "tk",
+        "accounts": [
+            {"id": "acc-ok", "name": "ok", "api_key": "k",
+             "openai_url": format!("http://127.0.0.1:{port}/v1")},
+            {"id": "acc-bad", "name": "bad", "api_key": "k",
+             "openai_url": "http://127.0.0.1:1/v1"},
+        ],
+        "entry": {"enabled": true, "port": 19022, "accounts": ["acc-ok", "acc-bad"]},
+        "services": [
+            {"id": "svc-ok", "comment": "ok", "account": "acc-ok",
+             "listen_address": 11551, "model": "ok-main", "override_model": false},
+            {"id": "svc-bad", "comment": "bad", "account": "acc-bad",
+             "listen_address": 11552, "model": "bad-main", "override_model": false},
+        ],
+    });
+    let (_dir, app) = entry_app_from_config(cfg).await;
+    let es = app.state();
+    // 正常账号的上游名字进了名字表（唯一裸名，可路由）
+    let (_, ext) = resolve_ok(&es, "m-a");
+    assert_eq!(ext.as_deref(), Some("m-a"));
+    let st = entry_status(app, "tk").await;
+    assert_eq!(st["upstream_total"], 2, "两个账号都发起了拉取: {st}");
+    assert_eq!(
+        st["upstream_failed"],
+        json!(["bad"]),
+        "失败账号显示名要能在 /status 看到: {st}"
+    );
+    assert_eq!(st["upstream_names"], 1, "成功拉到的名字总数: {st}");
+    // 既有字段必须保留（桌面端在读）
+    for key in [
+        "active",
+        "active_streams",
+        "mode",
+        "port",
+        "entry_id",
+        "entry_name",
+        "services",
+        "names",
+        "selectable",
+    ] {
+        assert!(st.get(key).is_some(), "/status 缺少既有字段 {key}: {st}");
+    }
+}
+
+/// 3) 退化路由留痕：名字只有 A 账号取到了列表、B 账号拉取失败；裸名仍按既有语义解析成功
+/// （不报歧义、不改路由），但日志把「B 也可能提供该名字」说清楚。
+#[tokio::test]
+async fn degraded_bare_route_is_logged_when_a_fetch_failed() {
+    let port = spawn_models_stub(r#"{"data":[{"id":"m-shared"}]}"#).await;
+    let cfg = json!({
+        "auth_token": "tk",
+        "accounts": [
+            {"id": "acc-ok", "name": "ok", "api_key": "k",
+             "openai_url": format!("http://127.0.0.1:{port}/v1")},
+            {"id": "acc-bad", "name": "bad", "api_key": "k",
+             "openai_url": "http://127.0.0.1:1/v1"},
+        ],
+        "entry": {"enabled": true, "port": 19023, "accounts": ["acc-ok", "acc-bad"]},
+        "services": [
+            {"id": "svc-ok", "comment": "ok", "account": "acc-ok",
+             "listen_address": 11553, "model": "a-main", "override_model": false},
+            {"id": "svc-bad", "comment": "bad", "account": "acc-bad",
+             "listen_address": 11554, "model": "b-main", "override_model": false},
+        ],
+    });
+    let (buf, _guard) = capture_logs();
+    let (_dir, app) = entry_app_from_config(cfg).await;
+    let es = app.state();
+    // 唯一槽仍解析成功：不因存在失败账号而阻塞或改成歧义
+    assert!(
+        crate::entry::resolve(&es, "m-shared").is_ok(),
+        "裸名仍按既有语义路由，不报歧义"
+    );
+    let (_, ext) = resolve_ok(&es, "m-shared");
+    assert_eq!(ext.as_deref(), Some("m-shared"));
+    // 状态里可见失败账号
+    let st = entry_status(app, "tk").await;
+    assert_eq!(st["upstream_failed"], json!(["bad"]), "{st}");
+    // 日志留痕：点名这个裸名、列出失败账号、给出消歧写法
+    let logs = buf.text();
+    assert!(
+        logs.contains("裸名 'm-shared' 本次只命中账号 'ok'"),
+        "退化路由要有专门日志：{logs}"
+    );
+    assert!(logs.contains("账号 bad"), "日志要列出失败账号：{logs}");
+    assert!(
+        logs.contains("如需明确指定请用 账号名/m-shared"),
+        "日志要给出消歧写法：{logs}"
+    );
+}
+
+/// 4) 空名字表：`services: []` + 账号不可用且上游不可达 → `/status` 的 services / names 为 0，
+/// 装配不 panic，并打一条 error 说明属于哪类原因。
+///
+/// 注：带密钥的账号即使上游不可达也会被合成「账号直达」转发单元（services = 1），
+/// 所以「services 为 0」要求账号本身不可服务（无密钥 / 无端点）——这类账号的上游同样取不到。
+#[tokio::test]
+async fn empty_name_table_is_reported_without_panic() {
+    let cfg = json!({
+        "auth_token": "tk",
+        "accounts": [
+            {"id": "acc-down", "name": "down", "api_key": "",
+             "openai_url": "http://127.0.0.1:1/v1"},
+        ],
+        "entry": {"enabled": true, "port": 19024, "accounts": ["acc-down"]},
+        "services": [],
+    });
+    let (buf, _guard) = capture_logs();
+    let (_dir, app) = entry_app_from_config(cfg).await;
+    let st = entry_status(app, "").await;
+    assert_eq!(st["services"], 0, "{st}");
+    assert_eq!(st["names"], 0, "{st}");
+    let logs = buf.text();
+    assert!(
+        logs.contains("入口名字表为空"),
+        "空名字表要有一条明确结论：{logs}"
+    );
+    assert!(
+        logs.contains("参与账号都没有可用服务"),
+        "结论要写清属于哪类原因：{logs}"
+    );
+}
+
+/// 有转发单元但没有任何可调用对外名时，装配日志要给出明确结论（不只是空的 /v1/models）。
+#[tokio::test]
+async fn empty_candidates_with_forward_units_is_reported() {
+    let (logs, _guard) = capture_logs();
+    // 非钉选服务但不发布任何对外名（models 空、主模型空）；账号上游不可达 →
+    // 转发单元存在，却一个可调用的名字都没有。
+    let (_dir, app) = entry_app_from_config(json!({
+        "auth_token": "tk",
+        "accounts": [
+            {"id": "acc-1", "name": "a1", "api_key": "k", "openai_url": "http://127.0.0.1:1/v1"},
+        ],
+        "entry": {"enabled": true, "port": 19022, "accounts": ["acc-1"], "models": []},
+        "services": [
+            {"id": "svc-plain", "comment": "plain", "account": "acc-1",
+             "listen_address": 11522, "model": "", "models": [], "override_model": false},
+        ],
+    }))
+    .await;
+    let st = entry_status(app.clone(), "tk").await;
+    assert_eq!(st["services"], 1, "有一个转发单元: {st}");
+    assert_eq!(st["names"], 0, "没有任何可调用的对外名: {st}");
+    let text = logs.text();
+    assert!(
+        text.contains("没有任何可调用的对外名"),
+        "装配日志应说明原因: {text}"
+    );
 }

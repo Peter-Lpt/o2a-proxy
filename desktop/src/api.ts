@@ -17,9 +17,13 @@ export const api = {
   stopEntry: () => invoke<void>("stop_entry"),
   getStats: (service: string, range = "today", start?: string, end?: string, model?: string, via?: string) =>
     invoke<any>("get_stats", { service, range, start, end, model, via }),
-  getDaily: (service: string, start: string, end: string) =>
-    invoke<any>("get_daily", { service, start, end }),
-  getLive: (service: string) => invoke<any>("get_live", { service }),
+  // 日历热力图：model / via 与 getStats 同一口径（跟随模型过滤与聚合作用域），
+  // 不传 = 该维度不过滤
+  getDaily: (service: string, start: string, end: string, model?: string, via?: string) =>
+    invoke<any>("get_daily", { service, start, end, model, via }),
+  // 实时列表：过滤（服务 + via/入口维度 + 模型）在 Rust 侧于截断前完成
+  getLive: (service: string, model?: string, via?: string) =>
+    invoke<any>("get_live", { service, model, via }),
   fetchModels: (baseUrl: string, apiKey: string) =>
     invoke<any>("fetch_models", { baseUrl, apiKey }),
   openConfigFile: () => invoke<void>("open_config_file"),

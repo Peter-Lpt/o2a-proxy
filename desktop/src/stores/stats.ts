@@ -24,6 +24,10 @@ export const statsService = computed(() => {
   if (isAllScope(selected.value)) return "";
   return activeSvc.value?.comment || selected.value;
 });
+/** 当前作用域的入站维度标记：聚合视图 = 只统计经入口转发的流量（记录层 via=entry），
+ *  其余作用域不过滤。"全部"视图要全量，所以不能用 isAllScope（它含聚合）。
+ *  主统计、日历热力图、实时列表共用这一处判定，避免三处各写一遍导致口径打架。 */
+export const statsVia = computed(() => (selected.value === "__entry__" ? "entry" : undefined));
 // 当前所选服务集合是否展示费用（订阅制如 opencode token/code plan 不计价）
 export const showCost = computed(() => stats.showCost !== false);
 export const liveRecords = ref<any[]>([]);
@@ -99,7 +103,7 @@ export async function loadStats() {
     const c = customRange.value;
     const isCustom = range.value === "custom";
     // 聚合选中 = 只看经入口转发的流量（记录层 via=entry 过滤，后端全链路生效）
-    const via = selected.value === "__entry__" ? "entry" : undefined;
+    const via = statsVia.value;
     const s = await api.getStats(
       statsService.value,
       range.value,
@@ -222,7 +226,13 @@ export async function loadQuota(force = false) {
 
 export async function loadLive() {
   try {
-    const d = await api.getLive(statsService.value);
+    // 模型过滤与聚合作用域交给后端在「截断最近 80 条之前」完成：
+    // 入口流量稀疏时，若前端在截断后的结果里过滤，会整块看不到记录。
+    const d = await api.getLive(
+      statsService.value,
+      modelFilter.value || undefined,
+      statsVia.value
+    );
     liveRecords.value = d?.records || [];
   } catch (e) {
     liveRecords.value = [];

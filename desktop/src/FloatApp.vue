@@ -299,10 +299,11 @@ async function refresh() {
   try {
     status.value = await api.getStatus();
     if (floatService.value === ENTRY_NAME) {
-      // 聚合视图：全量最近记录 → 记录层 via=entry 就是「经入口转发」的权威标志。
-      // （以前按参与服务名过滤，会把「参与但没有服务」的账号直达流量整块漏掉）
-      const d = await api.getLive("");
-      records.value = (d?.records || []).filter((r: any) => r.via === "entry");
+      // 聚合视图：记录层 via=entry 就是「经入口转发」的权威标志，由后端在
+      // 「截断最近 80 条之前」过滤 —— 入口流量稀疏时，若先取全量再在前端过滤，
+      // 这些记录会被更新的直连记录挤出窗口，列表整块变空。
+      const d = await api.getLive("", undefined, "entry");
+      records.value = d?.records || [];
     } else {
       const d = await api.getLive(floatService.value);
       records.value = d?.records || [];

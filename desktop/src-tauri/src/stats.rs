@@ -1381,23 +1381,29 @@ pub fn get_live(
     service: &str,
     service_id: &str,
     primary: &str,
+    model: &str,
+    via: &str,
 ) -> Result<Value, String> {
-    // 缓存 key 带上日期：跨天时避免命中昨天日期的旧缓存（防御旧记录混入新列表）
+    // 缓存 key 带上日期：跨天时避免命中昨天日期的旧缓存（防御旧记录混入新列表）；
+    // 同时带上 model / via：不同过滤条件的作用域必须各占一个槽，
+    // 否则聚合视图与全部视图交替轮询会互相命中、列表口径来回跳。
     let today_str = chrono::Local::now().format("%Y-%m-%d").to_string();
     let key = format!(
-        "{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}",
         dir.to_string_lossy(),
         service,
         service_id,
         primary,
-        today_str
+        today_str,
+        model,
+        via
     );
     if let Some(cache) = &*LIVE_CACHE.lock().unwrap() {
         if let Some(v) = cache.get(&key) {
             return Ok(v);
         }
     }
-    let out = get_live_impl(dir, service, service_id, primary)?;
+    let out = get_live_impl(dir, service, service_id, primary, model, via)?;
     LIVE_CACHE
         .lock()
         .unwrap()
@@ -1411,20 +1417,25 @@ fn get_live_impl(
     service: &str,
     service_id: &str,
     primary: &str,
+    model: &str,
+    via: &str,
 ) -> Result<Value, String> {
     let pricing = load_pricing(dir);
     let aliases = load_account_aliases(dir);
     let (_svc_total, no_cost_services) = load_services_pricing(dir);
     let today_str = chrono::Local::now().format("%Y-%m-%d").to_string();
     let month_cum = build_month_cum(dir, &today_str[..7]);
-    // 选中入口时按入口维度过滤（在截断之前，避免稀疏流量被挤出最近若干条）
-    let (service_v, service_id_v, via_v) = normalize_entry_selector(dir, service, service_id, "");
+    // 选中入口时按入口维度过滤（查询目标就是入口时把服务选择归一为 via=entry）
+    let (service_v, service_id_v, via_v) = normalize_entry_selector(dir, service, service_id, via);
     let (service, service_id) = (service_v.as_str(), service_id_v.as_str());
     let entry_identity = load_entry_identity(dir);
     // 按完整时间戳降序取最近 80 条：时间戳是 0 填充 ISO 字符串，字典序即时间序，
     // 不依赖 jsonl 行顺序（写进程时钟抖动/交错时依然严格按时间排序）；
     // 再按 timestamp 的日期段过滤：当天文件里可能残留跨天写入的旧时间戳记录
     // （写进程跨午夜/系统时钟回拨），实时列表只应展示当天。
+    // 作用域过滤（服务选择 + via/入口维度 + 模型）必须发生在 truncate 之前：
+    // 否则聚合入口这类稀疏流量会被更新的直连记录挤出最近 80 条，列表显示空、
+    // 与同一作用域的 KPI 对不上。
     let mut records: Vec<Value> = read_records(
         &dir,
         &today_str,
@@ -1440,6 +1451,7 @@ fn get_live_impl(
             .unwrap_or("")
             .starts_with(&today_str)
             && record_in_scope(r, service, service_id, primary, &via_v, &entry_identity)
+            && matches_model(r, model)
     })
     .collect();
     records.sort_by(|a, b| {
@@ -1458,6 +1470,8 @@ fn get_live_impl(
 static DAILY_CACHE: Mutex<Option<SlotCache>> = Mutex::new(None);
 
 /// 返回 [start, end] 区间内每日请求数（热力图用），含 0 值补全。
+/// model / via 与 get_stats 同一口径：日历格子的数字跟随当前模型过滤与聚合作用域，
+/// 不再恒定取全量。
 pub fn get_daily(
     dir: &Path,
     service: &str,
@@ -1465,15 +1479,20 @@ pub fn get_daily(
     primary: &str,
     start: &str,
     end: &str,
+    model: &str,
+    via: &str,
 ) -> Result<Value, String> {
+    // 缓存键带上 model / via：不同过滤条件各自占槽，避免互相命中旧口径的结果
     let key = format!(
-        "{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}",
         dir.to_string_lossy(),
         service,
         service_id,
         primary,
         start,
-        end
+        end,
+        model,
+        via
     );
     if let Some(cache) = &*DAILY_CACHE.lock().unwrap() {
         if let Some(v) = cache.get(&key) {
@@ -1483,8 +1502,9 @@ pub fn get_daily(
     let pricing = load_pricing(dir);
     let aliases = load_account_aliases(dir);
     let (_svc_total, no_cost_services) = load_services_pricing(dir);
-    // 选中入口时只统计该入口转发的请求（日历与其余卡片同口径）
-    let (service_v, service_id_v, via_v) = normalize_entry_selector(dir, service, service_id, "");
+    // 选中入口时只统计该入口转发的请求（日历与其余卡片同口径）；
+    // via 由前端按当前作用域传入（聚合 = "entry"），查询目标本身是入口时同样归一为入口维度
+    let (service_v, service_id_v, via_v) = normalize_entry_selector(dir, service, service_id, via);
     let (service, service_id) = (service_v.as_str(), service_id_v.as_str());
     let entry_identity = load_entry_identity(dir);
     let s = NaiveDate::parse_from_str(start, "%Y-%m-%d")
@@ -1511,10 +1531,10 @@ pub fn get_daily(
         let mut cost = 0.0f64;
         // token 口径与顶部 KPI 一致：input + cache_read + output（不含 cache_write）
         let mut tokens = 0i64;
-        for r in recs
-            .iter()
-            .filter(|r| record_in_scope(r, service, service_id, primary, &via_v, &entry_identity))
-        {
+        for r in recs.iter().filter(|r| {
+            record_in_scope(r, service, service_id, primary, &via_v, &entry_identity)
+                && matches_model(r, model)
+        }) {
             req += 1;
             cost += r["cost"].as_f64().unwrap_or(0.0);
             tokens += r["input_tokens"].as_i64().unwrap_or(0)
@@ -1748,14 +1768,24 @@ mod tests {
         assert_eq!(c2["series"].as_array().unwrap().len(), 0);
 
         // 热力图：每日请求数
-        let dl = get_daily(&dir.join("cache_stats"), "svc1", "", "svc1", &prev_ds, &ds).unwrap();
+        let dl = get_daily(
+            &dir.join("cache_stats"),
+            "svc1",
+            "",
+            "svc1",
+            &prev_ds,
+            &ds,
+            "",
+            "",
+        )
+        .unwrap();
         let arr = dl["daily"].as_array().unwrap();
         assert_eq!(arr.len(), 2);
         assert_eq!(arr[1]["requests"], 3);
         // token 口径 = input + cache_read + output：每条 1000+400+200 = 1600，3 条共 4800
         assert_eq!(arr[1]["tokens"], 4800);
 
-        let live = get_live(&dir.join("cache_stats"), "svc1", "", "svc1").unwrap();
+        let live = get_live(&dir.join("cache_stats"), "svc1", "", "svc1", "", "").unwrap();
         assert_eq!(live["records"].as_array().unwrap().len(), 3);
 
         let _ = fs::remove_dir_all(&dir);
@@ -1916,7 +1946,7 @@ mod tests {
         )
         .unwrap();
 
-        let live = get_live(&dir.join("cache_stats"), "svc1", "", "svc1").unwrap();
+        let live = get_live(&dir.join("cache_stats"), "svc1", "", "svc1", "", "").unwrap();
         let arr = live["records"].as_array().unwrap();
         assert_eq!(arr.len(), 2, "昨天的记录不应出现在实时列表");
         assert_eq!(arr[0]["timestamp"], format!("{today}T10:30:00"));
@@ -2510,6 +2540,173 @@ mod tests {
         // 直连流量不会被算进入口份额
         let direct_only = get_stats(&stats, "", "", "", "yesterday", None, None, "", "").unwrap();
         assert_eq!(direct_only["rangeAgg"]["requests"], 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 日历（get_daily）跟随当前作用域：via 与模型过滤在记录层生效，
+    /// 数字与同一作用域的 KPI/图表一致；缓存键区分过滤条件，互不串槽。
+    #[test]
+    fn get_daily_follows_via_and_model_scope() {
+        let dir = std::env::temp_dir().join(format!("o2a_daily_scope_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("cache_stats")).unwrap();
+        let now = chrono::Local::now();
+        let date = now.format("%Y-%m-%d").to_string();
+        let hour = now.format("%H").to_string();
+        let rec = |model: &str, minute: &str, entry: bool| {
+            let mut v = json!({
+                "timestamp": format!("{date}T{hour}:{minute}:00"),
+                "service": "svc1",
+                "model": model,
+                "input_tokens": 100,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": 10,
+                "cost": 0.01,
+            });
+            if entry {
+                v["via"] = json!("entry");
+                v["entry_id"] = json!("svc-entry");
+            }
+            format!("{}\n", serde_json::to_string(&v).unwrap())
+        };
+        let mut jsonl = String::new();
+        jsonl.push_str(&rec("m1", "10", true)); // 入口 + m1
+        jsonl.push_str(&rec("m1", "11", true)); // 入口 + m1
+        jsonl.push_str(&rec("m2", "12", true)); // 入口 + m2
+        jsonl.push_str(&rec("m1", "13", false)); // 直连 + m1
+        jsonl.push_str(&rec("m2", "14", false)); // 直连 + m2
+        fs::write(dir.join("cache_stats").join(format!("{date}.jsonl")), jsonl).unwrap();
+        fs::write(
+            dir.join("config.json"),
+            json!({
+                "cache_stats_dir": "cache_stats",
+                "entry": {"enabled": true, "port": 11010},
+                "services": [{"id": "svc-x", "comment": "svc1", "listen_address": 11011, "model": "m1"}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let stats = dir.join("cache_stats");
+        let daily = |model: &str, via: &str| {
+            let v = get_daily(&stats, "svc1", "", "svc1", &date, &date, model, via).unwrap();
+            let row = &v["daily"][0];
+            (
+                row["requests"].as_i64().unwrap(),
+                row["tokens"].as_i64().unwrap(),
+            )
+        };
+
+        // 空 via + 空模型 = 全量 5 条（与「全部」视图口径一致）
+        assert_eq!(daily("", "").0, 5, "空过滤应统计全部记录");
+        // via=entry 只算入口的 3 条，token 也只含入口记录
+        assert_eq!(daily("", "entry").0, 3, "日历应只统计入口转发流量");
+        assert_eq!(daily("", "entry").1, 3 * 110, "入口口径的 token 也不含直连");
+        // 模型过滤在日历上生效（全量与入口作用域都减半/收窄）
+        assert_eq!(daily("m1", "").0, 3, "模型过滤应作用于全量日历");
+        assert_eq!(daily("m2", "").0, 2);
+        // 两个维度叠加：入口 + m1
+        assert_eq!(daily("m1", "entry").0, 2, "via 与模型过滤应同时生效");
+        // 不存在的模型：区间内每天归零，但不报错
+        assert_eq!(daily("nope", "").0, 0);
+        // 过滤条件不同 → 缓存键不同：上面连续多次调用若串槽会互相污染，
+        // 这里的断言结果即证明缓存按 (model, via) 分区
+        assert_eq!(daily("", "").0, 5, "回到全量口径不应命中入口槽位");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 实时列表（get_live）先按作用域过滤、再截断最近 80 条：
+    /// 入口流量稀疏（100 条直连 + 3 条入口，且直连时间更新）时仍必须返回那 3 条。
+    /// 修复前列表先截断后过滤（或由前端在截断后的结果上再按 via 过滤），
+    /// 这 3 条会被更新更近的直连记录挤出 80 条窗口，列表恒为空。
+    #[test]
+    fn get_live_filters_before_truncating() {
+        let dir = std::env::temp_dir().join(format!("o2a_live_scope_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("cache_stats")).unwrap();
+        let now = chrono::Local::now();
+        let date = now.format("%Y-%m-%d").to_string();
+        let hour = now.format("%H").to_string();
+        let rec = |model: &str, ts: &str, entry: bool| {
+            let mut v = json!({
+                "timestamp": ts.to_string(),
+                "service": "svc1",
+                "model": model,
+                "input_tokens": 100,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": 10,
+                "cost": 0.01,
+            });
+            if entry {
+                v["via"] = json!("entry");
+                v["entry_id"] = json!("svc-entry");
+            }
+            format!("{}\n", serde_json::to_string(&v).unwrap())
+        };
+        let mut jsonl = String::new();
+        // 稀疏入口流量：时间更早，且只有 3 条
+        jsonl.push_str(&rec("m1", &format!("{date}T{hour}:00:01"), true));
+        jsonl.push_str(&rec("m1", &format!("{date}T{hour}:00:02"), true));
+        jsonl.push_str(&rec("m2", &format!("{date}T{hour}:00:03"), true));
+        // 100 条直连：时间全部晚于入口记录，按时间倒序正好占满最近 80 条
+        for i in 0..100 {
+            let minute = i / 60 + 1; // 01 / 02 分钟
+            let sec = i % 60;
+            jsonl.push_str(&rec(
+                "m1",
+                &format!("{date}T{hour}:{minute:02}:{sec:02}"),
+                false,
+            ));
+        }
+        fs::write(dir.join("cache_stats").join(format!("{date}.jsonl")), jsonl).unwrap();
+        fs::write(
+            dir.join("config.json"),
+            json!({
+                "cache_stats_dir": "cache_stats",
+                "entry": {"enabled": true, "port": 11010},
+                "services": [{"id": "svc-x", "comment": "svc1", "listen_address": 11011, "model": "m1"}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let stats = dir.join("cache_stats");
+        let live = |model: &str, via: &str| {
+            get_live(&stats, "svc1", "", "svc1", model, via).unwrap()["records"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+
+        // 全部作用域：只有最近 80 条直连（截断仍在过滤之后生效）
+        assert_eq!(live("", "").len(), 80, "全量作用域仍截断到最近 80 条");
+        // 入口作用域：3 条稀疏入口记录必须全部返回（修复前这里会是 0）
+        let entry = live("", "entry");
+        assert_eq!(
+            entry.len(),
+            3,
+            "入口流量稀疏时不能被截断窗口挤掉: {}",
+            entry.len()
+        );
+        assert!(
+            entry.iter().all(|r| r["entry_id"] == "svc-entry"),
+            "返回项应全部是入口记录"
+        );
+        // 时间是倒序（最新在前）
+        assert_eq!(entry[0]["timestamp"], format!("{date}T{hour}:00:03"));
+        // 模型过滤叠加：入口 + m1 = 2 条
+        let entry_m1 = live("m1", "entry");
+        assert_eq!(entry_m1.len(), 2, "模型过滤应在入口作用域内生效");
+        // 模型过滤单独生效：全量里 m2 只有 1 条（那 1 条入口记录）
+        assert_eq!(live("m2", "").len(), 1);
+        // 查询目标本身就是入口（显示名）时同样归一为入口维度，无需前端再过滤
+        let by_entry_name = get_live(&stats, "聚合", "", "聚合", "", "").unwrap()["records"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert_eq!(by_entry_name, 3, "入口显示名应等价于 via=entry");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
