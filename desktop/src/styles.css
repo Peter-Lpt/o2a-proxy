@@ -879,3 +879,21 @@ form input[type="checkbox"], .acc-edit input[type="checkbox"] { accent-color: va
 .proto-row { display: flex; align-items: baseline; gap: 8px; font-size: 10.5px; margin: -4px 0 9px; }
 .proto-lbl { color: var(--muted-2); flex: none; }
 .proto-val { color: var(--muted); font-family: var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 配置读取失败横幅：常驻在面板顶部，直到读取成功 */
+.load-error {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  font-size: 11px;
+  color: #b42318;
+  background: #fef3f2;
+  border-bottom: 1px solid #fecdca;
+}
+.load-error span {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

@@ -484,9 +484,28 @@ fn position_panel(app: &tauri::AppHandle, win: &tauri::WebviewWindow) -> Result<
 
 #[tauri::command]
 fn read_config(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    // auth.json 存在但读不出来时必须显式报错：静默降级会让面板显示"Key 全空"，
+    // 用户以为是自己的配置丢了（保存侧虽已拒绝覆盖，但展示不能骗人）。
+    read_auth_checked(&state)?;
     let mut cfg = read_config_value(&state)?;
     ensure_service_ids_with_registry(&state, &mut cfg);
     Ok(cfg)
+}
+
+/// 读取 auth.json：文件不存在 = 空（首次使用）；存在但读/解析失败 = Err。
+fn read_auth_checked(state: &AppState) -> Result<serde_json::Value, String> {
+    let p = auth_path(state);
+    match std::fs::read_to_string(&p) {
+        Ok(s) => serde_json::from_str::<serde_json::Value>(&s).map_err(|e| {
+            format!(
+                "{} 内容无法解析：{e}；面板不会显示账号 Key，保存已被拒绝。请先修复该文件或从 {}.bak 恢复",
+                p.display(),
+                p.display()
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::json!({})),
+        Err(e) => Err(format!("{} 读取失败：{e}", p.display())),
+    }
 }
 
 /// 服务 id 登记表（comment → id），与 config.json 同目录（service_ids.json）。
@@ -796,7 +815,22 @@ fn save_config(state: State<'_, AppState>, mut cfg: serde_json::Value) -> Result
     let auth_json = serde_json::Value::Object(auth_obj);
     // 落盘走 save_config_files：先校验磁盘现状（存在但不可解析即拒绝保存），
     // 再各自「临时文件 + sync + 备份 + rename」原子写，避免截断式覆盖。
-    save_config_files(&config_path(&state), &auth_path(&state), &cfg, &auth_json)
+    save_config_files(&config_path(&state), &auth_path(&state), &cfg, &auth_json)?;
+    // 保存后的一致性：配置里已关闭聚合但进程还在跑 —— 关掉就得真的停，
+    // 否则端口继续被占、之后所有保存又都不会再热重载它（热重载门看 enabled）。
+    let was_running = crate::proxy::entry_running(&state);
+    if should_stop_entry_on_save(was_running, crate::proxy::entry_enabled(&state)) {
+        match crate::proxy::stop_entry(&state) {
+            Ok(()) => eprintln!("聚合已在保存后停止监听（配置里已关闭）"),
+            Err(e) => eprintln!("聚合关闭后停止监听失败: {e}"),
+        }
+    }
+    Ok(())
+}
+
+/// 保存后是否需要停掉运行中的入口：配置里已关闭、但进程还在跑。
+fn should_stop_entry_on_save(entry_running: bool, enabled_now: bool) -> bool {
+    entry_running && !enabled_now
 }
 
 #[tauri::command]
@@ -2103,6 +2137,50 @@ mod tests {
         assert!(err.contains("无法解析"), "err = {err}");
         assert!(ensure_parsable(&dir).is_err(), "目录不可按文件读取");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 保存后是否要停掉运行中的入口：只有"在跑但配置里已关闭"才停。
+    #[test]
+    fn stop_entry_on_save_truth_table() {
+        assert!(should_stop_entry_on_save(true, false), "关掉就得真停");
+        assert!(!should_stop_entry_on_save(true, true), "仍启用则不动");
+        assert!(!should_stop_entry_on_save(false, false), "本来没跑");
+        assert!(!should_stop_entry_on_save(false, true));
+    }
+
+    /// auth.json 读取：不存在 = 空；存在但解析失败 = Err（面板要显式报错，不能静默成空 Key）。
+    #[test]
+    fn read_auth_checked_distinguishes_missing_and_broken() {
+        let root = std::env::temp_dir().join(format!("o2a-auth-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = AppState {
+            root: root.clone(),
+            engine_binary: None,
+            settings_file: root.join("settings.json"),
+            persistent_config: false,
+            children: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            shared_float: Mutex::new(String::new()),
+            entry_port_seen: Mutex::new(None),
+        };
+        // 不存在 → 空对象（首次使用）
+        assert_eq!(read_auth_checked(&state).unwrap(), serde_json::json!({}));
+        // 合法 → 原样读出
+        std::fs::write(root.join("auth.json"), r#"{"acc-1":{"key":"sk-1"}}"#).unwrap();
+        assert_eq!(read_auth_checked(&state).unwrap()["acc-1"]["key"], "sk-1");
+        // 损坏 → Err，且提示里带路径与"保存已被拒绝"
+        std::fs::write(
+            root.join("auth.json"),
+            r#"{
+ "acc-1": ,
+}
+"#,
+        )
+        .unwrap();
+        let err = read_auth_checked(&state).unwrap_err();
+        assert!(err.contains("auth.json"), "{err}");
+        assert!(err.contains("保存已被拒绝"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

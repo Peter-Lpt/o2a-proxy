@@ -40,10 +40,15 @@ pub(crate) async fn send_stream_error(tx: &SseTx, msg: &str) -> bool {
 
 /// 流内错误帧（OpenAI 形状：无 event 名，`data: {"error": …}`）。
 /// Codex / OpenAI SDK 按体解析，不认 Anthropic 的 `type=error` 外形。
+///
+/// 体里同时带 `type: "error"`：Responses 协议的事件约定是靠顶层 `type` 分派的
+/// （`{"type":"error","error":{…}}`），只带 `error` 的帧会被按事件类型读取的客户端
+/// （Codex/Responses）当成未知事件忽略，中流错误因此不可见。原有的 `error` 对象
+/// 一个字都没改，按 `error.message` 读的 OpenAI SDK 读法继续成立——两种读法都能认。
 pub(crate) async fn send_openai_stream_error(tx: &SseTx, msg: &str) -> bool {
     let frame = format!(
         "data: {}\n\n",
-        serde_json::json!({"error": {"message": msg, "type": "api_error"}})
+        serde_json::json!({"type": "error", "error": {"message": msg, "type": "api_error"}})
     );
     tx.send(Ok(Bytes::from(frame))).await.is_ok()
 }
@@ -87,4 +92,32 @@ pub(crate) fn sse_response(rx: mpsc::Receiver<Result<Bytes, std::io::Error>>) ->
         stream_body,
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 中流错误帧必须两种读法都成立：Responses 事件分派读顶层 `type`，
+    /// OpenAI SDK 读 `error.message`。修复前帧体只有 `error`，前一种读法读不到，
+    /// 按事件类型解析的客户端会把错误帧当未知事件忽略。
+    #[tokio::test]
+    async fn openai_stream_error_frame_carries_type_and_error() {
+        let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+        assert!(send_openai_stream_error(&tx, "upstream read failed: boom").await);
+        drop(tx);
+        let frame = rx.recv().await.unwrap().unwrap();
+        let text = String::from_utf8(frame.to_vec()).unwrap();
+        let body = text
+            .strip_prefix("data: ")
+            .unwrap_or_else(|| panic!("错误帧必须是 data: 帧: {text}"));
+        let v: Value = serde_json::from_str(body.trim()).unwrap();
+        // 新增的事件类型字段（Responses 读法）
+        assert_eq!(v["type"], "error");
+        // 既有字段原样保留（OpenAI SDK 读法）
+        assert_eq!(v["error"]["type"], "api_error");
+        assert_eq!(v["error"]["message"], "upstream read failed: boom");
+        // 顶层只有 type 与 error，没有夹带别的字段
+        assert_eq!(v.as_object().unwrap().len(), 2, "{v}");
+    }
 }

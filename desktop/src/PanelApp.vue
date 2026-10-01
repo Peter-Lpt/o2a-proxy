@@ -1,5 +1,11 @@
 <template>
   <div class="popover">
+    <!-- 配置/密钥读取失败时给常驻提示：面板此时显示的是空配置，不能让人误以为配置丢了 -->
+    <div v-if="configLoadError" class="load-error" :title="configLoadError">
+      <Icon name="alert" :size="11" />
+      <span>配置读取失败：{{ configLoadError }}（此时不会写入；请修复 config.json / auth.json 或从 .bak 恢复）</span>
+      <button type="button" class="btn btn-sm" @click="reloadConfigFromDisk">重试</button>
+    </div>
     <header class="head">
       <div class="brand">
         <span class="logo"><Icon name="swap" :size="15" /></span>
@@ -252,6 +258,8 @@ function onTabsWheel(e: WheelEvent) {
   el.scrollLeft += dx;
 }
 const offError = ref("");
+/** 配置/密钥读取失败的原因（非空时面板顶部常驻横幅，避免"看起来配置是空的"）。 */
+const configLoadError = ref("");
 const theme = ref<Theme>(getTheme());
 const tabEdgeL = ref(false);
 const tabEdgeR = ref(false);
@@ -669,6 +677,7 @@ const offMeta = computed(() => {
 async function loadConfig() {
   try {
     const prev = selectedSvc.value;
+    configLoadError.value = "";
     const prevEntry = selected.value === "__entry__"; // 聚合选中：重载后保持，不走服务重新关联
     const prevId = prev?.id || null;
     const prevName = prev?.comment || (prevEntry || selected.value === ALL ? null : selected.value);
@@ -708,10 +717,20 @@ async function loadConfig() {
       selectedSvc.value = null;
     }
   } catch (e: any) {
+    configLoadError.value = String(e);
     showToast("读取配置失败: " + e, "error");
+  }
+  if (!configLoadError.value) {
+    configLoadError.value = "";
   }
   snapCfg();
   restartOnlySnapshot = restartOnlySignature();
+}
+
+/** 修复磁盘文件后手动重试读取（loadConfig 成功即自动清除横幅）。 */
+async function reloadConfigFromDisk() {
+  await loadConfig();
+  await loadStatus();
 }
 
 // 配置位置应用/恢复后（ServicesView）重新加载配置与状态
@@ -1199,6 +1218,9 @@ async function saveConfig() {
   normalizeConfig();
   // 保存前先记下「重启才生效」的字段有没有变（loadConfig 之后就无法再比）
   const restartOnlyDirty = restartOnlySignature() !== restartOnlySnapshot;
+  // 保存前记下聚合的运行/启用态：保存后据此判断是否"关掉即停"
+  const entryWasRunning = entryRunning.value;
+  const entryWasEnabled = !!entryCfg.value.enabled;
   try {
     const removed = computeRemovedServices(status.services || [], cfg.services || []);
     await api.saveConfig(cfg);
@@ -1209,6 +1231,10 @@ async function saveConfig() {
       await api.stopService(n).catch(() => {});
     }
     //  热加载：优先触发热重载（原地生效，无需重启）；失败则回退"重启生效"提示
+    if (entryWasEnabled && entryWasRunning && !entryCfg.value.enabled) {
+      // 配置里已关闭聚合：Rust 侧保存后会停掉进程，这里只做明确反馈
+      showToast("聚合已关闭：入口进程已停止监听", "info");
+    }
     if (anyRunning.value) {
       try {
         const res: any = await api.reloadEngine();

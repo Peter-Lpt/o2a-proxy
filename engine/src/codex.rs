@@ -326,6 +326,18 @@ async fn pump_passthrough(
     // 与 direct / claude 收尾路径统一口径；只用「是否转发了任意行」会把
     // 只发心跳注释的流误判成成功，且空 usage 会被 stats_sink 短路成零记录。
     let mut saw_data = false;
+    // Responses 整包透传的终止事件账本（仅 responses_usage=true 时填写）：
+    // - saw_terminal：上游自己发过终止事件（response.completed / response.failed /
+    //   response.incomplete）就不再补发，正常流的帧序列一个字都不变；
+    // - resp_base：上游首个 Response 对象（通常来自 response.created）的快照，
+    //   补发事件以它为基底，id / created_at / model 等字段与上游保持一致；
+    // - output_items：上游自己发过的 response.output_item.done 条目，原样收进补发
+    //   事件的 response.output，item id 与客户端已收到的增量事件对得上；
+    // - raw_usage：上游 response.usage 原样（Responses 形状）留存，供补发事件回填。
+    let mut saw_terminal = false;
+    let mut resp_base: Option<Value> = None;
+    let mut output_items: Vec<Value> = Vec::new();
+    let mut raw_usage: Option<Value> = None;
     loop {
         let chunk = match next_chunk_bounded(&mut up, first_seen, STREAM_TIMEOUT).await {
             Ok(Some(bytes)) => bytes,
@@ -336,6 +348,19 @@ async fn pump_passthrough(
                     tracing::error!("[codex][passthrough] {msg}");
                     send_openai_stream_error(tx, &msg).await;
                     return PumpOutcome::Error(msg);
+                }
+                // Responses 整包透传的 EOF 兜底：上游自己没发终止事件就关流
+                // （网关超时截断、上游实现只发 response.output_text.delta 等）时，
+                // 客户端会一直等终止事件。补一个与转换路径
+                // `ResponsesStreamTranslator::finish()` 同形状的 response.completed——
+                // 帧结构与上游自己发的 completed 一致（type + response.status=completed），
+                // 让客户端能正常收尾。上游发过终止事件时这里一个字都不发。
+                if responses_usage && !saw_terminal {
+                    let ev =
+                        responses_completed(resp_base.as_ref(), &output_items, raw_usage.as_ref());
+                    if !sse_send(tx, &ev).await {
+                        return PumpOutcome::ClientGone;
+                    }
                 }
                 return PumpOutcome::Completed;
             }
@@ -375,8 +400,34 @@ async fn pump_passthrough(
                 continue;
             };
             if responses_usage {
+                // EOF 补发终止事件所需的素材（只在 responses_usage 时有意义，见本函数 EOF 分支）
+                if let Some(resp) = chunk.get("response").filter(|v| v.is_object()) {
+                    if resp_base.is_none() {
+                        resp_base = Some(resp.clone());
+                    }
+                    if let Some(u) = resp
+                        .get("usage")
+                        .filter(|v| v.as_object().is_some_and(|o| !o.is_empty()))
+                    {
+                        raw_usage = Some(u.clone());
+                    }
+                }
+                let ty = chunk.get("type").and_then(|v| v.as_str());
+                // 上游自己发过的终止事件：记下来，EOF 时不再补发
+                if matches!(
+                    ty,
+                    Some("response.completed" | "response.failed" | "response.incomplete")
+                ) {
+                    saw_terminal = true;
+                }
+                // 上游自己收尾的 item：原样收进补发事件的 response.output
+                if ty == Some("response.output_item.done") {
+                    if let Some(item) = chunk.get("item").filter(|v| v.is_object()) {
+                        output_items.push(item.clone());
+                    }
+                }
                 // Responses：usage 在 response.completed 事件中
-                if chunk.get("type").and_then(|v| v.as_str()) == Some("response.completed") {
+                if ty == Some("response.completed") {
                     let resp = chunk.get("response").cloned().unwrap_or(json!({}));
                     let u = resp.get("usage").cloned().unwrap_or(Value::Null);
                     if u.as_object().is_some_and(|o| !o.is_empty()) {
@@ -413,6 +464,27 @@ async fn pump_passthrough(
             }
         }
     }
+}
+
+/// Responses 整包透传在 EOF 缺终止事件时补发的 `response.completed`。
+///
+/// 形状对齐转换路径 `ResponsesStreamTranslator::finish()` 的最后一个事件
+/// （`{"type": "response.completed", "response": {…}}`），因此与上游自己发的
+/// completed 同形：`response` 以上游首个 Response 对象（通常来自 `response.created`）
+/// 为基底，`status` 置 completed，`output` 用上游自己的 `response.output_item.done`
+/// 条目，`usage` 用上游原样 Responses usage（上游从未报过则为 null，与 translator
+/// 缺省 usage 一致）。上游一个 Response 对象都没发时退回最小骨架，只保证
+/// 客户端能认出的终止事件外形。
+fn responses_completed(base: Option<&Value>, output: &[Value], usage: Option<&Value>) -> Value {
+    let mut resp = match base {
+        Some(v) if v.is_object() => v.clone(),
+        _ => json!({"id": "", "object": "response", "model": "", "output": []}),
+    };
+    resp["object"] = json!("response");
+    resp["status"] = json!("completed");
+    resp["output"] = Value::Array(output.to_vec());
+    resp["usage"] = usage.cloned().unwrap_or(Value::Null);
+    json!({"type": "response.completed", "response": resp})
 }
 
 // ---------------------------------------------------------------------------
@@ -1167,6 +1239,70 @@ mod tests {
         .await
     }
 
+    /// Responses 整包透传（api=openai-responses + upstream=responses）的服务副本：
+    /// 只有这个组合才走 `passthrough(..., responses_usage=true)`。
+    fn responses_passthrough_service() -> o2a_config::Service {
+        let mut svc = service(OpenaiApi::OpenaiResponses);
+        svc.upstream_api = UpstreamApi::OpenaiResponses;
+        svc
+    }
+
+    /// mock 上游：先下发一条 SSE 行，随后让 body 流返回错误（连接中途断开，
+    /// 客户端读到的是读错误而不是干净 EOF，用于验证流内错误帧）。
+    /// 首帧与错误之间留一点间隔：body 第一帧就报错时 hyper 会在写出响应头之前
+    /// 终止整个请求，客户端看到的是连接失败而不是"中流断开"。
+    async fn spawn_broken_sse_upstream(first_line: String) -> String {
+        let handler = move |_req: axum::extract::Request| {
+            let first = first_line.clone();
+            async move {
+                let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
+                tokio::spawn(async move {
+                    if tx.send(Ok(first.into_bytes())).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = tx
+                        .send(Err(std::io::Error::other("upstream connection reset")))
+                        .await;
+                });
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from_stream(
+                        tokio_stream::wrappers::ReceiverStream::new(rx),
+                    ))
+                    .unwrap()
+            }
+        };
+        serve_router(
+            axum::Router::new()
+                .route("/{*tail}", axum::routing::post(handler))
+                .with_state(()),
+        )
+        .await
+    }
+
+    /// 解析客户端收到的 SSE 文本为 (事件类型, JSON)：
+    /// 类型优先取 `event:` 行，退化为帧体 `type` 字段（整包透传的上游帧只有 data 行）。
+    fn parse_sse(text: &str) -> Vec<(String, Value)> {
+        let mut out = Vec::new();
+        let mut cur_type: Option<String> = None;
+        for line in text.lines() {
+            if let Some(t) = line.strip_prefix("event: ") {
+                cur_type = Some(t.to_string());
+            } else if let Some(d) = line.strip_prefix("data: ") {
+                let v: Value = serde_json::from_str(d.trim()).unwrap_or(Value::Null);
+                let ty = cur_type
+                    .clone()
+                    .or_else(|| v.get("type").and_then(|t| t.as_str()).map(String::from))
+                    .unwrap_or_default();
+                out.push((ty, v));
+                cur_type = None;
+            }
+        }
+        out
+    }
+
     /// Responses→Chat 转换后的非流式分支（api=openai-responses + upstream=completions）。
     async fn run_responses_nonstream(upstream_body: Value) -> Vec<Captured> {
         let base = spawn_json_upstream(upstream_body).await;
@@ -1446,5 +1582,207 @@ mod tests {
             1,
             "空 usage 只有带 error 才落盘: {text}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // 流式收尾：Responses 整包透传的 EOF 终止事件 / 中流错误帧形状
+    // -----------------------------------------------------------------------
+
+    /// 整包透传（上游即 Responses 形状）上游只发 created + 文本增量就关流、
+    /// 没有 `response.completed`：EOF 必须补一个终止事件，客户端才收得了尾。
+    /// 修复前该断言失败——流里一个 `response.completed` 都没有（`events` 只剩
+    /// created 与 delta），客户端只能一直等终止事件。
+    #[tokio::test]
+    async fn responses_passthrough_eof_synthesizes_terminal_event() {
+        let lines = vec![
+            format!(
+                "data: {}\n\n",
+                json!({"type": "response.created", "response": {
+                    "id": "resp_up", "object": "response", "model": "m-up",
+                    "created_at": 7, "status": "in_progress", "output": []}})
+            ),
+            format!(
+                "data: {}\n\n",
+                json!({"type": "response.output_text.delta", "item_id": "msg_0",
+                       "output_index": 0, "content_index": 0, "delta": "Hi"})
+            ),
+        ];
+        let base = spawn_sse_upstream(lines, Duration::from_millis(5)).await;
+        let (status, body, recs) = post_full(
+            responses_passthrough_service(),
+            &base,
+            "/v1/responses",
+            json!({"model": "x", "input": "hi", "stream": true}),
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        let events = parse_sse(&String::from_utf8_lossy(&body));
+        let completed: Vec<&Value> = events
+            .iter()
+            .filter(|(t, _)| t == "response.completed")
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(
+            completed.len(),
+            1,
+            "EOF 必须补发且只补一个终止事件: {events:?}"
+        );
+        // 形状与转换路径 tr.finish() 的 response.completed 一致；基底取上游 created
+        let ev = completed[0];
+        assert_eq!(ev["response"]["status"], "completed");
+        assert_eq!(ev["response"]["id"], "resp_up");
+        assert_eq!(ev["response"]["model"], "m-up");
+        assert!(ev["response"]["output"].is_array(), "{ev}");
+        assert!(ev["response"]["usage"].is_null(), "{ev}");
+        // 这次流仍然只留一条统计、不算错误
+        assert_eq!(recs.len(), 1, "补发终止事件后仍要留一条统计: {recs:?}");
+        assert!(recs[0].2.is_none(), "{recs:?}");
+    }
+
+    /// 对照组：上游自己发完 `response.completed` → 整包透传的帧序列必须逐字节
+    /// 不变，不许重复补发（终止事件只出现一次）。这条同时钉住"正常路径一个字都不改"。
+    #[tokio::test]
+    async fn responses_passthrough_upstream_completed_is_not_duplicated() {
+        let lines = vec![
+            format!(
+                "data: {}\n\n",
+                json!({"type": "response.created", "response": {
+                    "id": "resp_up", "object": "response", "model": "m-up",
+                    "created_at": 7, "status": "in_progress", "output": []}})
+            ),
+            format!(
+                "data: {}\n\n",
+                json!({"type": "response.output_text.delta", "item_id": "msg_0",
+                       "output_index": 0, "content_index": 0, "delta": "Hi"})
+            ),
+            format!(
+                "data: {}\n\n",
+                json!({"type": "response.completed", "response": {
+                    "id": "resp_up", "object": "response", "model": "m-up",
+                    "status": "completed",
+                    "output": [{"id": "msg_0", "type": "message", "role": "assistant",
+                                "status": "completed", "content": []}],
+                    "usage": {"input_tokens": 3, "output_tokens": 1}}})
+            ),
+        ];
+        let expected: String = lines.concat();
+        let base = spawn_sse_upstream(lines, Duration::from_millis(5)).await;
+        let (status, body, recs) = post_full(
+            responses_passthrough_service(),
+            &base,
+            "/v1/responses",
+            json!({"model": "x", "input": "hi", "stream": true}),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            expected,
+            "正常路径的帧序列必须逐字节不变"
+        );
+        let events = parse_sse(&expected);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|(t, _)| t == "response.completed")
+                .count(),
+            1,
+            "上游已发终止事件时不许再补: {events:?}"
+        );
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert!(recs[0].2.is_none(), "{recs:?}");
+        assert_eq!(recs[0].1["output_tokens"], 1);
+    }
+
+    /// 转换路径对照（Responses 入 → Chat 上游）：上游发完 finish_reason 就关流、
+    /// 没有 `[DONE]`，EOF 补全行为不受本次改动影响——done 事件照旧补出，
+    /// `response.completed` 恰好出现一次且带上 usage 尾块。
+    #[tokio::test]
+    async fn responses_conversion_eof_still_completes_once() {
+        let lines = vec![
+            format!(
+                "data: {}\n\n",
+                json!({"choices": [{"delta": {"content": "Hi"}, "finish_reason": null}]})
+            ),
+            format!(
+                "data: {}\n\n",
+                json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+            ),
+            // usage 尾块（choices 空）：EOF 补全的 completed 必须取到它
+            format!(
+                "data: {}\n\n",
+                json!({"choices": [], "usage": {"prompt_tokens": 4, "completion_tokens": 2}})
+            ),
+        ];
+        let base = spawn_sse_upstream(lines, Duration::from_millis(5)).await;
+        let (status, body, recs) = post_full(
+            service(OpenaiApi::OpenaiResponses),
+            &base,
+            "/v1/responses",
+            json!({"model": "x", "input": "hi", "stream": true}),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let events = parse_sse(&String::from_utf8_lossy(&body));
+        let types: Vec<&str> = events.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(
+            types,
+            vec![
+                "response.created",
+                "response.output_item.added",
+                "response.content_part.added",
+                "response.output_text.delta",
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+                "response.completed",
+            ],
+            "转换路径的 EOF 补全序列不应变化: {events:?}"
+        );
+        let completed = events
+            .iter()
+            .find(|(t, _)| t == "response.completed")
+            .unwrap();
+        assert_eq!(completed.1["response"]["status"], "completed");
+        assert_eq!(completed.1["response"]["usage"]["input_tokens"], 4);
+        assert_eq!(completed.1["response"]["usage"]["output_tokens"], 2);
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert!(recs[0].2.is_none(), "{recs:?}");
+    }
+
+    /// 上游中流断开 → 引擎发流内错误帧。Responses 协议靠顶层 `type` 分派事件，
+    /// 修复前帧体只有 `{"error":{…}}`，按事件类型读的客户端（Codex/Responses）
+    /// 会把它当成未知事件忽略、错误不可见；修复后同一帧必须同时含
+    /// `type:"error"` 与原有的 `error` 对象。
+    #[tokio::test]
+    async fn midstream_upstream_error_frame_carries_type_and_error() {
+        let first = format!(
+            "data: {}\n\n",
+            json!({"choices": [{"delta": {"content": "Hi"}, "finish_reason": null}]})
+        );
+        let base = spawn_broken_sse_upstream(first).await;
+        let (status, body, recs) = post_full(
+            service(OpenaiApi::OpenaiCompletions),
+            &base,
+            "/chat/completions",
+            json!({"model": "x", "messages": [{"role": "user", "content": "hi"}],
+                   "stream": true}),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let text = String::from_utf8_lossy(&body).to_string();
+        let events = parse_sse(&text);
+        let err = events
+            .iter()
+            .find(|(t, _)| t == "error")
+            .unwrap_or_else(|| panic!("必须收到流内错误帧: {text}"));
+        assert_eq!(err.1["type"], "error");
+        assert_eq!(err.1["error"]["type"], "api_error");
+        let msg = err.1["error"]["message"].as_str().unwrap_or_default();
+        assert!(msg.contains("upstream read failed"), "{text}");
+        // 三路收尾都要留记录：读错误同样不能静默
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert!(recs[0].2.is_some(), "{recs:?}");
     }
 }

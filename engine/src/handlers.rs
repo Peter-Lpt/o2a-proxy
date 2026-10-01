@@ -107,10 +107,19 @@ async fn handle_any(State(st): State<Arc<ServiceState>>, req: Request) -> Respon
         .map(|e| e.reloading.active())
         .unwrap_or(false);
     if engine_reloading && path != "/health" {
-        let mut resp = json_response(
-            &json!({"error": {"type": "api_error", "message": "service is reloading, retry shortly"}}),
-            StatusCode::SERVICE_UNAVAILABLE,
-        );
+        // 与同类错误一致：形状按客户端协议选（Anthropic 客户端要求顶层 type=error，
+        // 否则读不出错误内容）；Retry-After 头与响应体里的字段都给出重试提示。
+        let msg = "service is reloading, retry shortly";
+        let body = match st.service.read().unwrap_or_else(|e| e.into_inner()).mode() {
+            o2a_config::DispatchMode::Codex => json!({
+                "error": {"type": "api_error", "message": msg, "retry_after": 2},
+            }),
+            _ => json!({
+                "type": "error",
+                "error": {"type": "api_error", "message": msg, "retry_after": 2},
+            }),
+        };
+        let mut resp = json_response(&body, StatusCode::SERVICE_UNAVAILABLE);
         resp.headers_mut()
             .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
         return resp;
@@ -452,6 +461,55 @@ mod tests {
         let resp = req.send().await.unwrap();
         let status = resp.status();
         (status, resp.json::<Value>().await.unwrap_or(Value::Null))
+    }
+
+    /// 重载期间的 503 同样按客户端协议分形状（Anthropic 客户端需顶层 type=error），
+    /// 并带 Retry-After 头与 retry_after 字段。
+    #[tokio::test]
+    async fn reloading_503_body_follows_client_protocol() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+        std::fs::write(&cfg_path, "{}").unwrap();
+        let engine = Arc::new(crate::state::EngineState::new(cfg_path, None).unwrap());
+        // 占住重载标记：守卫 drop 之前引擎一直处于 reloading
+        let _guard = engine.reloading.try_begin().expect("取得重载标记");
+
+        for (client, openai_shape) in [(ClientKind::Anthropic, false), (ClientKind::Openai, true)] {
+            let mut svc = service("svc-503", "http://127.0.0.1:1/v1/chat/completions".into());
+            svc.client = client;
+            let st = Arc::new(ServiceState::with_sink(
+                svc,
+                Some(Arc::downgrade(&engine)),
+                Arc::new(crate::proxy::NoopSink),
+            ));
+            let router = build_router(st);
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                axum::serve(listener, router).await.unwrap();
+            });
+
+            let (status, body) = call(
+                "POST",
+                port,
+                "/v1/chat/completions",
+                Some("tok"),
+                Some(json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(body["error"]["retry_after"], 2);
+            if openai_shape {
+                assert!(
+                    body.get("type").is_none(),
+                    "OpenAI 形状不带顶层 type: {body}"
+                );
+            } else {
+                assert_eq!(body["type"], "error", "Anthropic 形状需顶层 type: {body}");
+            }
+        }
     }
 
     /// 方法门禁的两种错误体形状：状态码恒为 405、message 恒为门禁提示，形状随服务
