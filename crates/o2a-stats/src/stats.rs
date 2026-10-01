@@ -78,7 +78,35 @@ struct PricingSig(u128, u64);
 struct MonthCumCache {
     /// (月, 各文件 (路径, mtime 纳秒, size) 签名)
     key: (String, Vec<(PathBuf, i128, u64)>),
-    value: i64,
+    /// 当月 JSONL 文件（文件名已按字典序排序）
+    files: Vec<PathBuf>,
+    /// 文件级前缀和：prefix[i] = 前 i 个文件里**本账号**的 tokens 之和（prefix[0] = 0）。
+    /// 写侧取 last() 得"截至现在"的月累计；读侧取目标日期文件之前那一段做重放种子。
+    prefix: Vec<i64>,
+}
+
+/// 记录的账号（缺失按空串，与写入侧的过滤口径一致）。
+fn record_account(rec: &Value) -> &str {
+    rec.get("account").and_then(|v| v.as_str()).unwrap_or("")
+}
+
+/// 一条记录的 4 类 token 之和（额度冲抵 / 累计口径：input + cache_read + cache_write + output）。
+fn record_tokens(rec: &Value) -> i64 {
+    let get = |k: &str| rec.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
+    get("input_tokens")
+        + get("cache_read_tokens")
+        + get("cache_write_tokens")
+        + get("output_tokens")
+}
+
+/// 时间戳 → 自然月（`YYYY-MM`）。时间戳只用来定月份，不参与先后判定；
+/// 格式不足 7 位时回退当前月（老调用方可能传空串）。
+fn month_of_ts(ts: &str) -> String {
+    if ts.len() >= 7 {
+        ts[..7].to_string()
+    } else {
+        fmt_ts(now_local())[..7].to_string()
+    }
 }
 
 fn pricing_path_resolve(explicit: Option<&Path>) -> PathBuf {
@@ -396,20 +424,8 @@ impl CacheStats {
         }
     }
 
-    /// 本月早于 before_ts 的该账号 tokens 总和（(月, 文件签名) 缓存；free_quota /
-    /// cumulative_tier 冲抵口径：input+cache_read+cache_write+output，ts 严格早于）。
-    pub fn month_cumulative_tokens(&self, before_ts: &str) -> i64 {
-        let now = if before_ts.len() >= 10 {
-            &before_ts[..10]
-        } else {
-            ""
-        };
-        let month = if now.len() >= 7 {
-            now[..7].to_string()
-        } else {
-            fmt_ts(now_local())[..7].to_string()
-        };
-        // 文件集合 + 签名
+    /// 列出 `month`（`YYYY-MM`）当月的 JSONL 文件（`{month}-*.jsonl`），未排序。
+    fn month_files(&self, month: &str) -> Vec<PathBuf> {
         let mut files: Vec<PathBuf> = Vec::new();
         if let Ok(entries) = fs::read_dir(&self.cfg.stats_dir) {
             let prefix = format!("{month}-");
@@ -421,9 +437,13 @@ impl CacheStats {
                 }
             }
         }
-        files.sort();
+        files
+    }
+
+    /// 当月文件的 (路径, mtime 纳秒, size) 签名，用于判断缓存是否仍然有效。
+    fn month_files_sig(files: &[PathBuf]) -> Vec<(PathBuf, i128, u64)> {
         let mut sig: Vec<(PathBuf, i128, u64)> = Vec::new();
-        for f in &files {
+        for f in files {
             if let Ok(meta) = fs::metadata(f) {
                 let ns = meta
                     .modified()
@@ -434,46 +454,88 @@ impl CacheStats {
                 sig.push((f.clone(), ns, meta.len()));
             }
         }
+        sig
+    }
+
+    /// 扫描当月全部 JSONL，按「追加顺序」（文件名字典序升序，文件内行序）算出本账号的
+    /// tokens 文件级前缀和：`prefix[i]` = 前 i 个文件的 tokens 之和（`prefix[0] = 0`）。
+    ///
+    /// 结果按 (月, 文件签名) 缓存：一次 `load_day_summary` 里整月只扫一遍，
+    /// 不会每条记录重扫一遍月份目录。文件被追加后 size 变化 → 签名变化 → 下次自动重算。
+    fn month_file_prefix(&self, month: &str) -> (Vec<PathBuf>, Vec<i64>) {
+        let mut files = self.month_files(month);
+        files.sort();
+        let sig = Self::month_files_sig(&files);
         {
             let cache = self.month_cum_cache.lock().unwrap();
             if let Some(c) = cache.as_ref() {
                 if c.key.0 == month && c.key.1 == sig {
-                    return c.value;
+                    return (c.files.clone(), c.prefix.clone());
                 }
             }
         }
-        let mut total = 0i64;
+        let mut prefix: Vec<i64> = Vec::with_capacity(files.len() + 1);
+        prefix.push(0);
         for f in &files {
-            let Ok(content) = fs::read_to_string(f) else {
-                continue;
-            };
-            for line in content.lines() {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
+            let mut sum = 0i64;
+            if let Ok(content) = fs::read_to_string(f) {
+                for line in content.lines() {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let Ok(rec) = serde_json::from_str::<Value>(line) else {
+                        continue;
+                    };
+                    // 与写入侧一致：只按账号过滤（额度是账号级口径，跨服务合并），
+                    // 且不排除 error 记录 —— 写入时它们同样占用了累计位次。
+                    if record_account(&rec) != self.cfg.account {
+                        continue;
+                    }
+                    sum += record_tokens(&rec);
                 }
-                let Ok(rec) = serde_json::from_str::<Value>(line) else {
-                    continue;
-                };
-                let rts = rec.get("timestamp").and_then(|v| v.as_str()).unwrap_or("");
-                if rts >= before_ts {
-                    continue; // 字典序 = 时间序（严格早于才计入）
-                }
-                if rec.get("account").and_then(|v| v.as_str()).unwrap_or("") != self.cfg.account {
-                    continue; // free_quota 按账号口径冲抵
-                }
-                let get = |k: &str| rec.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
-                total += get("input_tokens")
-                    + get("cache_read_tokens")
-                    + get("cache_write_tokens")
-                    + get("output_tokens");
             }
+            let prev = prefix.last().copied().unwrap_or(0);
+            prefix.push(prev + sum);
         }
         *self.month_cum_cache.lock().unwrap() = Some(MonthCumCache {
-            key: (month, sig),
-            value: total,
+            key: (month.to_string(), sig),
+            files: files.clone(),
+            prefix: prefix.clone(),
         });
-        total
+        (files, prefix)
+    }
+
+    /// 该账号本月**已落盘的全部记录**的 tokens 总和 —— "截至现在"的累计口径。
+    ///
+    /// 累计(记录 R) = 同账号、同自然月内，按「追加顺序」排在 R 之前的全部记录的 tokens 之和；
+    /// 「追加顺序」= JSONL 文件名字典序升序、文件内行序。自然月归属仍按记录所在的
+    /// **文件**日期（`YYYY-MM-DD.jsonl` → `YYYY-MM`），`ts` 这里只用来定位月份。
+    ///
+    /// 为什么不按 timestamp 判定先后：写入时本条尚未落盘，同秒内并发的记录时间戳完全
+    /// 相同，若用"时间戳严格早于本条"，同秒的多条记录互相不可见 —— 突发并发时月累计偏小、
+    /// 剩余额度显得更多，额度少冲抵、费用偏高（实测同一秒 4 条各 400 tokens，累计全是 0，
+    /// 正确值应为 0/400/800/1200）。只看"现在文件里已有什么"就没有这个盲区。
+    pub fn month_cumulative_tokens_so_far(&self, ts: &str) -> i64 {
+        let month = month_of_ts(ts);
+        let (_, prefix) = self.month_file_prefix(&month);
+        prefix.last().copied().unwrap_or(0)
+    }
+
+    /// 读侧重放种子：`date_str` 当天文件**之前**、同一自然月内已追加的该账号 tokens 总量。
+    /// 只累加同月文件名字典序更小的文件，之后日期的文件不计入（未来用量不能提前冲抵）。
+    fn month_cumulative_tokens_before_file(&self, date_str: &str) -> i64 {
+        if date_str.len() < 7 {
+            return 0;
+        }
+        let month = &date_str[..7];
+        let (files, prefix) = self.month_file_prefix(month);
+        let target = format!("{date_str}.jsonl");
+        let before = files
+            .iter()
+            .take_while(|f| f.file_name().and_then(|n| n.to_str()).unwrap_or("") < target.as_str())
+            .count();
+        prefix.get(before).copied().unwrap_or(0)
     }
 
     /// 计算缓存命中率和覆盖率。
@@ -506,7 +568,9 @@ impl CacheStats {
                 keys.push(self.cfg.account_name.clone());
             }
         }
-        let cumulative = self.month_cumulative_tokens(timestamp);
+        // 写入时本条尚未落盘，所以"追加顺序在本条之前" = 该账号当月**已存在**的全部记录：
+        // 直接取"截至现在"的月累计，不看本条 timestamp（同秒并发记录必须互相可见）。
+        let cumulative = self.month_cumulative_tokens_so_far(timestamp);
         let mut meta = Map::new();
         meta.insert(
             "context_tokens".into(),
@@ -931,7 +995,9 @@ impl CacheStats {
     }
 
     /// 按当前 pricing 重放单条记录费用（写入侧 cost 是快照，读取端以重算为准）。
-    fn replay_record_cost(&self, rec: &Value) -> f64 {
+    /// `cumulative` 由调用方按「追加顺序」维护并传入（本条自身尚未计入）：重放时不能
+    /// 只看 timestamp，否则同秒记录同样互不可见，重放结果会与写入快照走散。
+    fn replay_record_cost(&self, rec: &Value, cumulative: i64) -> f64 {
         if self.cfg.no_cost {
             return 0.0;
         }
@@ -967,7 +1033,6 @@ impl CacheStats {
                 keys.push(self.cfg.account_name.clone());
             }
         }
-        let cumulative = self.month_cumulative_tokens(ts);
         let mut meta = Map::new();
         meta.insert(
             "context_tokens".into(),
@@ -1000,13 +1065,20 @@ impl CacheStats {
     }
 
     /// 某天的聚合统计（从原始 JSONL 重放费用）。
+    ///
+    /// 重放按「追加顺序」推进月累计：先取当天文件之前同月文件的同账号 tokens 作种子，
+    /// 再逐行前进 —— 第 i 条用**累加之前**的值算费用，算完再把自己的 tokens 计入。
+    /// 这使得读取侧重放与写入侧快照口径一致，包括同一秒内写入的多条记录。
     pub fn load_day_summary(&self, date_str: &str) -> Option<Value> {
         let path = self.cfg.stats_dir.join(format!("{date_str}.jsonl"));
-        let mut records: Vec<Value> = Vec::new();
         let content = match fs::read_to_string(&path) {
             Ok(c) => c,
             Err(_) => return self.load_day_summary_file(date_str),
         };
+        // 先按行序读入**全部**记录：error 记录与他账号记录不参与本实例汇总，
+        // 但按追加顺序排在前面的同账号记录必须计入月累计（写入侧同样计入），
+        // 否则后续记录拿到的累计会偏小。
+        let mut all: Vec<Value> = Vec::new();
         for line in content.lines() {
             let line = line.trim();
             if line.is_empty() {
@@ -1015,38 +1087,48 @@ impl CacheStats {
             let Ok(rec) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
-            if rec.get("status").and_then(|v| v.as_str()) == Some("error")
-                || !self.matches_record(&rec)
-            {
-                continue;
-            }
-            records.push(rec);
+            all.push(rec);
         }
-        if records.is_empty() {
-            return None;
-        }
+
+        // 本月更早文件的同账号 tokens 作种子（不含当天、不含之后日期的文件）；
+        // 跨月从 0 开始：种子只扫 `{YYYY-MM}-*.jsonl`，上月文件不参与。
+        let mut running = self.month_cumulative_tokens_before_file(date_str);
 
         let mut hours: HashMap<String, [f64; 8]> = HashMap::new(); // req, in, read, write, out, cost, hit_sum, cov_sum
         let mut day = [0f64; 8];
-        for rec in &records {
-            let ts = rec.get("timestamp").and_then(|v| v.as_str()).unwrap_or("");
-            let hour = if ts.len() >= 13 { &ts[11..13] } else { "" };
-            let hour_cost = self.replay_record_cost(rec);
-            let vals = [
-                1.0,
-                rec["input_tokens"].as_f64().unwrap_or(0.0),
-                rec["cache_read_tokens"].as_f64().unwrap_or(0.0),
-                rec["cache_write_tokens"].as_f64().unwrap_or(0.0),
-                rec["output_tokens"].as_f64().unwrap_or(0.0),
-                hour_cost,
-                rec["cache_hit_rate"].as_f64().unwrap_or(0.0),
-                rec["cache_coverage"].as_f64().unwrap_or(0.0),
-            ];
-            let h = hours.entry(hour.to_string()).or_insert([0.0; 8]);
-            for i in 0..8 {
-                h[i] += vals[i];
-                day[i] += vals[i];
+        let mut emitted = 0usize;
+        for rec in &all {
+            // 本条费用用"累加之前"的累计值；本条自己尚未计入。
+            if rec.get("status").and_then(|v| v.as_str()) != Some("error")
+                && self.matches_record(rec)
+            {
+                let ts = rec.get("timestamp").and_then(|v| v.as_str()).unwrap_or("");
+                let hour = if ts.len() >= 13 { &ts[11..13] } else { "" };
+                let hour_cost = self.replay_record_cost(rec, running);
+                let vals = [
+                    1.0,
+                    rec["input_tokens"].as_f64().unwrap_or(0.0),
+                    rec["cache_read_tokens"].as_f64().unwrap_or(0.0),
+                    rec["cache_write_tokens"].as_f64().unwrap_or(0.0),
+                    rec["output_tokens"].as_f64().unwrap_or(0.0),
+                    hour_cost,
+                    rec["cache_hit_rate"].as_f64().unwrap_or(0.0),
+                    rec["cache_coverage"].as_f64().unwrap_or(0.0),
+                ];
+                let h = hours.entry(hour.to_string()).or_insert([0.0; 8]);
+                for i in 0..8 {
+                    h[i] += vals[i];
+                    day[i] += vals[i];
+                }
+                emitted += 1;
             }
+            // 累计计入的是"排在本条之后的记录会看到的用量"，与它是否参与本实例汇总无关。
+            if record_account(rec) == self.cfg.account {
+                running += record_tokens(rec);
+            }
+        }
+        if emitted == 0 {
+            return None;
         }
 
         let mut hours_list: Vec<Value> = Vec::new();

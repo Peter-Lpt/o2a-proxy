@@ -50,7 +50,10 @@
           </div>
           <div v-if="showCost" class="kpi">
             <span class="kpi-l">费用</span>
-            <b class="kpi-v cost" :title="`费用 ¥${fmtCost(kpiMain.cost)}`">¥{{ fmtCost(kpiMain.cost) }}</b>
+            <b
+              class="kpi-v cost"
+              :title="`费用 ¥${fmtCost(kpiMain.cost)}；按当前 pricing.json 重算（记录里的 cost 是写入当时的快照）`"
+            >¥{{ fmtCost(kpiMain.cost) }}</b>
             <span class="kpi-s" :title="kpiSub.cost">{{ kpiSub.cost }}</span>
           </div>
         </div>
@@ -163,7 +166,12 @@
         <div v-if="modelStats.length" class="card model-stats-card">
           <div class="fc-h">
             <span>{{ rangeLabel }}按模型</span>
-            <span v-if="showCost" class="model-stats-total">总费用 ¥{{ fmtCost(modelStats.reduce((a, m) => a + (m.cost || 0), 0)) }}</span>
+            <span
+              v-if="showCost"
+              class="model-stats-total"
+              :title="'费用按当前 pricing.json 逐条重算；记录里的 cost 是写入当时的快照，' +
+                '价目表（含分时/阶梯/额度规则）更新后历史数字会随之变化'"
+            >总费用 ¥{{ fmtCost(modelStats.reduce((a, m) => a + (m.cost || 0), 0)) }}</span>
           </div>
           <div class="model-stats-list">
             <div v-for="m in modelStats" :key="m.model" class="ms-row">

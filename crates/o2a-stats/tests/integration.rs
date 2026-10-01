@@ -271,40 +271,294 @@ fn retention_cleanup() {
     assert!(new_file.exists(), "fresh file kept");
 }
 
-/// 月累计口径：严格早于 before_ts 的同账号 tokens 总和。
+/// 新累计口径：同账号、同自然月的**全部已落盘记录**都计入，不再按 timestamp 开窗。
+/// 时间戳只用来定位月份 —— 同一秒的两条、以及时间戳更晚的记录都必须计入。
 #[test]
-fn month_cumulative_tokens_window() {
+fn month_cumulative_tokens_ignores_timestamp_order() {
     let dir = tmp_dir("cumul");
     fs::create_dir_all(&dir).unwrap();
     let month = Local::now().format("%Y-%m").to_string();
-    // 3 条：同账号早 / 同账号晚 / 他账号早
+    let same_ts = format!("{month}-10T10:00:00");
+    // 4 条：同一秒的同账号两条 / 时间戳更晚的同账号一条 / 他账号一条
     let lines = format!(
-        "{}\n{}\n{}\n",
-        json!({"timestamp": format!("{month}-01T10:00:00"), "account": "acc-1",
+        "{}\n{}\n{}\n{}\n",
+        json!({"timestamp": same_ts, "account": "acc-1",
                "input_tokens": 10, "cache_read_tokens": 0, "cache_write_tokens": 0, "output_tokens": 5}),
-        json!({"timestamp": format!("{month}-20T10:00:00"), "account": "acc-1",
+        json!({"timestamp": same_ts, "account": "acc-1",
                "input_tokens": 100, "cache_read_tokens": 0, "cache_write_tokens": 0, "output_tokens": 50}),
-        json!({"timestamp": format!("{month}-02T10:00:00"), "account": "acc-2",
+        json!({"timestamp": format!("{month}-28T23:59:59"), "account": "acc-1",
+               "input_tokens": 20, "cache_read_tokens": 0, "cache_write_tokens": 0, "output_tokens": 15}),
+        json!({"timestamp": same_ts, "account": "acc-2",
                "input_tokens": 999, "cache_read_tokens": 0, "cache_write_tokens": 0, "output_tokens": 999})
     );
     fs::write(dir.join(format!("{month}-15.jsonl")), lines).unwrap();
     let stats = CacheStats::new(cfg(&dir, "", "", "acc-1"));
-    // 严格早于 01-10：只有 01-01 那条（同秒不计）
+    // 同账号合计 15 + 150 + 35 = 200（含同一秒的两条与时间戳更晚的一条）
+    assert_eq!(stats.month_cumulative_tokens_so_far(&same_ts), 200);
+    // 传任意时间戳都只用来定月份，结果相同（旧口径此处是"开窗"）
     assert_eq!(
-        stats.month_cumulative_tokens(&format!("{month}-10T00:00:00")),
-        15
+        stats.month_cumulative_tokens_so_far(&format!("{month}-25T00:00:00")),
+        200
     );
-    // Python 行为钉死：缓存键 = (dir, month, 文件签名)，不含 before_ts —— 同实例
-    // 在文件未变化时换 before_ts 仍命中旧缓存（15）；新实例重算得 165。
+    // 文件未变时命中缓存，值不变
     assert_eq!(
-        stats.month_cumulative_tokens(&format!("{month}-25T00:00:00")),
-        15
+        stats.month_cumulative_tokens_so_far(&format!("{month}-25T00:00:00")),
+        200
     );
     let fresh = CacheStats::new(cfg(&dir, "", "", "acc-1"));
     assert_eq!(
-        fresh.month_cumulative_tokens(&format!("{month}-25T00:00:00")),
-        165
+        fresh.month_cumulative_tokens_so_far(&format!("{month}-25T00:00:00")),
+        200
     );
+}
+
+/// 构造"夹具记录与紧随其后的 record 落在同一秒"的场景，返回新写入的那条记录。
+///
+/// 同一秒正是本次修复要覆盖的场景：旧口径按"时间戳严格早于本条"判定先后，同秒记录
+/// 互不可见。这里写出夹具后立刻 record 并比对两者时间戳，跨秒就清文件重来，
+/// 保证夹具与新记录的时间戳真的相同。
+fn record_with_same_second_fixture(
+    dir: &Path,
+    stats: &CacheStats,
+    fixture: &Value,
+    model: &str,
+    u: &Usage,
+) -> Value {
+    let date = Local::now().format("%Y-%m-%d").to_string();
+    let path = dir.join(format!("{date}.jsonl"));
+    for _ in 0..200 {
+        let ts = Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+        let mut f = fixture.clone();
+        f["timestamp"] = json!(ts);
+        fs::write(&path, format!("{f}\n")).unwrap();
+        // 夹具文件被反复重写且长度不变，清缓存避免 mtime 同纳秒时命中旧值
+        stats.clear_pricing_cache();
+        stats.record(model, u, None, None, None, false);
+        let recs = read_jsonl(dir);
+        if recs.len() == 2 && recs[1]["timestamp"] == json!(ts) {
+            return recs[1].clone();
+        }
+    }
+    panic!("无法构造同一秒的夹具（200 次都跨秒）");
+}
+
+/// 同秒不再丢累计（写入侧）：先落一条同账号、同一秒的 400 tokens 记录，再 record 一条。
+/// 后者的 cost 必须按"累计已含 400"冲抵，而不是按累计 0 的原价。
+#[test]
+fn same_second_record_counts_toward_quota() {
+    let dir = tmp_dir("same-second");
+    fs::write(
+        dir.join("pricing.json"),
+        json!({"prov": {"models": {"m-quota": {
+            "tiers": [{"input": 1.0, "output": 2.0}], "free_quota": 500
+        }}}})
+        .to_string(),
+    )
+    .unwrap();
+    let stats = CacheStats::new(cfg(&dir, "svc-1", "svc-1", "acc-1"));
+    let fixture = json!({
+        "timestamp": "", "service": "svc-1", "service_id": "svc-1", "account": "acc-1",
+        "model": "m-quota", "status": "ok",
+        "input_tokens": 400, "cache_read_tokens": 0, "cache_write_tokens": 0,
+        "output_tokens": 0, "cost": 0.0
+    });
+    let rec =
+        record_with_same_second_fixture(&dir, &stats, &fixture, "m-quota", &usage(400, 0, 0, 0));
+    // 原价 = 400 × 1.0 / 百万 = 0.0004；累计 400、额度 500 → 剩余 100 → ratio 0.25
+    // 旧口径（同秒不计）会得到累计 0 → ratio 1 → 0.0004。
+    let cost = rec["cost"].as_f64().unwrap();
+    assert!(
+        (cost - 0.0001).abs() < 1e-12,
+        "同秒的 400 tokens 必须计入累计: got={cost} want=0.0001 {rec}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 额度冲抵的边界（读取侧重放）：free_quota=1000、每条 400 tokens、连续 4 条，
+/// cost 依次 原价 / 原价 / 原价×0.5 / 0。
+///
+/// 4 条时间戳完全相同（同一秒），顺带验证读取侧重放也按追加顺序累计、不按时间戳开窗。
+#[test]
+fn quota_offset_boundary_by_append_order() {
+    let dir = tmp_dir("quota-boundary");
+    fs::write(
+        dir.join("pricing.json"),
+        json!({"prov": {"models": {"m-quota": {
+            "tiers": [{"input": 1.0, "output": 2.0}], "free_quota": 1000
+        }}}})
+        .to_string(),
+    )
+    .unwrap();
+    let date = Local::now().format("%Y-%m-%d").to_string();
+    let ts = format!("{date}T10:00:00"); // 4 条同一秒
+    let line = json!({
+        "timestamp": ts, "service": "svc-1", "service_id": "svc-1", "account": "acc-1",
+        "model": "m-quota", "status": "ok",
+        "input_tokens": 400, "cache_read_tokens": 0, "cache_write_tokens": 0,
+        "output_tokens": 0, "cost": 0.0
+    });
+    let path = dir.join(format!("{date}.jsonl"));
+    let raw = 0.0004_f64;
+    let want = [raw, raw, raw * 0.5, 0.0];
+    let mut acc = 0.0;
+    for k in 1..=4usize {
+        fs::write(&path, format!("{line}\n").repeat(k)).unwrap();
+        let stats = CacheStats::new(cfg(&dir, "svc-1", "svc-1", "acc-1"));
+        let day = stats.load_day_summary(&date).unwrap();
+        assert_eq!(day["daily_total"]["requests"], k as i64);
+        let total = day["daily_total"]["total_cost"].as_f64().unwrap();
+        acc += want[k - 1];
+        assert!(
+            (total - acc).abs() < 1e-9,
+            "前 {k} 条的重放总价应为 {acc}，实际 {total}（单条期望：{want:?}）"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// cumulative_tier 同理：档位按"追加顺序累计"选择（写入侧，同秒夹具）。
+/// 累计 0 落第一档 factor 2.0，累计 400 落第二档 factor 1.0 —— 旧口径同秒不计会误落第一档。
+#[test]
+fn cumulative_tier_follows_append_order() {
+    let dir = tmp_dir("cum-tier");
+    fs::write(
+        dir.join("pricing.json"),
+        json!({"prov": {"models": {"m-tier": {
+            "components": {"input": 1.0, "output": 2.0, "cache_read": 0.2, "cache_write": 1.0},
+            "modifiers": [{
+                "type": "cumulative_tier", "period": "month", "by": "tokens",
+                "tiers": [
+                    {"upto": 0, "factor": 2.0},
+                    {"upto": 800, "factor": 1.0},
+                    {"factor": 0.5}
+                ]
+            }]
+        }}}})
+        .to_string(),
+    )
+    .unwrap();
+    let stats = CacheStats::new(cfg(&dir, "svc-1", "svc-1", "acc-1"));
+    let fixture = json!({
+        "timestamp": "", "service": "svc-1", "service_id": "svc-1", "account": "acc-1",
+        "model": "m-tier", "status": "ok",
+        "input_tokens": 400, "cache_read_tokens": 0, "cache_write_tokens": 0,
+        "output_tokens": 0, "cost": 0.0
+    });
+    let rec =
+        record_with_same_second_fixture(&dir, &stats, &fixture, "m-tier", &usage(400, 0, 0, 0));
+    // 累计 400 → 第二档 factor 1.0 → 400 × 1.0 / 百万 = 0.0004；
+    // 旧口径累计 0 → 第一档 factor 2.0 → 0.0008。
+    let cost = rec["cost"].as_f64().unwrap();
+    assert!(
+        (cost - 0.0004).abs() < 1e-12,
+        "档位应按累计 400 选择: got={cost} want=0.0004 {rec}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 读取侧重放种子：当天文件**之前**的同月文件用量先累加进种子，当天记录再按行序推进。
+/// 同一天同一账号，写入快照之和必须等于 load_day_summary 的重放总价。
+#[test]
+fn replay_seeds_from_earlier_files_in_month() {
+    let dir = tmp_dir("seed-earlier");
+    fs::write(
+        dir.join("pricing.json"),
+        json!({"prov": {"models": {"m-quota": {
+            "tiers": [{"input": 1.0, "output": 2.0}], "free_quota": 1000
+        }}}})
+        .to_string(),
+    )
+    .unwrap();
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    let day: u32 = today[8..10].parse().unwrap();
+    if day < 2 {
+        // 本月没有更早的日期可用（只有每月 1 号会遇到），这条用例无处安放种子
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    }
+    let earlier = format!("{}-{:02}", &today[..7], day - 1);
+    let seed_line = json!({
+        "timestamp": format!("{earlier}T10:00:00"), "service": "svc-1", "service_id": "svc-1",
+        "account": "acc-1", "model": "m-quota", "status": "ok",
+        "input_tokens": 400, "cache_read_tokens": 0, "cache_write_tokens": 0,
+        "output_tokens": 0, "cost": 0.0
+    });
+    // 更早文件里两条 400 → 种子 800：今天第一条累计 800，第二条累计 1200
+    fs::write(
+        dir.join(format!("{earlier}.jsonl")),
+        format!("{seed_line}\n").repeat(2),
+    )
+    .unwrap();
+
+    let stats = CacheStats::new(cfg(&dir, "svc-1", "svc-1", "acc-1"));
+    assert_eq!(
+        stats.month_cumulative_tokens_so_far(&format!("{today}T10:00:00")),
+        800,
+        "当天记录之前的同月文件用量要进写侧累计"
+    );
+    stats.record("m-quota", &usage(400, 0, 0, 0), None, None, None, false);
+    stats.record("m-quota", &usage(400, 0, 0, 0), None, None, None, false);
+
+    let raw = 0.0004_f64;
+    let recs = read_jsonl(&dir);
+    let stored: Vec<f64> = recs.iter().map(|r| r["cost"].as_f64().unwrap()).collect();
+    // 累计 800 → 剩余 200 → ratio 0.5；累计 1200 → 剩余 0 → 0
+    for (i, (got, w)) in stored.iter().zip([raw * 0.5, 0.0].iter()).enumerate() {
+        assert!(
+            (got - w).abs() < 1e-9,
+            "第 {i} 条写入快照: got={got} want={w}（全部：{stored:?}）"
+        );
+    }
+    // 读取侧重放必须与写入快照一致（种子 + 行序推进）
+    let day_data = stats.load_day_summary(&today).unwrap();
+    let replay = day_data["daily_total"]["total_cost"].as_f64().unwrap();
+    let stored_total: f64 = stored.iter().sum();
+    assert!(
+        (replay - stored_total).abs() < 1e-9,
+        "读取侧重放应与写入快照一致: replay={replay} stored={stored_total}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 跨月隔离：上个月文件里的用量不计入本月累计（自然月从 0 开始）。
+#[test]
+fn previous_month_usage_is_not_cumulative() {
+    let dir = tmp_dir("cross-month");
+    fs::write(
+        dir.join("pricing.json"),
+        json!({"prov": {"models": {"m-quota": {
+            "tiers": [{"input": 1.0, "output": 2.0}], "free_quota": 500
+        }}}})
+        .to_string(),
+    )
+    .unwrap();
+    // 减 31 天必落在更早的自然月（任何月长都不超过 31 天）
+    let prev = Local::now() - chrono::Duration::days(31);
+    let prev_month = prev.format("%Y-%m").to_string();
+    let prev_line = json!({
+        "timestamp": format!("{prev_month}-28T10:00:00"), "service": "svc-1", "service_id": "svc-1",
+        "account": "acc-1", "model": "m-quota", "status": "ok",
+        "input_tokens": 400, "cache_read_tokens": 0, "cache_write_tokens": 0,
+        "output_tokens": 0, "cost": 9.9
+    });
+    fs::write(
+        dir.join(format!("{prev_month}-28.jsonl")),
+        format!("{prev_line}\n"),
+    )
+    .unwrap();
+
+    let stats = CacheStats::new(cfg(&dir, "svc-1", "svc-1", "acc-1"));
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    assert_eq!(
+        stats.month_cumulative_tokens_so_far(&format!("{today}T10:00:00")),
+        0,
+        "上月用量不得进本月累计"
+    );
+    // 累计 0 → ratio min(1, 500/400) = 1 → 原价；若误算上月会把这条打到 0.25 倍
+    stats.record("m-quota", &usage(400, 0, 0, 0), None, None, None, false);
+    let rec = &read_jsonl(&dir)[0];
+    assert_eq!(rec["cost"].as_f64().unwrap(), 0.0004, "跨月隔离: {rec}");
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// 计费写入快照 + 读取重放（upstream_model 优先计价）。
@@ -610,5 +864,67 @@ fn account_summary_splits_entry_traffic_per_account() {
     let report = acc1.check_day_consistency(&today).unwrap();
     assert_eq!(report.jsonl_records, 3, "服务级计数应含两个账号");
     assert!(report.is_consistent(), "{report:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 写入侧快照与读取侧重放的一致性：同一份价目表下，落盘 cost 必须等于按当月累计重放的结果。
+///
+/// 这条不变式是费用正确性的地基：写入时用"当时的累计"算快照，读取时按记录重放；
+/// 两边若走散，界面数字与 JSONL / 汇总里的数字就会不一致（且没有任何提示）。
+#[test]
+fn stored_cost_matches_replayed_cost_with_month_quota() {
+    let dir = tmp_dir("cost-parity");
+    fs::write(
+        dir.join("pricing.json"),
+        json!({
+            "prov": {"models": {"m-quota": {
+                "tiers": [{"input": 1.0, "output": 2.0}],
+                "free_quota": 1000
+            }}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let stats = CacheStats::new(cfg(&dir, "svc-1", "svc-1", "acc-1"));
+    // 每条 400 tokens：累计 0 / 400 / 800 / 1200，额度 1000
+    // 剩余 1000 / 600 / 200 / 0 → ratio 1 / 1 / 0.5 / 0（剩余够本次时封顶为 1）
+    for _ in 0..4 {
+        stats.record("m-quota", &usage(400, 0, 0, 0), None, None, None, false);
+    }
+    let recs = read_jsonl(&dir);
+    let stored: Vec<f64> = recs.iter().map(|r| r["cost"].as_f64().unwrap()).collect();
+    // 原始价（不冲抵）= 400 tokens × 1.0 元/百万 = 0.0004
+    // ratio = min(1, 剩余/本次)：剩余够本次请求时封顶为 1（只打折、不加价），
+    // 所以前两条是原价、第三条剩 200 打五折、第四条额度用尽为 0。
+    let raw = 0.0004_f64;
+    let want = [raw, raw, raw * 0.5, 0.0];
+    for (i, (got, w)) in stored.iter().zip(want.iter()).enumerate() {
+        assert!(
+            (got - w).abs() < 1e-9,
+            "第 {i} 条写入快照应带当月额度冲抵: got={got} want={w}（全部：{stored:?}）"
+        );
+    }
+
+    // 读取侧重放（同一个月累计口径）必须给出同一组数字
+    let env = StatsEnv {
+        stats_dir: dir.clone(),
+        retention_days: 30,
+        pricing_path: Some(dir.join("pricing.json")),
+    };
+    let refs = vec![ServiceSummaryRef {
+        name: "svc-1".into(),
+        service_id: "svc-1".into(),
+    }];
+    let day = get_account_summary(&env, "acc-1", &refs, "day");
+    let replay_total = day["daily_total"]["total_cost"].as_f64().unwrap();
+    let stored_total: f64 = stored.iter().sum();
+    assert!(
+        (replay_total - stored_total).abs() < 1e-9,
+        "读取侧重放应与写入快照一致: replay={replay_total} stored={stored_total}"
+    );
+    assert!(
+        stored_total > 0.0 && stored_total < raw * 4.0,
+        "额度确实生效了: {stored_total}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }

@@ -322,28 +322,36 @@ fn show_cost(total: usize, no_cost: &BTreeSet<String>, service: &str) -> bool {
     }
 }
 
-///  free_quota 月累计（按账号口径）：
-/// account → (ts 升序, prefix[i] = 前 i 条 tokens 之和)。
-/// 查询 before(account, ts) = ts 严格早于该记录的当月 tokens 总量，
-/// 与 Python 写入端 _month_cumulative_tokens 同口径（同秒不计、字典序比较）。
+/// `free_quota` / `cumulative_tier` 的月累计（按账号口径）。
+///
+/// 口径 = **按追加顺序排在本条之前的当月用量**：文件名（日期）字典序升序、文件内行序；
+/// 不再用时间戳做先后判定 —— 时间戳只有秒精度，同一秒内的多条会互不可见，
+/// 突发并发时累计偏小、额度少冲抵（费用偏高）。
+///
+/// 本结构只负责"月内更早日期文件的 token 种子"；同一天内的先后由读取方按行序累加，
+/// 因此缓存键只需月份，与具体日期无关。
 pub struct MonthCum {
     month: String,
-    entries: std::collections::HashMap<String, (Vec<String>, Vec<f64>)>,
+    /// account → [(日期, 该日 tokens)]（日期升序）
+    per_day: std::collections::HashMap<String, Vec<(String, f64)>>,
 }
 
 impl MonthCum {
-    pub fn entries_before(&self, account: &str, ts: &str) -> f64 {
-        match self.entries.get(account) {
-            Some((tss, pref)) => {
-                let idx = tss.partition_point(|t| t.as_str() < ts);
-                pref.get(idx).copied().unwrap_or(0.0)
-            }
+    /// 该账号在 `date` 之前（不含当日）的当月 tokens 合计。
+    pub fn seed_before(&self, account: &str, date: &str) -> f64 {
+        match self.per_day.get(account) {
+            Some(days) => days
+                .iter()
+                .take_while(|(d, _)| d.as_str() < date)
+                .map(|(_, t)| *t)
+                .sum(),
             None => 0.0,
         }
     }
 }
 
-/// 从当月 jsonl 构建 MonthCum（文件名升序 + 行序读取，稳定排序后前缀和）。
+/// 从当月 jsonl 构建 MonthCum：按 (账号, 文件日期) 汇总当日 tokens，
+/// 供读取方取"更早日期"的种子（当日内部按行序累加）。
 fn build_month_cum(dir: &Path, month_prefix: &str) -> MonthCum {
     let mut per_acc: std::collections::HashMap<String, Vec<(String, f64)>> = Default::default();
     for entry in std::fs::read_dir(dir).into_iter().flatten() {
@@ -355,18 +363,12 @@ fn build_month_cum(dir: &Path, month_prefix: &str) -> MonthCum {
         let Ok(s) = std::fs::read_to_string(entry.path()) else {
             continue;
         };
+        // 日期取自文件名（YYYY-MM-DD.jsonl）：追加顺序就是文件名字典序
+        let date = name.trim_end_matches(".jsonl").to_string();
         for line in s.lines() {
             let Ok(rec) = serde_json::from_str::<Value>(line.trim()) else {
                 continue;
             };
-            let ts = rec
-                .get("timestamp")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            if ts.is_empty() {
-                continue;
-            }
             let acc = rec
                 .get("account")
                 .and_then(|v| v.as_str())
@@ -388,31 +390,36 @@ fn build_month_cum(dir: &Path, month_prefix: &str) -> MonthCum {
                     .get("output_tokens")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0)) as f64;
-            per_acc.entry(acc).or_default().push((ts, tokens));
+            per_acc.entry(acc).or_default().push((date.clone(), tokens));
         }
     }
-    let mut entries = std::collections::HashMap::new();
-    for (acc, mut list) in per_acc {
-        list.sort_by(|a, b| a.0.cmp(&b.0)); // 稳定排序：同秒保持文件行序
-        let mut tss = Vec::with_capacity(list.len());
-        let mut pref = Vec::with_capacity(list.len() + 1);
-        pref.push(0.0);
-        for (ts, tokens) in &list {
-            tss.push(ts.clone());
-            pref.push(pref.last().unwrap_or(&0.0) + tokens);
+    // 按 (账号, 日期) 聚合：读取方用 seed_before(账号, 当日) 拿"更早日期"的种子，
+    // 当日内部再按行序累加。
+    let mut per_day: std::collections::HashMap<String, std::collections::BTreeMap<String, f64>> =
+        Default::default();
+    for (acc, list) in per_acc {
+        for (date, tokens) in list {
+            *per_day
+                .entry(acc.clone())
+                .or_default()
+                .entry(date)
+                .or_insert(0.0) += tokens;
         }
-        entries.insert(acc, (tss, pref));
     }
+    let per_day = per_day
+        .into_iter()
+        .map(|(acc, days)| (acc, days.into_iter().collect::<Vec<_>>()))
+        .collect();
     MonthCum {
         month: month_prefix.to_string(),
-        entries,
+        per_day,
     }
 }
 
 /// 读取某天原始记录，并统一按当前定价重算 cost 字段。
 /// 记录层归一化：带 service_id 的记录把 service 改写为当前显示名（id → comment），
 /// 使 matches_service / no_cost / by_service 全部按当前名匹配，改名后历史统计不丢。
-/// month_cum：当月累计（free_quota 冲抵），仅当该日期属于所给月份时使用。
+/// month_cum：当月累计（free_quota / 档位冲抵），当日的先后由本函数按行序累加。
 fn read_records(
     stats_dir: &Path,
     date_str: &str,
@@ -426,6 +433,8 @@ fn read_records(
         return Vec::new();
     };
     let id_names = load_service_id_names(stats_dir);
+    // 每账号的"截至当前行之前"的当月累计：初值 = 更早日期文件的种子，随后按行序累加
+    let mut running: std::collections::HashMap<String, f64> = Default::default();
     s.lines()
         .filter_map(|l| serde_json::from_str(l.trim()).ok())
         .map(|mut rec: Value| {
@@ -459,10 +468,24 @@ fn read_records(
                         .map(|s| no_cost_services.contains(s))
                         .unwrap_or(false)
                 });
-            let cum = month_cum
-                .filter(|m| date_str.len() >= 7 && &date_str[..7] == &m.month)
-                .map(|m| m.entries_before(&account, &ts))
-                .unwrap_or(0.0);
+            // 累计取"本条之前"的值：种子（更早日期）+ 当日已累加的部分；
+            // 用完再把本条 tokens 计入，供同一文件后续记录使用。
+            let in_month = month_cum
+                .map(|m| date_str.len() >= 7 && &date_str[..7] == &m.month)
+                .unwrap_or(false);
+            let cum = if in_month {
+                *running.entry(account.clone()).or_insert_with(|| {
+                    month_cum
+                        .map(|m| m.seed_before(&account, date_str))
+                        .unwrap_or(0.0)
+                })
+            } else {
+                0.0
+            };
+            let rec_tokens = (input + read + write + output) as f64;
+            if in_month {
+                *running.entry(account.clone()).or_default() += rec_tokens;
+            }
             let sid = rec.get("service_id").and_then(|v| v.as_str()).unwrap_or("");
             let batch = rec.get("batch").and_then(|v| v.as_bool()).unwrap_or(false);
             rec["cost"] = json!(recalc_cost(
@@ -2901,6 +2924,16 @@ mod tests {
         (today, first - chrono::Duration::days(1))
     }
 
+    /// 按日期从逐日序列里取费用：跨月区间的天数随"今天是几号"变化（今天不是 1 号时
+    /// 上月末到今天会跨 3 天），所以断言不能写死序列长度或下标。
+    fn series_cost(v: &Value, date: &str) -> f64 {
+        let arr = v["series"].as_array().cloned().unwrap_or_default();
+        arr.iter()
+            .find(|e| e["date"].as_str() == Some(date))
+            .map(|e| e["cost"].as_f64().unwrap_or(0.0))
+            .unwrap_or_else(|| panic!("逐日序列里没有 {date}: {v}"))
+    }
+
     fn assert_cost(v: &Value, want: f64, msg: &str) {
         let got = v["cost"].as_f64().unwrap_or(f64::NAN);
         assert!(
@@ -2957,10 +2990,12 @@ mod tests {
             "跨月区间应复用上月累计计价（修复前 0.7）",
         );
         // 逐日序列里上月那天必须带出同一费用（前端图表与区间汇总同口径）
-        let series = cross["series"].as_array().unwrap();
-        assert_eq!(series.len(), 2);
-        assert_cost(&series[0], 0.5, "上月日期在逐日序列中的费用");
-        assert_cost(&series[1], 0.0, "今天无记录的日期费用为 0");
+        assert_eq!(
+            series_cost(&cross, &prev_s),
+            0.5,
+            "上月日期在逐日序列中的费用"
+        );
+        assert!(cross["series"].as_array().unwrap().len() >= 2);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3004,10 +3039,16 @@ mod tests {
             1.0,
             "跨月总费用应为上月 0.5 + 本月 0.5（修复前 1.2；各月合并成一份累计则 0.5）",
         );
-        let series = cross["series"].as_array().unwrap();
-        assert_eq!(series.len(), 2);
-        assert_cost(&series[0], 0.5, "跨月区间中上月当天的费用");
-        assert_cost(&series[1], 0.5, "跨月区间中本月当天的费用");
+        assert_eq!(
+            series_cost(&cross, &prev_s),
+            0.5,
+            "跨月区间中上月当天的费用"
+        );
+        assert_eq!(
+            series_cost(&cross, &today_s),
+            0.5,
+            "跨月区间中本月当天的费用"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3083,6 +3124,76 @@ mod tests {
         assert_eq!(lm["rangeAgg"]["requests"], 0);
         assert_cost(&lm["rangeAgg"], 0.0, "上月无数据时的费用");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 累计按"追加顺序"而不是时间戳：同一秒内的多条记录必须互相累计。
+    ///
+    /// 修复前用"时间戳严格早于本条"判定，同一秒的记录彼此看不见 → 累计恒为 0 →
+    /// 剩余额度显得更多 → 额度少冲抵（费用偏高）。突发并发时最明显。
+    #[test]
+    fn month_quota_counts_same_second_records_in_file_order() {
+        let today = chrono::Local::now().date_naive().to_string();
+        // 4 条同一秒、各 400 tokens；额度 1000 → ratio 依次 1 / 1 / 0.5 / 0
+        let records: Vec<(&str, &str, i64)> = vec![
+            (today.as_str(), "10:00", 400),
+            (today.as_str(), "10:00", 400),
+            (today.as_str(), "10:00", 400),
+            (today.as_str(), "10:00", 400),
+        ];
+        let pricing = json!({
+            "deepseek": {"models": {"m-quota": {
+                "free_quota": 1000,
+                "tiers": [{"input": 1, "output": 2}]
+            }}}
+        });
+        let dir = write_stats_fixture("same_second", &pricing, "m-quota", &records);
+        let out = query(&dir.join("cache_stats"), "today", None, None);
+        let raw = 400.0 * 1.0 / 1_000_000.0;
+        let series: Vec<f64> = out["byModel"][0]["series"]
+            .as_array()
+            .map(|a| a.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect())
+            .unwrap_or_default();
+        // 逐日序列只有今天一条：合计应当是 原价 + 原价 + 半价 + 0
+        let want_total = raw + raw + raw * 0.5;
+        assert!(
+            (out["rangeAgg"]["cost"].as_f64().unwrap_or(0.0) - want_total).abs() < 1e-9,
+            "同秒记录必须互相累计（修复前会得到 {}）: {}",
+            raw * 4.0,
+            out["rangeAgg"]["cost"]
+        );
+        let _ = series;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 跨日种子：本月更早日期文件的用量要计进下一天的累计（同秒也要算）。
+    #[test]
+    fn month_quota_seeds_from_earlier_day_files() {
+        let today = chrono::Local::now().date_naive();
+        let yesterday = today - chrono::Duration::days(1);
+        // 鲜见情况：今天是 1 号，昨天属于上个月 → 跳过（跨月本来就该从 0 开始）
+        if yesterday.month() != today.month() {
+            return;
+        }
+        let pricing = json!({
+            "deepseek": {"models": {"m-quota": {
+                "free_quota": 1000,
+                "tiers": [{"input": 1, "output": 2}]
+            }}}
+        });
+        let (y, t) = (yesterday.to_string(), today.to_string());
+        let records: Vec<(&str, &str, i64)> = vec![
+            (y.as_str(), "23:59", 800), // 昨天 800 → 今天再 400 时剩余 200 → 半价
+            (t.as_str(), "00:00", 400),
+        ];
+        let dir = write_stats_fixture("day_seed", &pricing, "m-quota", &records);
+        let out = query(&dir.join("cache_stats"), "today", None, None);
+        let raw = 400.0 * 1.0 / 1_000_000.0;
+        assert_cost(
+            &out["rangeAgg"],
+            raw * 0.5,
+            "今天那条应带上昨天 800 的累计（剩余 200 → 半价）",
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
