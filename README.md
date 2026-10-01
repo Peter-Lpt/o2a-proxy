@@ -318,7 +318,10 @@ o2a-engine                      # 读 /etc/o2a-proxy/config.json
 旧引擎不认 `services[]` 里的 `kind: "entry"`，所以**面板与引擎要同版本升级**。步骤：
 
 1. **退出面板**（它会带走自己托管的引擎子进程），确认端口已释放。
-2. **同时替换面板与引擎**为同一版本。
+2. **同时替换面板与引擎**为同一版本（打包版：引擎需在 `o2a-proxy.app/Contents/Resources/o2a-engine`
+   或项目根的 `target/release/o2a-engine`，两者都没有时先 `cargo build -p o2a-engine --release`；
+   `./run-packaged-macos.command` 会把这些路径与项目根显式传给 app —— macOS 的 `open` 不继承
+   终端环境，脚本内部用 `open --env` 传入，老系统退化为直接后台启动）。
 3. **打开面板并保存一次配置**：聚合会被折进 `services[]` 并删除顶层 `entry` 块，
    磁盘上只剩一种形状。保存前会校验 `config.json` / `auth.json` / `service_ids.json` 能否解析，
    任一份损坏就**拒绝保存**并提示恢复路径（不会写出半截配置）。

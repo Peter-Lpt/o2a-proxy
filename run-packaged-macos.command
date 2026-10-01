@@ -7,21 +7,28 @@
 #       （O2A_ENGINE 指到 .app 内自带的引擎二进制）。
 #
 # 用法：Finder 里双击本文件；或命令行
-#       ./run-packaged-macos.command [--foreground] [--app <路径>] [--root <路径>]
+#       ./run-packaged-macos.command [--foreground] [--app <路径>] [--root <路径>] [--dry-run]
 #   --foreground  前台运行（终端实时打印桌面端与引擎输出，Ctrl+C 退出）
 #   --app PATH    指定 .app 路径（默认自动查找构建产物 / /Applications）
 #   --root PATH   指定项目根（默认 = 本脚本所在目录）
+#   --dry-run     只打印解析出来的路径与启动命令，不真的启动
+#
+# 环境变量为什么必须显式传：macOS 的 `open` 由 LaunchServices 启动 app，
+# 不会继承当前 shell 的环境（实测），所以这里用 `open --env` 逐个传入；
+# 老系统不支持 --env 时退化为直接后台启动二进制（同样带全环境）。
 
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="${O2A_ROOT:-$HERE}"
 FOREGROUND=0
+DRY_RUN=0
 APP_OVERRIDE=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --foreground|-f) FOREGROUND=1; shift ;;
+    --dry-run|-n) DRY_RUN=1; shift ;;
     --app)  APP_OVERRIDE="${2:-}"; shift 2 ;;
     --root) ROOT="${2:-}"; shift 2 ;;
     -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -90,12 +97,38 @@ echo "  app      : $APP"
 echo "  config   : $CONFIG"
 echo "  auth     : ${O2A_AUTH:-$(dirname "$CONFIG")/auth.json}"
 echo "  logs     : $ROOT/logs"
-echo "  stats    : $ROOT/cache_stats"
+echo "  stats    : 由 config.json 的 cache_stats_dir 决定（默认 $ROOT/data/cache_stats）"
 echo "  engine   : $ENGINE"
 
 # ---------- 6. 启动 ----------
 if [ "$FOREGROUND" = "1" ]; then
+  [ "$DRY_RUN" = "1" ] && { echo "[dry-run] 前台启动：$BIN"; exit 0; }
   exec "$BIN"
 fi
-open "$APP" || die "open 失败"
-echo "已拉起，托盘/菜单栏可见；本终端窗口可关闭。"
+
+# `open` 不会继承当前环境，必须用 --env 显式传入（否则 app 找不到项目根与引擎，
+# 面板会显示成空配置）。支持性现场探测，老系统退化为直接后台启动。
+OPEN_ARGS=(--env "O2A_ROOT=$ROOT" --env "O2A_ENGINE=$ENGINE")
+[ -n "${O2A_CONFIG:-}" ] && OPEN_ARGS+=(--env "O2A_CONFIG=$O2A_CONFIG")
+[ -n "${O2A_AUTH:-}" ] && OPEN_ARGS+=(--env "O2A_AUTH=$O2A_AUTH")
+[ -n "${RUST_LOG:-}" ] && OPEN_ARGS+=(--env "RUST_LOG=$RUST_LOG")
+# 注意：脚本开了 pipefail，而 `open --help` 自身返回非零（未识别的选项），
+# 直接放进 if 管道会被它的状态带成"不支持"。先把输出取下来再判断。
+OPEN_HELP="$(open --help 2>&1 || true)"
+if printf '%s' "$OPEN_HELP" | grep -q -- "--env"; then
+  if [ "$DRY_RUN" = "1" ]; then
+    echo "[dry-run] open ${OPEN_ARGS[*]} $APP"
+    exit 0
+  fi
+  open "${OPEN_ARGS[@]}" "$APP" || die "open 失败"
+  echo "已拉起（环境已显式传入），托盘/菜单栏可见；本终端窗口可关闭。"
+else
+  if [ "$DRY_RUN" = "1" ]; then
+    echo "[dry-run] 该系统 open 不支持 --env，将直接后台启动：$BIN"
+    exit 0
+  fi
+  echo "该系统 open 不支持 --env，改为直接后台启动（环境同样带入）"
+  nohup "$BIN" >/dev/null 2>&1 &
+  disown 2>/dev/null || true
+  echo "已拉起，托盘/菜单栏可见；本终端窗口可关闭。"
+fi
