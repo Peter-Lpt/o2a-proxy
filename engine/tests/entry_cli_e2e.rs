@@ -876,6 +876,7 @@ fn entry_exposes_stats_across_accounts() {
     let dir = tmp.path().to_path_buf();
     let port = free_port();
     // 两个账号各发布一个名字，都经同一入口
+    let member_port = free_port();
     let mut cfg_accounts = vec![account(&mock.base, json!({}))];
     let mut second = account(&mock.base, json!({}));
     second["id"] = json!("acc-2");
@@ -889,7 +890,7 @@ fn entry_exposes_stats_across_accounts() {
         "entry": {"enabled": true, "listen": true, "port": port,
                   "accounts": ["acc-1", "acc-2"], "models": ["m1", "m2"]},
         "services": [
-            service("svc-1", free_port(), &["m1"]),
+            service("svc-1", member_port, &["m1"]),
             {"id": "svc-2", "comment": "s2", "account": "acc-2", "listen_address": free_port(),
              "model": "m2", "models": ["m2"], "override_model": false},
         ],
@@ -923,4 +924,35 @@ fn entry_exposes_stats_across_accounts() {
         st["daily_total"]["total_input_tokens"].as_i64().unwrap() > 0,
         "{st}"
     );
+
+    // 成员服务端口按账号取数时，也要把"记在入口名下、属于该账号"的流量算进来
+    // （handlers 的账号分支会把入口服务并入候选）
+    let member = spawn_engine_service(&dir, member_port, "svc-1");
+    for (acc, want) in [("acc-1", 1), ("acc-2", 1)] {
+        let (code, one) = http_get(
+            &rt,
+            &format!("{}/stats?period=day&account={acc}", member.base()),
+            Some(&member.token),
+        );
+        assert_eq!(code, 200, "{one}");
+        assert_eq!(
+            one["daily_total"]["requests"], want,
+            "成员端口按账号取数应含经入口的流量: {one}"
+        );
+    }
+
+    // 入口端口的 `?account=` 与普通服务端口同一语义：只看该账号在该入口名下的记录
+    for (acc, want) in [("acc-1", 1), ("acc-2", 1), ("acc-none", 0)] {
+        let (code, one) = http_get(
+            &rt,
+            &format!("{}/stats?period=day&account={acc}", engine.base()),
+            Some(&engine.token),
+        );
+        assert_eq!(code, 200, "{one}");
+        assert_eq!(
+            one["daily_total"]["requests"], want,
+            "{acc} 的入口口径应只算自己那份: {one}"
+        );
+        assert_eq!(one["account"], acc, "{one}");
+    }
 }

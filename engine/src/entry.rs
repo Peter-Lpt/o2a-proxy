@@ -2040,15 +2040,10 @@ fn discovery_response(es: &EntryState, app: &EntryApp) -> Response {
 /// （account 留空 → 读取端不按账号过滤）即可一次拿到全账号口径；
 /// 定价目录、保留期、统计目录都取任一成员单元（同一进程、同一统计目录、同一份配置）。
 fn stats_response(es: &EntryState, app: &EntryApp, query: Option<&str>) -> Response {
-    let period = query
-        .and_then(|q| {
-            q.split('&')
-                .filter_map(|kv| kv.split_once('='))
-                .find(|(k, _)| *k == "period")
-                .map(|(_, v)| v.to_string())
-        })
+    let period = query_value(query, "period")
         .filter(|p| p == "hour" || p == "day" || p == "all")
         .unwrap_or_else(|| "day".to_string());
+    let account = query_value(query, "account").filter(|a| !a.is_empty());
     let Some(st) = es.states.first() else {
         return json_response(&json!({"error": "no service in entry"}), StatusCode::OK);
     };
@@ -2059,8 +2054,18 @@ fn stats_response(es: &EntryState, app: &EntryApp, query: Option<&str>) -> Respo
         );
     };
     let (id, name) = app.identity();
-    let stats = registry.get(&name, &id, "", "", false);
-    let mut out = stats.get_summary(&period);
+    // `?account=<id>` 与普通服务端口同一语义：只看该账号在该入口名下的记录。
+    // 不认这个参数的话，指向聚合端口按账号取数会静默拿到全账号口径。
+    let mut out = match &account {
+        Some(acc) => {
+            let refs = vec![o2a_stats::ServiceSummaryRef {
+                name: name.clone(),
+                service_id: id.clone(),
+            }];
+            o2a_stats::get_account_summary(registry.env(), acc, &refs, &period)
+        }
+        None => registry.get(&name, &id, "", "", false).get_summary(&period),
+    };
     if let Some(obj) = out.as_object_mut() {
         obj.insert("service".into(), json!(name));
         obj.insert("service_id".into(), json!(id));
@@ -2068,6 +2073,18 @@ fn stats_response(es: &EntryState, app: &EntryApp, query: Option<&str>) -> Respo
         obj.insert("scope".into(), json!("entry"));
     }
     json_response(&out, StatusCode::OK)
+}
+
+/// 取查询串里的某个参数（`?a=1&b=2`；不做百分号解码，口径与普通服务端口的 query 解析一致）。
+fn query_value(query: Option<&str>, key: &str) -> Option<String> {
+    query
+        .and_then(|q| {
+            q.split('&')
+                .filter_map(|kv| kv.split_once('='))
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.to_string())
+        })
+        .filter(|v| !v.is_empty())
 }
 
 /// 聚合级任务快照：任一参与服务有在途流即 active（悬浮窗/状态条驱动）。
