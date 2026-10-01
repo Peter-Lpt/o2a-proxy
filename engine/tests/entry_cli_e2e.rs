@@ -839,8 +839,17 @@ fn entry_get_paths_report_discovery_and_not_found() {
         "根路径应列出可用端点: {body}"
     );
 
-    // 未知 GET（含外部工具常探的 /stats）→ 404，且错误体里带端点清单
-    for path in ["/v1/unknown", "/stats"] {
+    // /stats 现在是入口自己的一等端点（聚合口径），不再是未知路径
+    let (code, stats) = http_get(
+        &rt,
+        &format!("{}/stats", engine.base()),
+        Some(&engine.token),
+    );
+    assert_eq!(code, 200, "{stats}");
+    assert_eq!(stats["scope"], "entry");
+
+    // 其它未知 GET → 404，且错误体里带端点清单
+    for path in ["/v1/unknown", "/nope"] {
         let (code, body) = http_get(
             &rt,
             &format!("{}{path}", engine.base()),
@@ -856,4 +865,62 @@ fn entry_get_paths_report_discovery_and_not_found() {
         );
         assert!(body["endpoints"].as_array().unwrap().len() >= 6, "{body}");
     }
+}
+
+/// 聚合端口也提供 /stats：口径 = 该入口名下全部账号的汇总（与桌面「聚合」视图一致）。
+#[test]
+fn entry_exposes_stats_across_accounts() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mock = rt.block_on(spawn_mock(&["m1", "m2"]));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let port = free_port();
+    // 两个账号各发布一个名字，都经同一入口
+    let mut cfg_accounts = vec![account(&mock.base, json!({}))];
+    let mut second = account(&mock.base, json!({}));
+    second["id"] = json!("acc-2");
+    second["name"] = json!("a2");
+    cfg_accounts.push(second);
+    let cfg = json!({
+        "auth_token": "tok-e2e",
+        "cache_stats_enabled": true,
+        "cache_stats_dir": dir.join("cache_stats").to_string_lossy(),
+        "accounts": cfg_accounts,
+        "entry": {"enabled": true, "listen": true, "port": port,
+                  "accounts": ["acc-1", "acc-2"], "models": ["m1", "m2"]},
+        "services": [
+            service("svc-1", free_port(), &["m1"]),
+            {"id": "svc-2", "comment": "s2", "account": "acc-2", "listen_address": free_port(),
+             "model": "m2", "models": ["m2"], "override_model": false},
+        ],
+    });
+    std::fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+    std::fs::write(dir.join("auth.json"), "{}").unwrap();
+    let engine = spawn_engine(&dir, port);
+
+    // 两个账号的桩上游都列出 m1/m2，裸名会判歧义；用 `账号名/模型名` 明确指定
+    for model in ["a1/m1", "a2/m2"] {
+        let (code, body) = http_post(
+            &rt,
+            &format!("{}/v1/chat/completions", engine.base()),
+            &engine.token,
+            &json!({"model": model, "messages": [{"role": "user", "content": "hi"}]}),
+        );
+        assert_eq!(code, 200, "{body}");
+    }
+
+    let (code, st) = http_get(
+        &rt,
+        &format!("{}/stats?period=day", engine.base()),
+        Some(&engine.token),
+    );
+    assert_eq!(code, 200, "{st}");
+    assert_eq!(st["scope"], "entry");
+    assert_eq!(st["service_id"], "svc-entry");
+    // 两个账号的记录都算进来（按服务过滤、不按账号过滤）
+    assert_eq!(st["daily_total"]["requests"], 2, "{st}");
+    assert!(
+        st["daily_total"]["total_input_tokens"].as_i64().unwrap() > 0,
+        "{st}"
+    );
 }

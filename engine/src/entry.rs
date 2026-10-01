@@ -2004,13 +2004,14 @@ fn models_response(es: &EntryState, anthropic: bool) -> Response {
 }
 
 /// 入口对外提供的人读端点清单（根路径的发现响应与未知路径 404 共用同一份）。
-pub const ENTRY_ENDPOINTS: [&str; 8] = [
+pub const ENTRY_ENDPOINTS: [&str; 9] = [
     "/v1/messages",
     "/v1/messages/count_tokens",
     "/v1/chat/completions",
     "/v1/responses",
     "/v1/models",
     "/quota",
+    "/stats",
     "/health",
     "/status",
 ];
@@ -2031,6 +2032,42 @@ fn discovery_response(es: &EntryState, app: &EntryApp) -> Response {
         }),
         StatusCode::OK,
     )
+}
+
+/// 入口的 `/stats`：该入口名下**全部账号**的汇总（聚合视图同口径）。
+///
+/// 记录里的 `service` 就是入口服务本身，所以取一个"只按服务过滤"的读取实例
+/// （account 留空 → 读取端不按账号过滤）即可一次拿到全账号口径；
+/// 定价目录、保留期、统计目录都取任一成员单元（同一进程、同一统计目录、同一份配置）。
+fn stats_response(es: &EntryState, app: &EntryApp, query: Option<&str>) -> Response {
+    let period = query
+        .and_then(|q| {
+            q.split('&')
+                .filter_map(|kv| kv.split_once('='))
+                .find(|(k, _)| *k == "period")
+                .map(|(_, v)| v.to_string())
+        })
+        .filter(|p| p == "hour" || p == "day" || p == "all")
+        .unwrap_or_else(|| "day".to_string());
+    let Some(st) = es.states.first() else {
+        return json_response(&json!({"error": "no service in entry"}), StatusCode::OK);
+    };
+    let Some(registry) = st.stats_registry.clone() else {
+        return json_response(
+            &json!({"error": "stats registry unavailable"}),
+            StatusCode::OK,
+        );
+    };
+    let (id, name) = app.identity();
+    let stats = registry.get(&name, &id, "", "", false);
+    let mut out = stats.get_summary(&period);
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("service".into(), json!(name));
+        obj.insert("service_id".into(), json!(id));
+        obj.insert("entry_id".into(), json!(id));
+        obj.insert("scope".into(), json!("entry"));
+    }
+    json_response(&out, StatusCode::OK)
 }
 
 /// 聚合级任务快照：任一参与服务有在途流即 active（悬浮窗/状态条驱动）。
@@ -2141,6 +2178,9 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Respons
                 models_response(&es, wants_anthropic_shape(&headers, query.as_deref()))
             }
             "/status" => status_response(&app, &es),
+            // 聚合就是一条服务，它的端口同样提供 /stats：口径 = 该入口名下全部账号的记录
+            // （桌面端「聚合」视图与之一致）。period 仍走 ?period=hour|day|all。
+            "/stats" => stats_response(&es, &app, query.as_deref()),
             // 额度/定价是账号维度，与当前服务无关（§4.6）：入口端口也提供，
             // 这样「仅入口」模式下桌面端仍能取到额度与费用依据。
             "/quota" => match es.states.first() {

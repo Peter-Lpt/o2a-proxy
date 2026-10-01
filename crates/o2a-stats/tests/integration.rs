@@ -928,3 +928,63 @@ fn stored_cost_matches_replayed_cost_with_month_quota() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// 读取重放按记录里的 `no_cost` 快照判价：订阅记录被按量实例读到也必须算 0。
+///
+/// 只按实例配置判断时，"按服务过滤、不带账号"的读取实例（入口 /stats 就是这种）
+/// 会把订阅制流量按量重算，与写入快照和桌面读侧都不一致。
+#[test]
+fn replay_respects_no_cost_snapshot_from_record() {
+    let dir = tmp_dir("no-cost-snapshot");
+    fs::write(
+        dir.join("pricing.json"),
+        json!({"prov": {"models": {"m1": {"tiers": [{"input": 10, "output": 10}]}}}}).to_string(),
+    )
+    .unwrap();
+    // 订阅制实例写入 2 条（cost 0、no_cost=true）
+    let sub = CacheStats::new(CacheStatsConfig {
+        stats_dir: dir.clone(),
+        retention_days: 30,
+        service: "聚合".into(),
+        service_id: "svc-entry".into(),
+        account: "acc-1".into(),
+        account_name: "a1".into(),
+        no_cost: true,
+        pricing_path: Some(dir.join("pricing.json")),
+    });
+    sub.record("m1", &usage(100_000, 0, 0, 10_000), None, None, None, false);
+    sub.record("m1", &usage(100_000, 0, 0, 10_000), None, None, None, false);
+    // 同一服务下的按量实例写入 1 条（cost > 0、no_cost=false）
+    let metered = CacheStats::new(CacheStatsConfig {
+        stats_dir: dir.clone(),
+        retention_days: 30,
+        service: "聚合".into(),
+        service_id: "svc-entry".into(),
+        account: "acc-2".into(),
+        account_name: "a2".into(),
+        no_cost: false,
+        pricing_path: Some(dir.join("pricing.json")),
+    });
+    metered.record("m1", &usage(100_000, 0, 0, 10_000), None, None, None, false);
+
+    // 不带账号的读取实例（入口 /stats 的口径）：订阅那两条必须是 0，按量那条照样计价
+    let all = CacheStats::new(CacheStatsConfig {
+        stats_dir: dir.clone(),
+        retention_days: 30,
+        service: "聚合".into(),
+        service_id: "svc-entry".into(),
+        account: String::new(),
+        account_name: String::new(),
+        no_cost: false,
+        pricing_path: Some(dir.join("pricing.json")),
+    });
+    let day = all.get_summary("day");
+    assert_eq!(day["daily_total"]["requests"], 3, "{day}");
+    let cost = day["daily_total"]["total_cost"].as_f64().unwrap();
+    // 只有按量那条计价：100k × 10 元/百万 + 10k × 10 元/百万 = 1.1
+    assert!(
+        (cost - 1.1).abs() < 1e-6,
+        "订阅记录应算 0、只有按量记录计价: {cost}（{day}）"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

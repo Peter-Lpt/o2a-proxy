@@ -998,7 +998,14 @@ impl CacheStats {
     /// `cumulative` 由调用方按「追加顺序」维护并传入（本条自身尚未计入）：重放时不能
     /// 只看 timestamp，否则同秒记录同样互不可见，重放结果会与写入快照走散。
     fn replay_record_cost(&self, rec: &Value, cumulative: i64) -> f64 {
-        if self.cfg.no_cost {
+        // 记录里的计价快照优先（订阅/免费账号写入时为 true）：只按实例配置判断的话，
+        // 一个"按服务过滤、不带账号"的读取实例会把订阅制流量按量重算，
+        // 与写入快照和桌面读侧都对不上（实测差两个数量级）。
+        let no_cost = rec
+            .get("no_cost")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(self.cfg.no_cost);
+        if no_cost {
             return 0.0;
         }
         let model = rec

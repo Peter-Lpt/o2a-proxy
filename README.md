@@ -578,6 +578,9 @@ Codex CLI（`~/.codex/auth.json`）、pi（`~/.pi/agent/auth.json`）与 OpenCod
 - **记录文件**：`cache_stats/YYYY-MM-DD.jsonl`（每次请求一条，路径由 `cache_stats_dir` 配置或 `CACHE_STATS_DIR` 环境变量决定）
 - **聚合文件**：`cache_stats/summary/<服务>/YYYY-MM-DD.json`（逐小时汇总，含费用）
 - **命令行查看**：`curl -H "Authorization: Bearer <token>" http://127.0.0.1:<port>/stats?period=day`
+  （`hour` / `day` / `all`）。**聚合端口同样提供 `/stats`**：口径 = 该入口名下全部账号的汇总，
+  与桌面端「聚合」视图一致；普通服务端口则是"该服务"的口径。费用一律按当前 `pricing.json` 逐条重算，
+  记录里的 `no_cost` 快照（订阅制/免费账号写入的 `true`）优先于服务配置
 
 - **桌面客户端**：统计页提供当前小时 / 今日 / 本月对比、逐小时 / 逐日图表、按模型分组统计、实时调用流，代理停止时历史数据仍可查看（直接读文件）。实时调用的行首标签按账号显示（单服务视图显示服务名），卡片当天有记录就展示。「按模型过滤」作用于整页统计——KPI 卡、性能条（耗时 / 首字 / 速度）、图表序列、用量拆分（「全部」看服务 / 「聚合」看账号）与实时调用流都会随所选模型收窄口径；下拉选项始终列出区间内全部模型。
 
