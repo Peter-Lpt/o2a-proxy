@@ -252,6 +252,8 @@ async fn serve_entry(
         entry_svc.port,
         entry_svc.members.len()
     );
+    // 先注册关闭信号再绑端口：启动瞬间收到 SIGTERM 也不会被默认处置强杀
+    let mut signals = ShutdownSignals::register();
     let handle = state.start_service(entry_svc.clone()).await?;
     state
         .runners
@@ -259,7 +261,7 @@ async fn serve_entry(
         .unwrap_or_else(|e| e.into_inner())
         .insert(entry_svc.id.clone(), handle);
     spawn_watchdog(parent_arg);
-    let sig = wait_for_shutdown_signal().await;
+    let sig = signals.wait().await;
     tracing::info!("收到 {sig}，关闭统一入口");
     state.shutdown_all().await;
     Ok(())
@@ -272,6 +274,8 @@ async fn serve_all(
     // 未显式指定服务时（`o2a-engine` 裸跑）入口不随之启动：入口由 `--service <id>`
     // 或桌面端单独拉起，避免与独立运行的入口进程抢同一个端口。
     let explicit_filter = filter.is_some();
+    // 先注册关闭信号（改掉默认处置），后面的绑定与启动完成之后再等待它
+    let mut signals = ShutdownSignals::register();
     let state = Arc::new(EngineState::new(o2a_config::resolve_config_path(), filter)?);
     let mut started: Vec<(String, state::RunnerHandle)> = Vec::new();
     for svc in services {
@@ -330,37 +334,62 @@ async fn serve_all(
     #[cfg(unix)]
     spawn_sighup_handler(state.clone());
 
-    let sig = wait_for_shutdown_signal().await;
+    let sig = signals.wait().await;
     tracing::info!("收到 {sig}，关闭代理");
     state.shutdown_all().await;
     Ok(())
 }
 
-/// 等待关闭信号：Ctrl-C（SIGINT）与 SIGTERM 都走同一条优雅关闭路径。
+/// 关闭信号：Ctrl-C（SIGINT）与 SIGTERM 走同一条优雅关闭路径。
 ///
-/// 进程管理器（systemd / launchd / 自定义 supervisor）默认发 SIGTERM，
-/// 只监听 SIGINT 会让它们退化成强杀，在途流会被截断、统计来不及落盘。
-async fn wait_for_shutdown_signal() -> &'static str {
+/// **必须在绑定端口之前注册**（`register`），启动完成后再 `wait`：注册动作本身就替换掉
+/// 默认处置，否则"刚起来就收到 SIGTERM"会被默认处置直接杀掉 —— 端口已经对外可用，
+/// 调用方以为在优雅关闭，实际在途请求被截断、统计来不及落盘。
+/// 进程管理器（systemd / launchd / 自定义 supervisor）默认发的正是 SIGTERM。
+struct ShutdownSignals {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut term = match signal(SignalKind::terminate()) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::debug!("[signal] SIGTERM 注册失败（退回仅监听 SIGINT）: {e}");
-                tokio::signal::ctrl_c().await.ok();
-                return "SIGINT";
-            }
-        };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => "SIGINT",
-            _ = term.recv() => "SIGTERM",
+    term: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownSignals {
+    fn register() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let term = match signal(SignalKind::terminate()) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    tracing::debug!("[signal] SIGTERM 注册失败（退回仅监听 SIGINT）: {e}");
+                    None
+                }
+            };
+            Self { term }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
         }
     }
-    #[cfg(not(unix))]
-    {
-        tokio::signal::ctrl_c().await.ok();
-        "SIGINT"
+
+    async fn wait(&mut self) -> &'static str {
+        #[cfg(unix)]
+        {
+            match self.term.as_mut() {
+                Some(term) => tokio::select! {
+                    _ = tokio::signal::ctrl_c() => "SIGINT",
+                    _ = term.recv() => "SIGTERM",
+                },
+                None => {
+                    tokio::signal::ctrl_c().await.ok();
+                    "SIGINT"
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::signal::ctrl_c().await.ok();
+            "SIGINT"
+        }
     }
 }
 
