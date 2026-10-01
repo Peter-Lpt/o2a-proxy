@@ -21,6 +21,11 @@ pub fn set_event_callback(cb: EventCallback) {
     let _ = EVENT_CB.set(cb);
 }
 
+/// 供桌面端上报自启失败：与子进程启动失败共用同一条事件通道。
+pub fn report_start_failure(name: &str, message: &str) {
+    emit_proxy_event("proxy-start-failed", name, message);
+}
+
 fn emit_proxy_event(kind: &str, name: &str, message: &str) {
     if let Some(cb) = EVENT_CB.get() {
         cb(kind, name, message);
@@ -436,7 +441,8 @@ fn handle_child_exit(name: &str, ready: &AtomicBool, log: &std::path::Path) {
     emit_proxy_event("proxy-start-failed", name, &msg);
 }
 
-pub fn stop_service(state: &AppState, name: &str) -> Result<(), String> {
+/// 停止一个受管子进程（内部实现，不做入口守卫）。
+fn stop_child(state: &AppState, name: &str) -> Result<(), String> {
     let mut children = state.children.lock().unwrap();
     if let Some(mut child) = children.remove(name) {
         let _ = child.kill();
@@ -456,6 +462,16 @@ pub fn stop_service(state: &AppState, name: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// 通用停机入口：聚合是构造出来的服务，永远不会出现在 `services[]` 里，
+/// 而保存配置会按"被删除的服务"逐个清理——必须在这里挡住，避免误停入口。
+/// 入口请走 [`stop_entry`]。
+pub fn stop_service(state: &AppState, name: &str) -> Result<(), String> {
+    if name == ENTRY_KEY {
+        return Err("聚合入口不使用服务停机路径（请用「停止监听」）".to_string());
+    }
+    stop_child(state, name)
 }
 
 pub fn toggle_service(state: &AppState, name: &str) -> Result<(), String> {
@@ -551,7 +567,7 @@ pub fn start_autostart(state: &AppState) -> Result<(), String> {
 pub fn stop_all(state: &AppState) -> Result<(), String> {
     let names: Vec<String> = state.children.lock().unwrap().keys().cloned().collect();
     for n in names {
-        let _ = stop_service(state, &n);
+        let _ = stop_child(state, &n);
     }
     Ok(())
 }
@@ -611,46 +627,54 @@ pub fn account_in_entry(selected: &[String], id: &str, name: &str) -> bool {
     selected.is_empty() || selected.iter().any(|k| k == id || k == name)
 }
 
-/// 全部已配置账号的显示名（缺名回退 id），保持配置顺序。
-pub fn all_account_names(cfg: &serde_json::Value) -> Vec<String> {
-    cfg.get("accounts")
-        .and_then(|v| v.as_array())
-        .map(|list| {
-            list.iter()
-                .filter_map(|a| {
-                    let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
-                    if !name.is_empty() {
-                        return Some(name.to_string());
-                    }
-                    let id = a.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
-                    (!id.is_empty()).then(|| id.to_string())
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// 传给引擎的 `--entry-accounts`：勾选了就只传勾选的（id 或显示名，引擎两者都认）；
-/// 一个没勾 = 全部已配置账号（显示名，缺名回退 id）。逗号分隔。
-pub fn entry_account_list(state: &AppState) -> String {
-    let Ok(cfg) = crate::read_config_value(state) else {
-        return String::new();
-    };
-    let selected = entry_selected_accounts(&cfg);
-    if !selected.is_empty() {
-        return selected.join(",");
-    }
-    all_account_names(&cfg).join(",")
-}
-
 /// 统一入口引擎是否存活（本桌面端管理的子进程）。
 pub fn entry_running(state: &AppState) -> bool {
     let mut children = state.children.lock().unwrap();
     children.get_mut(ENTRY_KEY).map(is_alive).unwrap_or(false)
 }
 
-/// 启动统一入口引擎（o2a-engine --entry）：装载全部服务但不绑定独立端口。
-/// 端口/凭证/重名提供方由 config.json 顶层 entry 块决定，引擎自读。
+/// 入口服务的 id：`services[]` 里 `kind=entry` 的那条优先（用户可自定义），
+/// 否则用顶层 `entry` 块编译出的固定 id（引擎加载期合成）。
+pub fn entry_service_id(state: &AppState) -> String {
+    if let Ok(cfg) = crate::read_config_value(state) {
+        if let Some(id) = cfg
+            .get("services")
+            .and_then(|v| v.as_array())
+            .and_then(|list| {
+                list.iter()
+                    .find(|s| s.get("kind").and_then(|k| k.as_str()) == Some("entry"))
+                    .and_then(|s| s.get("id"))
+                    .and_then(|v| v.as_str())
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return id.to_string();
+        }
+    }
+    o2a_config::ENTRY_SERVICE_ID.to_string()
+}
+
+/// 入口进程的命令行参数：与服务完全同一条 `--service <id>` 路径
+/// （装载/启动/状态/热重载都由引擎按服务种类分派），不再使用 `--entry` 专用开关。
+///
+/// 参与账号由配置的 `entry.accounts`（编译为服务的 members）决定；
+/// 这里不传 `--entry-accounts`，避免把"全部账号参与"固化成启动那一刻的快照。
+fn entry_command_args(entry_id: &str, config: &std::path::Path, auth: &std::path::Path) -> Vec<String> {
+    vec![
+        "--service".to_string(),
+        entry_id.to_string(),
+        "--config".to_string(),
+        config.display().to_string(),
+        "--auth".to_string(),
+        auth.display().to_string(),
+        "--parent".to_string(),
+        std::process::id().to_string(),
+    ]
+}
+
+/// 启动统一入口引擎：作为一条 `kind=entry` 的服务，参数与普通服务一致。
+/// 端口/凭证/参与账号/白名单由 config.json 的入口配置决定，引擎自读。
 pub fn start_entry(state: &AppState) -> Result<(), String> {
     if entry_running(state) {
         return Ok(());
@@ -686,17 +710,9 @@ pub fn start_entry(state: &AppState) -> Result<(), String> {
             .map_err(|e| format!("无法创建日志文件: {e}"))?,
     ));
     let mut cmd = Command::new(bin);
-    cmd.arg("--entry")
-        .arg("--config")
-        .arg(&config_path)
-        .arg("--auth")
-        .arg(&auth_path);
-    // 聚合单位 = 账号：只把勾选的参与账号传给引擎（一个没勾 = 全部已配置账号）。
-    let accounts = entry_account_list(state);
-    if !accounts.is_empty() {
-        cmd.arg("--entry-accounts").arg(&accounts);
+    for a in entry_command_args(&entry_service_id(state), &config_path, &auth_path) {
+        cmd.arg(a);
     }
-    cmd.arg("--parent").arg(std::process::id().to_string());
     let pricing = crate::pricing_path(state);
     let plans = crate::plans_path(state);
     if pricing.is_file() {
@@ -748,9 +764,9 @@ pub fn start_entry(state: &AppState) -> Result<(), String> {
     Ok(())
 }
 
-/// 停止统一入口引擎。
+/// 停止统一入口引擎（唯一被允许以入口 key 停机的路径）。
 pub fn stop_entry(state: &AppState) -> Result<(), String> {
-    stop_service(state, ENTRY_KEY)
+    stop_child(state, ENTRY_KEY)
 }
 
 #[cfg(test)]
@@ -1126,6 +1142,95 @@ mod tests {
             "停止后子进程应从管理表移除"
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 入口进程走与服务一致的 `--service <id>` 参数，且不再传参与账号列表
+    /// （参与账号由配置决定，留空 = 全部账号，动态生效）。
+    #[test]
+    fn entry_args_follow_service_path() {
+        let cfg = std::path::Path::new("/tmp/c/config.json");
+        let auth = std::path::Path::new("/tmp/c/auth.json");
+        let args = entry_command_args(o2a_config::ENTRY_SERVICE_ID, cfg, auth);
+        assert_eq!(args[0], "--service");
+        assert_eq!(args[1], o2a_config::ENTRY_SERVICE_ID);
+        assert!(!args.iter().any(|a| a == "--entry"), "不再使用入口专用开关");
+        assert!(
+            !args.iter().any(|a| a == "--entry-accounts"),
+            "不再下发参与账号快照"
+        );
+        assert!(args.iter().any(|a| a == "--config"));
+        assert!(args.iter().any(|a| a == "--parent"));
+    }
+
+    /// 保存配置会按"被删除的服务"逐个停机：通用停机路径必须拒绝入口 key，
+    /// 入口只能经 stop_entry 停止。
+    #[cfg(unix)]
+    #[test]
+    fn stop_service_refuses_entry_key() {
+        let root = std::env::temp_dir().join(format!("o2a-stop-guard-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&root);
+        let state = AppState {
+            root: root.clone(),
+            engine_binary: None,
+            settings_file: root.join("settings.json"),
+            persistent_config: false,
+            children: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            shared_float: Mutex::new(String::new()),
+        };
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("30");
+        let child = cmd.spawn().unwrap();
+        state
+            .children
+            .lock()
+            .unwrap()
+            .insert(ENTRY_KEY.to_string(), child);
+        assert!(entry_running(&state));
+
+        let refused = stop_service(&state, ENTRY_KEY);
+        assert!(refused.is_err(), "通用停机必须拒绝入口");
+        assert!(entry_running(&state), "入口不应被通用路径停掉");
+
+        stop_entry(&state).unwrap();
+        assert!(!entry_running(&state), "stop_entry 是允许的停机路径");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 入口服务 id：services[] 里显式声明的入口优先，否则用固定 id。
+    #[test]
+    fn entry_service_id_prefers_explicit_entry_service() {
+        let root = std::env::temp_dir().join(format!("o2a-entry-id-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&root);
+        let state = AppState {
+            root: root.clone(),
+            engine_binary: None,
+            settings_file: root.join("settings.json"),
+            persistent_config: false,
+            children: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            shared_float: Mutex::new(String::new()),
+        };
+        // 默认：由顶层 entry 块编译出的固定 id
+        std::fs::write(
+            root.join("config.json"),
+            serde_json::json!({"entry": {"enabled": true}, "services": []}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(entry_service_id(&state), o2a_config::ENTRY_SERVICE_ID);
+
+        // 显式声明 kind=entry 服务 → 用它的 id
+        std::fs::write(
+            root.join("config.json"),
+            serde_json::json!({
+                "services": [
+                    {"id": "svc-1", "comment": "s1", "account": "a", "listen_address": 1, "model": "m"},
+                    {"id": "svc-entry-x", "kind": "entry", "comment": "聚合", "listen_address": 2},
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(entry_service_id(&state), "svc-entry-x");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

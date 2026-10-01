@@ -984,10 +984,13 @@ function normalizeConfig() {
 function computeRemovedServices(oldList: any[], newList: any[]): string[] {
   //  id 化：删除判定按 id 差集 —— 改名（id 不变）不再被误判为删除；
   // 旧状态列表无 id（旧版本）时回退按 comment，改名按端口启发式兜底。
+  // 聚合是构造出来的服务（伪行 isEntry），永远不在 cfg.services 里：必须排除，
+  // 否则每次保存都会把它当成"被删除的服务"停掉。
   const newIds = new Set(newList.map((x: any) => x.id).filter(Boolean));
   const newNames = new Set(newList.map((x: any) => x.comment));
   return oldList
     .filter((x: any) => {
+      if (x.isEntry) return false;
       if (x.id && newIds.has(x.id)) return false;
       if (!x.id && newNames.has(x.name)) return false;
       // 无 id 的旧状态：旧名消失但端口被新服务占用视为改名，不停止进程

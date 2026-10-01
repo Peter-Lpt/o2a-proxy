@@ -2315,7 +2315,12 @@ pub fn run() {
                     let _ = crate::proxy::start_autostart(&state);
                     // 聚合：启用且允许监听才随应用拉起（listen=false 只作为服务定义存在）
                     if crate::proxy::entry_enabled(&state) && crate::proxy::entry_listen(&state) {
-                        let _ = crate::proxy::start_entry(&state);
+                        // 端口被占用是这条路径上最常见的失败，不能静默：
+                        // 否则用户只看到「已停止」，还得自己去翻日志。
+                        if let Err(e) = crate::proxy::start_entry(&state) {
+                            eprintln!("聚合自启失败: {e}");
+                            crate::proxy::report_start_failure(crate::proxy::ENTRY_KEY, &e);
+                        }
                     }
                 })
                 .await;
