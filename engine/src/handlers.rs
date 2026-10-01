@@ -79,12 +79,24 @@ async fn handle_any(State(st): State<Arc<ServiceState>>, req: Request) -> Respon
     //    405 + JSON 错误体，不读 body、不碰上游、不记统计。
     //    位置在 /_reload、/pricing-reload（POST 管理端点）与 GET 分支之前：放行集合
     //    只有 GET/POST，既有管理端点与 /health、/models 等 GET 语义都不受影响。
+    //    错误体形状跟同文件同类错误（body 解析失败）一致，按服务当前 mode 选：
+    //    codex（OpenAI 客户端）收 {"error":{"message":…}}，其余收 Anthropic 的
+    //    {"type":"error","error":…}。形状固定成 Anthropic 时，OpenAI 形状的客户端
+    //    读不出 error.message，会把门禁错误当成无法解析的响应。
     if method != Method::POST && method != Method::GET {
         tracing::warn!("[ENGINE] 不支持的方法 {method} {path}：仅支持 GET/POST，返回 405 不转发");
-        return error_response(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "method not allowed: only GET and POST are supported",
-        );
+        let mode = st.service.read().unwrap_or_else(|e| e.into_inner()).mode();
+        return if mode == o2a_config::DispatchMode::Codex {
+            openai_error_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method not allowed: only GET and POST are supported",
+            )
+        } else {
+            error_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method not allowed: only GET and POST are supported",
+            )
+        };
     }
     // 5) 重载期间请求明确 503 + Retry-After（/health 保持探活）。
     //    引擎级标记。
@@ -442,26 +454,20 @@ mod tests {
         (status, resp.json::<Value>().await.unwrap_or(Value::Null))
     }
 
-    /// 独立端口的方法门禁：非 GET/POST 一律 405，且不转发到上游；GET /health 与
-    /// POST 转发保持原语义。
-    #[tokio::test]
-    async fn non_get_post_methods_are_405_without_upstream_call() {
-        let mock = spawn_mock().await;
-        let mut svc = service("svc-gate", mock.base.clone());
-        svc.auth_token = "tk-gate".into();
-        let port = spawn_service(svc).await;
-
+    /// 方法门禁的两种错误体形状：状态码恒为 405、message 恒为门禁提示，形状随服务
+    /// 当前 mode 变——Anthropic 服务收 `{"type":"error","error":{…}}`，
+    /// `api=openai-completions` 服务收 `{"error":{"message":…}}`。
+    async fn assert_method_gate_shape(port: u16, token: &str, openai_shape: bool) {
         for method in ["PUT", "DELETE", "OPTIONS"] {
             let (status, body) = call(
                 method,
                 port,
                 "/v1/chat/completions",
-                Some("tk-gate"),
+                Some(token),
                 Some(json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]})),
             )
             .await;
             assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{method}: {body}");
-            assert_eq!(body["type"], "error", "{method}: {body}");
             assert_eq!(body["error"]["type"], "api_error", "{method}: {body}");
             assert!(
                 body["error"]["message"]
@@ -470,7 +476,34 @@ mod tests {
                     .contains("method not allowed"),
                 "{method}: {body}"
             );
+            if openai_shape {
+                // OpenAI 形状：错误只挂在 error 下，没有 Anthropic 的顶层 type
+                assert!(body["type"].is_null(), "{method}: {body}");
+            } else {
+                assert_eq!(body["type"], "error", "{method}: {body}");
+            }
         }
+    }
+
+    /// 独立端口的方法门禁：非 GET/POST 一律 405，且不转发到上游；错误体形状按服务
+    /// mode 选（Anthropic / OpenAI 两种都覆盖）；GET /health 与 POST 转发保持原语义。
+    #[tokio::test]
+    async fn non_get_post_methods_are_405_without_upstream_call() {
+        let mock = spawn_mock().await;
+
+        // Anthropic 形状服务（client=anthropic → claude 模式）
+        let mut svc = service("svc-gate", mock.base.clone());
+        svc.auth_token = "tk-gate".into();
+        let port = spawn_service(svc).await;
+        assert_method_gate_shape(port, "tk-gate", false).await;
+
+        // OpenAI 形状服务（api=openai-completions → codex 模式）：同一个门禁，形状不同
+        let mut svc_openai = service("svc-gate-openai", mock.base.clone());
+        svc_openai.api = Some(o2a_config::OpenaiApi::OpenaiCompletions);
+        svc_openai.auth_token = "tk-gate-openai".into();
+        let port_openai = spawn_service(svc_openai).await;
+        assert_method_gate_shape(port_openai, "tk-gate-openai", true).await;
+
         // OPTIONS 预检打到 /health 也不放行（GET 豁免只针对 GET 语义）
         let (status, _) = call("OPTIONS", port, "/health", None, None).await;
         assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);

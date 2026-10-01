@@ -183,7 +183,7 @@ o2a-engine                      # 读 /etc/o2a-proxy/config.json
 | `auth_token` | 认证令牌（可选，建议生产启用） |
 | `cache_stats_enabled` | 是否记录缓存统计 |
 | `cache_stats_dir` | 统计目录；**留空默认 `<项目根>/data/cache_stats`**（应用所在位置的相对目录），显式填写时相对路径基于项目根解析 |
-| `cache_stats_retention_days` | 统计保留天数 |
+| `cache_stats_retention_days` | 统计保留天数；**`0`（或负数）= 保留全部**，不做保留期清理（面板输入框允许填 0） |
 | `accounts[].id` | 账号唯一 id（服务引用它，自动生成不可改） |
 | `accounts[].name` | 账号显示名 |
 | `accounts[].api_key` | 账号 API Key（**旧配置兼容字段，新配置默认不写**，改放 `auth.json`） |

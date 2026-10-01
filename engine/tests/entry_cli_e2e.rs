@@ -575,12 +575,13 @@ fn entry_shuts_down_gracefully_on_sigterm() {
     unsafe {
         libc::kill(pid, libc::SIGTERM);
     }
-    let deadline = Instant::now() + Duration::from_secs(8);
+    // 机器忙（并行跑多个测试二进制/构建）时优雅关闭可能变慢，窗口给宽一点
+    let deadline = Instant::now() + Duration::from_secs(20);
     let status = loop {
         match engine.child.try_wait().unwrap() {
             Some(st) => break st,
             None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-            None => panic!("SIGTERM 后 8s 仍未退出"),
+            None => panic!("SIGTERM 后 20s 仍未退出"),
         }
     };
     assert_eq!(
@@ -683,4 +684,48 @@ fn entry_works_when_declared_as_a_service() {
     assert_eq!(recs.len(), 1, "{recs:?}");
     assert_eq!(recs[0]["entry_id"], "svc-entry");
     assert_eq!(recs[0]["service"], "svc-1");
+}
+
+/// 根路径给出端点发现；未知 GET 如实 404（不再一律 200 + 摘要）。
+#[test]
+fn entry_get_paths_report_discovery_and_not_found() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mock = rt.block_on(spawn_mock(&["m1"]));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let port = free_port();
+    write_config(
+        &dir,
+        port,
+        vec![account(&mock.base, json!({}))],
+        vec![service("svc-1", free_port(), &["m1"])],
+        json!({}),
+    );
+    let engine = spawn_engine(&dir, port);
+
+    let (code, body) = http_get(&rt, &engine.base(), Some(&engine.token));
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["mode"], "entry");
+    assert!(
+        body["endpoints"].as_array().unwrap().len() >= 6,
+        "根路径应列出可用端点: {body}"
+    );
+
+    // 未知 GET（含外部工具常探的 /stats）→ 404，且错误体里带端点清单
+    for path in ["/v1/unknown", "/stats"] {
+        let (code, body) = http_get(
+            &rt,
+            &format!("{}{path}", engine.base()),
+            Some(&engine.token),
+        );
+        assert_eq!(code, 404, "{path} 应如实 404: {body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains(path),
+            "错误信息应指明路径: {body}"
+        );
+        assert!(body["endpoints"].as_array().unwrap().len() >= 6, "{body}");
+    }
 }

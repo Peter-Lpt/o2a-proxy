@@ -6,6 +6,7 @@
 //! - tool_calls orphan id 首块缓冲
 //! - finish_reason 只关块；[DONE] / EOF / usage 尾块三路收尾幂等
 //! - timeout 终止形态（stop_reason=max_tokens、message_stop 无条件发送）
+//! - error 终止形态（只留 message_stop，不补 end_turn 的 message_delta）
 
 use o2a_convert::{classify_final, ChunkTranslator};
 use serde_json::{json, Value};
@@ -335,31 +336,33 @@ fn timeout_termination_shape() {
 #[test]
 fn error_before_start_is_a_complete_stream() {
     // 上游未发出任何事件就失败：客户端不能收到一个「没有起始事件」的流
+    // （引擎级零事件空流用例同样要求首帧 message_start、末帧 message_stop）。
     let mut t = ChunkTranslator::new("gpt-x");
     let e = t.on_error("upstream read failed: reset");
-    assert_eq!(
-        types(&e),
-        vec!["message_start", "error", "message_delta", "message_stop"]
-    );
+    assert_eq!(types(&e), vec!["message_start", "error", "message_stop"]);
     assert_eq!(
         e[1]["error"]["message"],
         json!("upstream read failed: reset")
     );
+    // 失败不得再被标成 end_turn：error 之后只留不带结束原因的 message_stop，
+    // 原先补的 message_delta{stop_reason:"end_turn"} 会把这次失败说成
+    // 「正常结束的空回复」——忽略 error 事件的客户端就会当成成功。
+    assert!(
+        !types(&e).iter().any(|t| t == "message_delta"),
+        "error 流不允许出现 message_delta: {e:?}"
+    );
     assert!(t.is_finished());
 
-    // 已开块后失败：不再补 message_start，但终止帧照旧
+    // 已开块后失败：不再补 message_start，收尾同样只有 message_stop
     let mut t2 = ChunkTranslator::new("gpt-x");
     let _ = t2.on_chunk(&chunk(json!({"content": "partial"}), None, None));
     let e2 = t2.on_error("upstream read timeout");
     assert_eq!(
         types(&e2),
-        vec![
-            "content_block_stop",
-            "error",
-            "message_delta",
-            "message_stop"
-        ]
+        vec!["content_block_stop", "error", "message_stop"]
     );
+    // 收尾幂等：已完成后再报一次错误也不会补出第二个终止帧
+    assert_eq!(types(&t2.on_error("again")), vec!["error"]);
 }
 
 #[test]

@@ -1050,15 +1050,27 @@ fn get_stats_impl(
     // 逐日读取一次（按需），并按 service 过滤后缓存，供各聚合复用。
     // 模型过滤在记录层统一施加：KPI / 性能 / 图表序列 / 按模型 / 按服务 /
     // 同比等全部聚合都基于过滤后的记录，保证整页统计口径一致。
-    // ：当月累计（free_quota 冲抵），仅当前月日期使用
-    let month_cum = build_month_cum(dir, &month_prefix);
+    //
+    // 月累计（free_quota 冲抵 / cumulative_tier 分段）口径与 get_daily 及引擎写侧一致：
+    // 按"该日期所属月份"懒建 MonthCum 并复用，使区间内每个日期都用自己所在月份的
+    // 累计量重放计价（键 = YYYY-MM，各月互不影响）。
+    // 若历史月取不到累计（按"是否当前月"传 None → 累计为 0），历史记录会被当成
+    // 当月第一条：free_quota 的剩余额度按满额算（ratio 偏大 → 历史月费用偏高，
+    // 与引擎写侧不一致）；cumulative_tier 落到最低累计档（该档若为低价/免费档，
+    // 历史月会被冲抵成 0）。跨月区间（近 7 天 / 近 30 天 / 上月 / 跨月自定义）
+    // 及其同比区间都受此影响。
+    // 性能特征不变：同一月份最多构建一次，当前月仍是原先那一次构建。
+    let mut cum_by_month: std::collections::HashMap<String, MonthCum> = Default::default();
     let mut by_date: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     // 当前区间内出现过的模型全集（不受模型过滤影响），供前端下拉框使用
     let mut models_in_range: BTreeSet<String> = BTreeSet::new();
     for d in &need {
         let ds = d.format("%Y-%m-%d").to_string();
         let in_cur_range = d >= &cur.0 && d <= &cur.1;
-        let in_month = ds.starts_with(&month_prefix);
+        // 日期串恒为 YYYY-MM-DD，前 7 位即月份键
+        let month_cum = cum_by_month
+            .entry(ds[..7].to_string())
+            .or_insert_with(|| build_month_cum(dir, &ds[..7]));
         let mut recs = Vec::new();
         for r in read_records(
             dir,
@@ -1066,7 +1078,7 @@ fn get_stats_impl(
             &pricing,
             &aliases,
             &no_cost_services,
-            if in_month { Some(&month_cum) } else { None },
+            Some(month_cum),
         )
         .into_iter()
         // 服务选择 + 入站维度（via / 入口维度）统一判定；空 = 不过滤
@@ -2706,6 +2718,276 @@ mod tests {
             .unwrap()
             .len();
         assert_eq!(by_entry_name, 3, "入口显示名应等价于 via=entry");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// free_quota 跨月计价夹具：月度额度 50 万 tokens、input 1 元/百万 tokens。
+    /// 冲抵语义以引擎/o2a-pricing 为准（见 pricing/golden/cases.json 的 fq-* 用例）：
+    /// ratio = min(1, 剩余额度 / 本条 tokens)，cost = 原始计价 × ratio，
+    /// 即"累计用量越大 → 剩余额度越少 → ratio 越小 → 费用越低（额度用尽则为 0）"。
+    /// 因此累计值取错会直接改变费用：这正是历史月必须按自身月份累计重放的原因。
+    fn free_quota_pricing() -> Value {
+        json!({
+            "deepseek": {"models": {"deepseek-v4-flash": {
+                "free_quota": 500_000,
+                "tiers": [{"input": 1, "output": 2}]
+            }}}
+        })
+    }
+
+    /// cumulative_tier 夹具：累计 ≤ 50 万 tokens 的第一档 input 价为 0
+    /// （等价于"当月前 50 万 tokens 免费"），超过后按 1 元/百万 tokens 计价。
+    /// 累计为 0 时全部记录都会落到"免费"档 → 历史月被冲抵成 0。
+    fn cumulative_tier_pricing() -> Value {
+        json!({
+            "deepseek": {"models": {"tier-flash": {
+                "tiers": [{"input": 1, "output": 2}],
+                "modifiers": [{
+                    "type": "cumulative_tier",
+                    "period": "month",
+                    "tiers": [
+                        {"upto": 500_000, "override": {"input": 0}},
+                        {"upto": null, "override": {"input": 1}}
+                    ]
+                }]
+            }}}
+        })
+    }
+
+    /// 写统计目录（cache_stats 子目录 + pricing.json/config.json），
+    /// records = [(日期, HH:MM, input_tokens)]，同一天的记录按给定顺序写入同一 jsonl。
+    fn write_stats_fixture(
+        tag: &str,
+        pricing: &Value,
+        model: &str,
+        records: &[(&str, &str, i64)],
+    ) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("o2a_stats_cum_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("cache_stats")).unwrap();
+        fs::write(dir.join("pricing.json"), pricing.to_string()).unwrap();
+        fs::write(
+            dir.join("config.json"),
+            json!({
+                "cache_stats_dir": "cache_stats",
+                "services": [{"comment": "svc1", "model": model}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // 按日期归并：一个日期一个 jsonl 文件
+        let mut by_day: BTreeMap<String, String> = BTreeMap::new();
+        for (date, hhmm, input) in records {
+            let rec = json!({
+                "timestamp": format!("{date}T{hhmm}:00"),
+                "service": "svc1",
+                "model": model,
+                "input_tokens": input,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": 0,
+            });
+            by_day
+                .entry((*date).to_string())
+                .or_default()
+                .push_str(&format!("{}\n", serde_json::to_string(&rec).unwrap()));
+        }
+        for (date, body) in by_day {
+            fs::write(dir.join("cache_stats").join(format!("{date}.jsonl")), body).unwrap();
+        }
+        dir
+    }
+
+    /// (今天, 上一个月的某一天)：取上月最后一天，跨月区间只需这一天即可覆盖上月。
+    /// 若今天是 1 号，上月最后一天就是昨天，仍然是不同的月份。
+    fn today_and_prev_month_day() -> (NaiveDate, NaiveDate) {
+        let today = chrono::Local::now().date_naive();
+        let first = today.with_day(1).unwrap_or(today);
+        (today, first - chrono::Duration::days(1))
+    }
+
+    fn assert_cost(v: &Value, want: f64, msg: &str) {
+        let got = v["cost"].as_f64().unwrap_or(f64::NAN);
+        assert!(
+            (got - want).abs() < 1e-9,
+            "{msg}（期望 {want}，实际 {got}）"
+        );
+    }
+
+    fn query(stats: &Path, range: &str, start: Option<&str>, end: Option<&str>) -> Value {
+        get_stats(stats, "svc1", "", "svc1", range, start, end, "", "").unwrap()
+    }
+
+    #[test]
+    fn free_quota_replay_uses_each_record_own_month() {
+        // 历史月必须用"该记录所属月份"的累计重放计价，而不是当前月的累计（历史月取不到
+        // 累计时按 0 处理，会把每条历史记录都当成当月第一条）。
+        // 上月两条记录（额度 50 万 tokens、input 1 元/百万）：
+        //   第 1 条 30 万：累计 0 → ratio = min(1, 50/30) = 1 → 0.3
+        //   第 2 条 40 万：累计 30 万 → ratio = 20/40 = 0.5 → 0.4 × 0.5 = 0.2
+        // 修复后合计 0.3 + 0.2 = 0.5；
+        // 修复前（历史月一律 None → 累计 0）：第 2 条 ratio = min(1, 50/40) = 1 → 0.4，
+        // 合计 0.7，历史月费用被算高（且与引擎写侧不一致）。
+        let (today, prev) = today_and_prev_month_day();
+        let prev_s = prev.format("%Y-%m-%d").to_string();
+        let today_s = today.format("%Y-%m-%d").to_string();
+        let dir = write_stats_fixture(
+            "history",
+            &free_quota_pricing(),
+            "deepseek-v4-flash",
+            &[
+                (prev_s.as_str(), "10:00", 300_000),
+                (prev_s.as_str(), "11:00", 400_000),
+            ],
+        );
+        let stats = dir.join("cache_stats");
+
+        // 上月区间：必须按上月自身的累计重放
+        let lm = query(&stats, "lastmonth", None, None);
+        assert_eq!(lm["rangeAgg"]["requests"], 2);
+        let lm_cost = lm["rangeAgg"]["cost"].as_f64().unwrap();
+        assert!(lm_cost > 0.0, "上月费用应大于 0，实际 {lm_cost}");
+        assert_cost(
+            &lm["rangeAgg"],
+            0.5,
+            "上月总费用应为两条各自正确计价之和 0.3 + 0.2（修复前 0.7）",
+        );
+
+        // 跨月自定义区间（上月最后一天 + 今天）：今天没有记录，总费用仍等于上月求和
+        let cross = query(&stats, "custom", Some(&prev_s), Some(&today_s));
+        assert_eq!(cross["rangeAgg"]["requests"], 2);
+        assert_cost(
+            &cross["rangeAgg"],
+            0.5,
+            "跨月区间应复用上月累计计价（修复前 0.7）",
+        );
+        // 逐日序列里上月那天必须带出同一费用（前端图表与区间汇总同口径）
+        let series = cross["series"].as_array().unwrap();
+        assert_eq!(series.len(), 2);
+        assert_cost(&series[0], 0.5, "上月日期在逐日序列中的费用");
+        assert_cost(&series[1], 0.0, "今天无记录的日期费用为 0");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn free_quota_replay_keeps_months_independent() {
+        // 各月累计不得互相污染：
+        //   上月两条 30 万 + 40 万 → 0.3 + 0.2 = 0.5（修复前：0.3 + 0.4 = 0.7）
+        //   本月一条 60 万 → 本月累计 0 → ratio = 50/60 → 0.6 × 5/6 = 0.5
+        // 跨月区间合计应为 0.5 + 0.5 = 1.0（修复前 0.7 + 0.5 = 1.2）。
+        // 若把各月合并成一份累计（错误做法）：本月记录会吃到上月的 70 万累计
+        //   → 剩余额度 0 → ratio 0 → 本月 0.0，合计只剩 0.5，与本用例的 1.0 明显不同。
+        let (today, prev) = today_and_prev_month_day();
+        let prev_s = prev.format("%Y-%m-%d").to_string();
+        let today_s = today.format("%Y-%m-%d").to_string();
+        let dir = write_stats_fixture(
+            "cross_month",
+            &free_quota_pricing(),
+            "deepseek-v4-flash",
+            &[
+                (prev_s.as_str(), "10:00", 300_000),
+                (prev_s.as_str(), "11:00", 400_000),
+                (today_s.as_str(), "12:00", 600_000),
+            ],
+        );
+        let stats = dir.join("cache_stats");
+
+        // 上单单月查询：0.5（修复前 0.7）
+        let lm = query(&stats, "lastmonth", None, None);
+        assert_cost(&lm["rangeAgg"], 0.5, "上月独立计价");
+        // 本月单月查询：0.5（不受上月 70 万累计影响；被污染则为 0.0）
+        let m = query(&stats, "month", None, None);
+        assert_cost(&m["rangeAgg"], 0.5, "本月独立计价");
+        assert_cost(&m["month"], 0.5, "顶部本月 KPI 的本月费用");
+
+        // 跨月自定义区间：两个月各自的费用相加
+        let cross = query(&stats, "custom", Some(&prev_s), Some(&today_s));
+        assert_eq!(cross["rangeAgg"]["requests"], 3);
+        assert_cost(
+            &cross["rangeAgg"],
+            1.0,
+            "跨月总费用应为上月 0.5 + 本月 0.5（修复前 1.2；各月合并成一份累计则 0.5）",
+        );
+        let series = cross["series"].as_array().unwrap();
+        assert_eq!(series.len(), 2);
+        assert_cost(&series[0], 0.5, "跨月区间中上月当天的费用");
+        assert_cost(&series[1], 0.5, "跨月区间中本月当天的费用");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cumulative_tier_replay_uses_each_record_own_month() {
+        // 同一条累计口径也决定 cumulative_tier 的档位：历史月累计取 0 时，
+        // 所有历史记录都落在"前 50 万 tokens 免费"的第一档 → 历史月被冲抵成 0。
+        // 上月两条记录：60 万（累计 0 → 免费档 → 0.0）与 10 万（累计 60 万 → 1 元/百万 → 0.1）。
+        // 修复后合计 0.1 > 0；修复前两条都按累计 0 落免费档 → 0.0。
+        let (today, prev) = today_and_prev_month_day();
+        let prev_s = prev.format("%Y-%m-%d").to_string();
+        let today_s = today.format("%Y-%m-%d").to_string();
+        let dir = write_stats_fixture(
+            "tier",
+            &cumulative_tier_pricing(),
+            "tier-flash",
+            &[
+                (prev_s.as_str(), "10:00", 600_000),
+                (prev_s.as_str(), "11:00", 100_000),
+            ],
+        );
+        let stats = dir.join("cache_stats");
+
+        let lm = query(&stats, "lastmonth", None, None);
+        assert_eq!(lm["rangeAgg"]["requests"], 2);
+        let lm_cost = lm["rangeAgg"]["cost"].as_f64().unwrap();
+        assert!(
+            lm_cost > 0.0,
+            "历史月不应被累计档位全额冲抵成 0（修复前为 0.0），实际 {lm_cost}"
+        );
+        assert_cost(
+            &lm["rangeAgg"],
+            0.1,
+            "上月总费用应为 0.0 + 0.1（修复前 0.0）",
+        );
+
+        let cross = query(&stats, "custom", Some(&prev_s), Some(&today_s));
+        assert_cost(&cross["rangeAgg"], 0.1, "跨月区间沿用上月自身的累计档位");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn current_month_replay_unchanged() {
+        // 回归对照：只有当前月数据时，修复前后完全一致（当前月原本就走月份累计，
+        // 修复只是把该月份改由按月的懒建表提供）。
+        // 本月两条 30 万 + 40 万：ratio 1 与 0.5 → 0.3 + 0.2 = 0.5。
+        let (today, _prev) = today_and_prev_month_day();
+        let today_s = today.format("%Y-%m-%d").to_string();
+        let dir = write_stats_fixture(
+            "current_only",
+            &free_quota_pricing(),
+            "deepseek-v4-flash",
+            &[
+                (today_s.as_str(), "10:00", 300_000),
+                (today_s.as_str(), "11:00", 400_000),
+            ],
+        );
+        let stats = dir.join("cache_stats");
+
+        let t = query(&stats, "today", None, None);
+        assert_eq!(t["rangeAgg"]["requests"], 2);
+        assert_cost(&t["rangeAgg"], 0.5, "今日区间费用（修复前后一致）");
+        assert_cost(&t["today"], 0.5, "今日 KPI 费用（修复前后一致）");
+
+        let m = query(&stats, "month", None, None);
+        assert_cost(&m["rangeAgg"], 0.5, "本月区间费用（修复前后一致）");
+        assert_cost(&m["month"], 0.5, "顶部本月 KPI 费用（修复前后一致）");
+
+        // 上月无数据：区间为空、费用 0
+        let lm = query(&stats, "lastmonth", None, None);
+        assert_eq!(lm["rangeAgg"]["requests"], 0);
+        assert_cost(&lm["rangeAgg"], 0.0, "上月无数据时的费用");
 
         let _ = fs::remove_dir_all(&dir);
     }

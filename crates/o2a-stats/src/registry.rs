@@ -29,6 +29,11 @@ impl StatsRegistry {
     }
 
     /// 按服务 id / 名字取实例（线程安全懒初始化；键规则对齐 Python get_stats）。
+    ///
+    /// 记账身份（服务名 / 账号 / 计价口径）与实例不一致时会**换一个实例**：
+    /// 配置热重载改了服务绑定的账号、账号显示名或计价模式后，新流量必须按新身份记账，
+    /// 否则记录会一直挂着旧账号（按账号统计、额度归属、计价键序都会跟着错），
+    /// 直到进程重启。
     pub fn get(
         &self,
         service: &str,
@@ -44,21 +49,37 @@ impl StatsRegistry {
         } else {
             "default"
         };
+        let build = || {
+            Arc::new(CacheStats::new(CacheStatsConfig {
+                stats_dir: self.env.stats_dir.clone(),
+                retention_days: self.env.retention_days,
+                service: service.to_string(),
+                service_id: service_id.to_string(),
+                account: account.to_string(),
+                account_name: account_name.to_string(),
+                no_cost,
+                pricing_path: self.env.pricing_path.clone(),
+            }))
+        };
         let mut map = self.instances.lock().unwrap();
-        map.entry(key.to_string())
-            .or_insert_with(|| {
-                Arc::new(CacheStats::new(CacheStatsConfig {
-                    stats_dir: self.env.stats_dir.clone(),
-                    retention_days: self.env.retention_days,
-                    service: service.to_string(),
-                    service_id: service_id.to_string(),
-                    account: account.to_string(),
-                    account_name: account_name.to_string(),
-                    no_cost,
-                    pricing_path: self.env.pricing_path.clone(),
-                }))
-            })
-            .clone()
+        match map.get(key) {
+            Some(inst)
+                if inst.identity() == (service, service_id, account, account_name, no_cost) =>
+            {
+                inst.clone()
+            }
+            Some(_) => {
+                // 身份变了：换新实例（定价/月累计缓存随之重建，代价可忽略）
+                let fresh = build();
+                map.insert(key.to_string(), fresh.clone());
+                fresh
+            }
+            None => {
+                let fresh = build();
+                map.insert(key.to_string(), fresh.clone());
+                fresh
+            }
+        }
     }
 
     /// POST /pricing-reload：清空所有实例的定价/月累计缓存。

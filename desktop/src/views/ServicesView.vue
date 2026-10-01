@@ -15,10 +15,10 @@
           <label class="inline"><input v-model="cfg.cache_stats_enabled" type="checkbox" :disabled="anyRunning" /><span>启用缓存统计</span></label>
           <div class="model-hint">聚合的启用与配置：顶部选中「聚合」后的聚合配置页。</div>
           <div class="grid2">
-            <label>保留天数 <input v-model.number="cfg.cache_stats_retention_days" type="number" min="1" max="365" :disabled="anyRunning" /></label>
+            <label>保留天数 <input v-model.number="cfg.cache_stats_retention_days" type="number" min="0" max="3650" title="0 = 保留全部（不做保留期清理）；其余为保留天数" :disabled="anyRunning" /></label>
             <label>统计目录 <input v-model="cfg.cache_stats_dir" type="text" placeholder="留空使用默认" :disabled="anyRunning" /></label>
           </div>
-          <div class="model-hint">留空使用默认目录：{{ status.statsDir || "…" }}</div>
+          <div class="model-hint">留空使用默认目录：{{ status.statsDir || "…" }}；保留天数填 <b>0</b> = 保留全部（不清理）</div>
         </div>
         <div class="card form-card">
           <div class="fc-h">上游自动重试 retry <span class="fc-sub">作用于所有服务（需重启生效）</span></div>

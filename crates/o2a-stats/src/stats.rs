@@ -640,6 +640,18 @@ impl CacheStats {
         )
     }
 
+    /// 记账身份：服务名 / 服务 id / 账号 id / 账号显示名 / 是否不计价。
+    /// 注册表据此判断配置热重载后是否需要换实例（见 `StatsRegistry::get`）。
+    pub fn identity(&self) -> (&str, &str, &str, &str, bool) {
+        (
+            &self.cfg.service,
+            &self.cfg.service_id,
+            &self.cfg.account,
+            &self.cfg.account_name,
+            self.cfg.no_cost,
+        )
+    }
+
     /// 记录一次请求的缓存统计（成功或失败）。
     pub fn record(
         &self,

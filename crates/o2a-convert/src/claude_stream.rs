@@ -488,6 +488,13 @@ impl ChunkTranslator {
 
     /// 流内失败（读错误 / 首字节超时 / 上游 200 空流）：补齐起始与终止帧，
     /// 中间夹一个 `error` 事件。客户端拿到的始终是「可解析的失败」而非挂起的流。
+    ///
+    /// 终止帧只保留 `message_stop`，不再补 `message_delta{stop_reason:"end_turn"}`：
+    /// 请求已经失败，标成 `end_turn` 会把失败描述成「正常结束的空回复」，与
+    /// 「失败不静默」相反，语义上也不对。`message_start` 一定已经发给客户端
+    /// （本函数补发或此前由上游块触发），所以仍要补一个不带 stop_reason 的
+    /// `message_stop`：只认终止帧的客户端收到一个「开了 message 却永不结束」的流
+    /// 会把它当成断流，而 `message_stop` 本身不携带结束原因、不会把失败说成成功。
     pub fn on_error(&mut self, message: &str) -> Vec<Value> {
         let mut events = Vec::new();
         if !self.started {
@@ -503,10 +510,6 @@ impl ChunkTranslator {
             "error": {"type": "api_error", "message": message},
         }));
         if !self.finished {
-            events.push(self.message_delta_event(json!({
-                "stop_reason": "end_turn",
-                "stop_sequence": null,
-            })));
             events.push(json!({"type": "message_stop"}));
         }
         self.finished = true;

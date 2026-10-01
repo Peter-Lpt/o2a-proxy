@@ -1982,6 +1982,36 @@ fn models_response(es: &EntryState, anthropic: bool) -> Response {
     }
 }
 
+/// 入口对外提供的人读端点清单（根路径的发现响应与未知路径 404 共用同一份）。
+pub const ENTRY_ENDPOINTS: [&str; 8] = [
+    "/v1/messages",
+    "/v1/messages/count_tokens",
+    "/v1/chat/completions",
+    "/v1/responses",
+    "/v1/models",
+    "/quota",
+    "/health",
+    "/status",
+];
+
+/// 根路径的发现响应：列出可用端点与当前装载计数。
+fn discovery_response(es: &EntryState, app: &EntryApp) -> Response {
+    let (id, name) = app.identity();
+    json_response(
+        &json!({
+            "status": "ok",
+            "mode": "entry",
+            "port": app.port(),
+            "entry_id": id,
+            "entry_name": name,
+            "services": es.states.len(),
+            "names": es.candidates.len(),
+            "endpoints": ENTRY_ENDPOINTS,
+        }),
+        StatusCode::OK,
+    )
+}
+
 /// 聚合级任务快照：任一参与服务有在途流即 active（悬浮窗/状态条驱动）。
 fn status_response(app: &EntryApp, es: &EntryState) -> Response {
     let mut active = false;
@@ -2100,15 +2130,19 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Respons
                 Some(st) => crate::m5_quota::handle_pricing_meta(st),
                 None => json_response(&json!({"error": "no service in entry"}), StatusCode::OK),
             },
+            // 只把根路径当"发现"响应；其它未知 GET 如实 404（此前一律 200 + 摘要，
+            // 会让按 /stats 之类探活/取数的外部工具拿到"看起来正常"的空结果）。
+            "/" => discovery_response(&es, &app),
             _ => json_response(
                 &json!({
-                    "status": "ok",
+                    "error": {
+                        "type": "not_found_error",
+                        "message": format!("unknown path '{path}'"),
+                    },
                     "mode": "entry",
-                    "services": es.states.len(),
-                    "endpoints": ["/v1/messages", "/v1/chat/completions", "/v1/responses",
-                                  "/v1/models", "/quota", "/health", "/status"],
+                    "endpoints": ENTRY_ENDPOINTS,
                 }),
-                StatusCode::OK,
+                StatusCode::NOT_FOUND,
             ),
         };
     }

@@ -470,3 +470,47 @@ fn meta_rounded_to_two_decimals() {
     let rec = &read_jsonl(&dir)[0];
     assert_eq!(rec["duration_ms"], 1234.57);
 }
+
+/// 记账身份变化（换账号 / 改计价口径）后必须换实例：新流量按新身份落记账，
+/// 不再一直挂着旧账号直到进程重启。
+#[test]
+fn registry_swaps_instance_when_identity_changes() {
+    let dir = tmp_dir("registry-identity");
+    let registry = StatsRegistry::new(dir.clone(), 30, None);
+
+    let a = registry.get("oc", "svc-1", "acc-1", "a1", false);
+    let again = registry.get("oc", "svc-1", "acc-1", "a1", false);
+    assert!(std::sync::Arc::ptr_eq(&a, &again), "同一身份复用实例");
+
+    // 服务改绑账号：必须换实例
+    let rebound = registry.get("oc", "svc-1", "acc-2", "a2", false);
+    assert!(
+        !std::sync::Arc::ptr_eq(&a, &rebound),
+        "账号变化应换新实例（否则新流量仍记旧账号）"
+    );
+
+    // 计价口径由按量改为订阅：同样换实例
+    let sub = registry.get("oc", "svc-1", "acc-2", "a2", true);
+    assert!(
+        !std::sync::Arc::ptr_eq(&rebound, &sub),
+        "计价口径变化应换新实例"
+    );
+
+    // 写一条记录：账号、账号名与计价快照都取新身份
+    sub.record(
+        "m1",
+        &Usage::from_value(&json!({"input_tokens": 10, "output_tokens": 1})),
+        None,
+        None,
+        None,
+        false,
+    );
+    let date = Local::now().format("%Y-%m-%d").to_string();
+    let text = fs::read_to_string(dir.join(format!("{date}.jsonl"))).unwrap();
+    let rec: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    assert_eq!(rec["account"], "acc-2");
+    assert_eq!(rec["account_name"], "a2");
+    assert_eq!(rec["no_cost"], true, "订阅制记录应带计价快照: {rec}");
+    assert_eq!(rec["cost"], 0.0);
+    let _ = fs::remove_dir_all(&dir);
+}
