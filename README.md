@@ -674,6 +674,32 @@ cd desktop/src-tauri && cargo test   # 桌面端 Rust 单测（进程管理 / �
 
 客户端按服务 API 地址请求 `…/models` 端点获取，同一地址缓存复用；仅用于输入联想，不影响实际转发。
 
+### 配置陷阱：保存时拦下 vs 运行时的表现
+
+"能配出来"不等于"能跑通"。下表是几类常见组合的**保存时校验**与**运行时的实际行为**对照，
+排查时先看这一栏，再去翻 `/status` 与日志：
+
+| 情形 | 面板保存时 | 运行时（引擎） |
+|---|---|---|
+| 服务未绑定有效账号 / 主模型 `model` 为空 | 拦下 | 该服务不装载 |
+| 端口与其它服务或聚合端口相同 | 拦下（含聚合端口） | 后绑定者失败并退出 |
+| 服务备注 `comment` 重复 | 拦下 | 按该名字调用会走到歧义/候选逻辑（校验本应避免） |
+| 聚合显示名与服务备注重名 | 拦下 | — |
+| 聚合参与账号不存在 / `providers` 指向非已配置账号 | 拦下 | 该账号不参与；该条目不生效（引擎告警） |
+| `entry.models` 里含空条目 | 拦下 | 空条目被忽略 |
+| 账号没有任何端点（`openai_url` / `anthropic_url` 都空） | 拦下 | 账号不可用 |
+| `client: openai` 但账号没有 `openai_url` | 拦下（提示补端点或改形状） | 400「账号没有 OpenAI 端点」 |
+| `api` 与 `upstream_api` 都是 `openai-responses` | 保存提示（仅 Responses 客户端可接入） | Chat / Anthropic 入站 400 |
+| 账号只有 Anthropic 端点、`client: auto` | 不拦 | Anthropic 客户端正常；**Chat 客户端 400** |
+| `entry.models` 里的名字在运行时调不通 | 不拦 | 装配时剔除并告警，`/v1/models` 不列它 |
+| 聚合没有任何可调用的对外名 | 不拦 | error 日志；`/v1/models` 为空、请求全 400 |
+| 某参与账号的上游 `/models` 拉取失败 | 不拦 | `/status.upstream_failed` 列出该账号；裸名可能退化（有告警） |
+| 服务已从配置删除、历史记录仍在 | 不拦 | 统计页该行标为「历史（已不在配置中）」 |
+| `config.json` / `auth.json` / `service_ids.json` 内容损坏 | 拦下（拒绝保存，提示从 `.bak` 恢复） | 账号可能加载不到；请先修复文件 |
+
+两个排障工具：`scripts/upgrade-rehearsal.sh`（用真实配置的副本 + 本地假上游跑一遍完整链路，
+不碰你的数据与端口）、`scripts/migrate_stats_records.py`（旧统计批量迁移，默认 dry-run）。
+
 ## 安全说明
 
 - **不要提交 `config.json`**：包含 API Key，已加入 `.gitignore`
