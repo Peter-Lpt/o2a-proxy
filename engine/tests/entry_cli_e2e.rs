@@ -218,6 +218,99 @@ async fn spawn_anthropic_mock(models: &[&str]) -> MockUpstream {
     }
 }
 
+/// 假上游（慢）：非流式先 `step_ms` 再回；流式两个 chunk 之间隔 `step_ms`。
+/// 用来制造"请求还在路上时发生热重载"的时序。
+async fn spawn_slow_mock(models: &[&str], step_ms: u64) -> MockUpstream {
+    use axum::body::Bytes;
+    use axum::extract::State;
+    use axum::routing::any;
+    use axum::Router;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    type MockState = (Arc<Mutex<Vec<(String, Value)>>>, Vec<String>, u64);
+    let hits: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let models: Vec<String> = models.iter().map(|m| m.to_string()).collect();
+    let state: MockState = (hits.clone(), models, step_ms);
+
+    let app = Router::new()
+        .fallback(any(
+            |State((hits, models, step_ms)): State<MockState>,
+             method: axum::http::Method,
+             uri: axum::http::Uri,
+             body: Bytes| async move {
+                if method == axum::http::Method::GET {
+                    let data: Vec<Value> = models
+                        .iter()
+                        .map(|m| json!({"id": m, "object": "model"}))
+                        .collect();
+                    return axum::Json(json!({"object": "list", "data": data})).into_response();
+                }
+                let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                hits.lock()
+                    .unwrap()
+                    .push((uri.path().to_string(), payload.clone()));
+                let model = payload
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("m1")
+                    .to_string();
+                if payload.get("stream").and_then(|v| v.as_bool()) == Some(true) {
+                    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+                    let model_for_task = model.clone();
+                    tokio::spawn(async move {
+                        for (i, (text, finish)) in [("ok", Value::Null), ("", json!("stop"))]
+                            .into_iter()
+                            .enumerate()
+                        {
+                            if i > 0 {
+                                tokio::time::sleep(Duration::from_millis(step_ms)).await;
+                            }
+                            let chunk = format!(
+                                "data: {}\n\n",
+                                json!({
+                                    "id": "chatcmpl-1", "object": "chat.completion.chunk",
+                                    "model": model_for_task,
+                                    "choices": [{"index": 0, "delta": {"content": text},
+                                                 "finish_reason": finish}],
+                                })
+                            );
+                            let _ = tx.send(Ok(Bytes::from(chunk))).await;
+                        }
+                        let _ = tx.send(Ok(Bytes::from("data: [DONE]\n\n"))).await;
+                    });
+                    return axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from_stream(ReceiverStream::new(rx)))
+                        .unwrap()
+                        .into_response();
+                }
+                tokio::time::sleep(Duration::from_millis(step_ms)).await;
+                axum::Json(json!({
+                    "id": "chatcmpl-1", "object": "chat.completion", "model": model,
+                    "choices": [{"index": 0,
+                                 "message": {"role": "assistant", "content": "ok"},
+                                 "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 11, "completion_tokens": 3},
+                }))
+                .into_response()
+            },
+        ))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    MockUpstream {
+        base: format!("http://127.0.0.1:{port}/v1"),
+        hits,
+    }
+}
+
 /// 假上游（OpenAI Responses 协议，只讲 `/v1/responses`）：整包 / Responses SSE。
 /// 用于验证"上游是 Responses"的矩阵：Responses 入站应原生透传、Chat 入站应被转换。
 async fn spawn_responses_mock(models: &[&str]) -> MockUpstream {
@@ -1850,4 +1943,153 @@ fn client_protocol_matrix_with_responses_upstream() {
             "不该出现 Chat 的 messages 字段: {payload}"
         );
     }
+}
+
+/// 热重载不打断在途请求：请求打到慢上游（400ms），中途改配置并 `/_reload`，
+/// 在途请求仍要完整拿到 200 响应，重载后的新名字也要立即可用。
+#[test]
+fn reload_during_inflight_request_completes() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mock = rt.block_on(spawn_slow_mock(&["m1", "m2"], 400));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let port = free_port();
+    let svc = service("svc-1", free_port(), &["m1", "m2"]);
+    write_config(
+        &dir,
+        port,
+        vec![account(&mock.base, json!({}))],
+        vec![svc.clone()],
+        json!({"models": ["m1"]}),
+    );
+    let engine = spawn_engine(&dir, port);
+    let (base, token) = (engine.base(), engine.token.clone());
+    let dir_for_reload = dir.clone();
+
+    let (code, body, reload_code) = rt.block_on(async {
+        let url = format!("{base}/v1/chat/completions");
+        let token_req = token.clone();
+        // 在途请求：400ms 后才回
+        let inflight = tokio::spawn(async move {
+            let resp = reqwest::Client::new()
+                .post(url)
+                .header("Authorization", format!("Bearer {token_req}"))
+                .json(&json!({"model": "m1", "messages": [{"role": "user", "content": "hi"}]}))
+                .send()
+                .await
+                .expect("inflight");
+            let code = resp.status().as_u16();
+            (code, resp.text().await.unwrap_or_default())
+        });
+        // 请求还在路上时改配置（白名单加 m2）并触发热重载
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        write_config(
+            &dir_for_reload,
+            port,
+            vec![account(&mock.base, json!({}))],
+            vec![svc.clone()],
+            json!({"models": ["m1", "m2"]}),
+        );
+        let reload = reqwest::Client::new()
+            .post(format!("{base}/_reload"))
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .expect("reload");
+        let reload_code = reload.status().as_u16();
+        // 自证时序重叠：reload 已经返回，但在途请求还没完成（否则这条用例是假通过）
+        assert!(
+            !inflight.is_finished(),
+            "重载应发生在请求仍在途时（时序没撞上，用例无意义）"
+        );
+        let (code, body) = inflight.await.expect("inflight join");
+        (code, body, reload_code)
+    });
+
+    assert_eq!(reload_code, 200, "热重载本身应成功");
+    assert_eq!(code, 200, "在途请求不该被重载打断: {body}");
+    assert!(body.contains("\"ok\""), "在途请求应拿到完整响应: {body}");
+
+    // 重载生效：白名单新增的名字可用
+    let (code, models) = http_get(&rt, &format!("{base}/v1/models"), Some(&token));
+    assert_eq!(code, 200, "{models}");
+    let names: Vec<String> = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        names.contains(&"m2".to_string()),
+        "重载后 m2 应可用: {names:?}"
+    );
+}
+
+/// 热重载不切断正在进行的流式响应：流式请求（两个 chunk 间隔 400ms）进行到一半时重载，
+/// 客户端仍要收到完整的 SSE 与终止标记。
+#[test]
+fn reload_during_streaming_request_does_not_cut_the_stream() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mock = rt.block_on(spawn_slow_mock(&["m1"], 400));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let port = free_port();
+    let svc = service("svc-1", free_port(), &["m1"]);
+    write_config(
+        &dir,
+        port,
+        vec![account(&mock.base, json!({}))],
+        vec![svc.clone()],
+        json!({}),
+    );
+    let engine = spawn_engine(&dir, port);
+    let (base, token) = (engine.base(), engine.token.clone());
+    let dir_for_reload = dir.clone();
+
+    let (code, text, reload_code) = rt.block_on(async {
+        let url = format!("{base}/v1/chat/completions");
+        let token_req = token.clone();
+        let inflight = tokio::spawn(async move {
+            let resp = reqwest::Client::new()
+                .post(url)
+                .header("Authorization", format!("Bearer {token_req}"))
+                .json(&json!({"model": "m1", "stream": true,
+                              "messages": [{"role": "user", "content": "hi"}]}))
+                .send()
+                .await
+                .expect("stream");
+            let code = resp.status().as_u16();
+            (code, resp.text().await.unwrap_or_default())
+        });
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        write_config(
+            &dir_for_reload,
+            port,
+            vec![account(&mock.base, json!({}))],
+            vec![svc.clone()],
+            json!({}),
+        );
+        let reload = reqwest::Client::new()
+            .post(format!("{base}/_reload"))
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .expect("reload");
+        let reload_code = reload.status().as_u16();
+        // 自证时序重叠：重载返回时流还没结束（第一个 chunk 已发出、第二个还没发）
+        assert!(
+            !inflight.is_finished(),
+            "重载应发生在流仍未结束时（时序没撞上，用例无意义）"
+        );
+        let (code, text) = inflight.await.expect("stream join");
+        (code, text, reload_code)
+    });
+
+    assert_eq!(reload_code, 200, "热重载本身应成功");
+    assert_eq!(code, 200, "流式响应不该被重载切断: {text}");
+    assert!(
+        text.contains("data: [DONE]"),
+        "重载期间的流必须正常收尾: {text}"
+    );
+    assert!(text.contains("\"ok\""), "应收到上游内容: {text}");
 }
