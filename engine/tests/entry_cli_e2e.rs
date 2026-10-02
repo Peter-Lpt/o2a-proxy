@@ -1126,3 +1126,128 @@ fn engine_follows_parent_exit_via_watchdog() {
         tail(&log, 300)
     );
 }
+
+/// 账号级 `pricing` 覆盖是真实载体：写侧记录的费用与读侧重放都要按**账号价**，而不是全局价。
+///
+/// 配置里的 `accounts[].pricing`（或 pricing.json 的 accounts 段）只为个别账号单独定价，
+/// 若只在读取时生效、写入时按全局价，记录里的 cost 与界面数字会差一个数量级。
+#[test]
+fn account_level_pricing_applies_to_record_and_replay() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mock = rt.block_on(spawn_mock(&["m1"]));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let port = free_port();
+    write_config(
+        &dir,
+        port,
+        vec![account(&mock.base, json!({}))],
+        vec![service("svc-1", free_port(), &["m1"])],
+        json!({}),
+    );
+    // 价目表与配置同目录（引擎按 `pricing.json` 解析）：全局 input 10 / output 20（元每百万），
+    // acc-1 单独覆盖为 input 100 / output 200
+    std::fs::write(
+        dir.join("pricing.json"),
+        json!({
+            "prov": {"models": {"m1": {"tiers": [{"input": 10.0, "output": 20.0}]}}},
+            "accounts": {"acc-1": {"models": {"m1": {"tiers": [{"input": 100.0, "output": 200.0}]}}}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let engine = spawn_engine(&dir, port);
+
+    // 假上游回 usage: prompt 11 / completion 3
+    let (code, body) = http_post(
+        &rt,
+        &format!("{}/v1/chat/completions", engine.base()),
+        &engine.token,
+        &json!({"model": "m1", "messages": [{"role": "user", "content": "hi"}]}),
+    );
+    assert_eq!(code, 200, "{body}");
+
+    // 写入侧：11×100/1e6 + 3×200/1e6 = 0.0017（按全局价则是 0.00017）
+    let recs = engine.records();
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    let cost = recs[0]["cost"].as_f64().unwrap_or(f64::NAN);
+    assert!(
+        (cost - 0.0017).abs() < 1e-9,
+        "写入快照应按账号价 0.0017，实际 {cost}（全局价 0.00017）"
+    );
+
+    // 读取侧重放：入口 /stats 的当天合计也要按账号价
+    let (code, st) = http_get(
+        &rt,
+        &format!("{}/stats?period=day", engine.base()),
+        Some(&engine.token),
+    );
+    assert_eq!(code, 200, "{st}");
+    let replayed = st["daily_total"]["total_cost"].as_f64().unwrap_or(f64::NAN);
+    assert!(
+        (replayed - 0.0017).abs() < 1e-9,
+        "读侧重放应与写入一致（账号价 0.0017），实际 {replayed}"
+    );
+}
+
+/// 账号级计价模式（`accounts[].pricing = {mode: subscription}`）对"账号直达"流量生效：
+/// 记录里 cost 必须是 0 且带 `no_cost` 快照（价目表里就算有这个模型的单价也不该计费）。
+#[test]
+fn account_pricing_mode_subscription_zeroes_cost_end_to_end() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mock = rt.block_on(spawn_mock(&["m1"]));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let port = free_port();
+    // 账号声明订阅制；服务是钉选式（不发布名字）→ 入口为该账号合成"账号直达"转发单元
+    let mut pinned = service("svc-pin", free_port(), &["m1"]);
+    pinned["override_model"] = json!(true);
+    write_config(
+        &dir,
+        port,
+        vec![account(
+            &mock.base,
+            json!({"pricing": {"mode": "subscription", "plan": "rehearsal"}}),
+        )],
+        vec![pinned],
+        json!({}),
+    );
+    // 价目表里 m1 是有价的：订阅制必须盖过它，写出 0
+    std::fs::write(
+        dir.join("pricing.json"),
+        json!({"prov": {"models": {"m1": {"tiers": [{"input": 100.0, "output": 200.0}]}}}})
+            .to_string(),
+    )
+    .unwrap();
+    let engine = spawn_engine(&dir, port);
+
+    let (code, body) = http_post(
+        &rt,
+        &format!("{}/v1/chat/completions", engine.base()),
+        &engine.token,
+        &json!({"model": "m1", "messages": [{"role": "user", "content": "hi"}]}),
+    );
+    assert_eq!(code, 200, "{body}");
+    let recs = engine.records();
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(
+        recs[0]["cost"], 0.0,
+        "订阅制账号的记录费用应为 0: {:?}",
+        recs[0]
+    );
+    assert_eq!(
+        recs[0]["no_cost"], true,
+        "记录要带不计价快照（读取端据此不再按量重算）: {:?}",
+        recs[0]
+    );
+    let (code, st) = http_get(
+        &rt,
+        &format!("{}/stats?period=day", engine.base()),
+        Some(&engine.token),
+    );
+    assert_eq!(code, 200, "{st}");
+    assert_eq!(
+        st["daily_total"]["total_cost"], 0.0,
+        "读侧重放也要尊重快照: {st}"
+    );
+}
