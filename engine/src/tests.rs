@@ -110,7 +110,7 @@ async fn health_exempt_any_method_and_auth() {
     assert_eq!(body["status"], "ok");
     // POST /health 同样豁免鉴权（path 精确豁免，不分方法）：
     // 豁免后落入代理分发 → 空 body → invalid json（codex 模式 → OpenAI 风格 400，
-    // 对齐 Python handle_request 的解析失败分支；若豁免失效这里会是 401）
+    // 解析失败分支；若豁免失效这里会是 401）
     let (code, body) = post(port, "/health").await;
     assert_eq!(code, 400);
     assert_eq!(body["error"]["message"], "invalid json");
@@ -155,7 +155,7 @@ async fn auth_401_bearer_and_x_api_key() {
         .await
         .unwrap();
     assert_eq!(resp.status().as_u16(), 200);
-    // 空 token 头不通过（Python: bool(supplied)）
+    // 空 token 头不通过（空白串视为未提供）
     let resp = client
         .get(format!("http://127.0.0.1:{port}/models"))
         .header("x-api-key", "  ")
@@ -261,7 +261,7 @@ async fn post_proxy_dispatch_contract() {
     let svc = base_service("svc-p", "p-svc", "m1");
     let (port, _st) = spawn(svc).await;
     // codex 模式（client=openai）：空 body → invalid json，OpenAI 风格 400
-    // （对齐 Python：解析失败分支按 service.mode == "codex" 选错误风格）
+    // （解析失败分支按 service.mode == "codex" 选错误风格）
     let (code, body) = post(port, "/v1/messages").await;
     assert_eq!(code, 400);
     assert_eq!(body["error"]["message"], "invalid json");

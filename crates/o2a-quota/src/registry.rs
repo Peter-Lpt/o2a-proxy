@@ -18,7 +18,7 @@ use crate::base::{make_snapshot, QuotaContext, TTLCache, UPSTREAM_TIMEOUT_S};
 /// 适配器协议：fetch(ctx) -> snapshot | None。
 ///
 /// fetch 内允许抛 QuotaError / 任意错误 —— 注册表统一捕获降级。
-/// Python 的同步 fetch 与 async fetch 双轨在此统一为 async（engine 为 tokio 异步）。
+/// 取数为单一 async 形态（engine 为 tokio 异步）。
 #[async_trait::async_trait]
 pub trait QuotaAdapter: Send + Sync {
     fn name(&self) -> &'static str;
@@ -63,7 +63,7 @@ impl Registry {
     }
 }
 
-/// 已注册适配器名（排序），对齐 `registered_adapters`。
+/// 已注册适配器名（排序）。
 pub fn registered_adapters() -> Vec<String> {
     Registry::standard()
         .adapters
@@ -98,7 +98,7 @@ const ALIASES: [(&str, &str); 9] = [
 // 预留显式名（尚未实现 → 回退 local）
 const RESERVED: [&str; 3] = ["anthropic", "zen", "generic"];
 
-/// 选择适配器名（对齐 `resolve_adapter_name`，含显式未注册名继续嗅探的语义）。
+/// 选择适配器名（含显式未注册名继续嗅探的语义）。
 pub fn resolve_adapter_name(registry: &Registry, account: &Account) -> String {
     let mut source = account.quota_source.trim().to_string();
     if source.is_empty() {
@@ -171,7 +171,7 @@ pub async fn get_snapshot_async(
     finalize(registry, snapshot, account, ctx, &name, ttl_cache, degrade).await
 }
 
-/// 降级 + 缓存写回（对齐 `_finalize`）。
+/// 降级 + 缓存写回。
 async fn finalize(
     registry: &Registry,
     snapshot: Option<Value>,
@@ -212,7 +212,7 @@ async fn finalize(
     snapshot
 }
 
-// adapters 模块对外再导出，保持与 Python `o2a.quota.adapters` 相同的访问路径
+// adapters 模块对外再导出，保持既有模块访问路径
 pub use adapters::{
     codex, declarative, local, local_rolling_5h, manual, opencode_go, openrouter, zai,
 };

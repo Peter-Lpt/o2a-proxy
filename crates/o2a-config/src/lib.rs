@@ -4,11 +4,11 @@
 //! - [`model`]：Account / Service 数据模型与 mode 推导
 //! - [`load`]：auth.json / config.json 加载、旧结构迁移、service_ids 惰性写回
 //!
-//! 与 Python 的已知差异（有意为之，见 docs/rust-rewrite.md）：
-//! - 路径缺省不再向上查找 proxy.py 标记（桌面端总是显式传路径），回退 cwd
-//! - listen_address / max_tokens 非法数值：Python 抛异常崩溃，Rust 回退默认值并警告
-//! - Python load_config 通过环境变量 setdefault 传递统计设置（副作用），
-//!   Rust 改为显式返回 [`load::StatsSettings`]（env 优先级不变）
+//! 有意为之的行为选择：
+//! - 路径缺省不向上查找标记文件（桌面端总是显式传路径），回退当前工作目录
+//! - listen_address / max_tokens 非法数值：回退默认值并警告，不让整个引擎起不来
+//! - 统计设置由环境变量或顶层字段显式给出，并作为 [`load::StatsSettings`] 返回，
+//!   不靠"加载配置"的副作用传递（env 优先级不变）
 
 pub mod load;
 pub mod model;

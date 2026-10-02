@@ -1,4 +1,4 @@
-//! `_ResponsesStreamTranslator` 事件序列快照测试（对齐 `_ResponsesStreamTranslator` 逐事件语义）。
+//! Responses 流翻译器事件序列快照测试（逐事件语义）。
 //!
 //! 覆盖：纯文本流、reasoning+text 交错、tool_calls 分片含无 id 首块、
 //! finish_reason 后 usage 尾块（I3 回归）、EOF 无 [DONE] 兜底、completed 幂等。
@@ -126,7 +126,7 @@ fn tool_calls_fragmented_with_orphan_first_block() {
         None,
     )));
     all.extend(t.translate(&chunk(
-        // OpenAI 格式：name 在 function 内（Python 读 tc["function"]["name"]）
+        // OpenAI 格式：name 在 function 内
         json!({"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "f", "arguments": "\":1}"}}]}),
         None,
         None,
@@ -178,7 +178,7 @@ fn eof_without_done_still_completes() {
     all.extend(t.finish());
     let ty = types(&all);
     assert!(ty.contains(&"response.completed".to_string()));
-    // completed 无 usage 时为 null（Python assemble usage=None → null）
+    // completed 无 usage 时为 null
     let completed = all.last().unwrap();
     assert!(completed["response"]["usage"].is_null());
 }

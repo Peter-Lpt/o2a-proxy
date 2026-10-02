@@ -1,5 +1,6 @@
 //! o2a-stats：缓存统计（JSONL 记录 + 小时聚合 + 计费重放 + 账号归并）。
-//! 行为基准：Python o2a/stats.py。契约见 docs/rust-rewrite.md §8。
+//! 口径基准：本 crate 写入侧产出的记录格式与聚合结构（`build_record` /
+//! `update_hourly_summary`）就是唯一事实来源，读侧（本 crate 的读路径与桌面端）都遵循它。
 
 pub mod pyround;
 pub mod query;

@@ -1,5 +1,4 @@
-//! Anthropic Messages → OpenAI Chat 请求转换（对齐 `convert.py` 的 `convert_request`
-//! 与 thinking 五态映射 `_apply_thinking_to_chat` / `_apply_reasoning_to_chat`）。
+//! Anthropic Messages → OpenAI Chat 请求转换（含 thinking 五态映射）。
 
 use o2a_config::{Service, ThinkingMode};
 use serde_json::{json, Map, Value};
@@ -37,10 +36,10 @@ fn tool_result_text(tool_use_id: &str, content: &Value) -> String {
     text
 }
 
-/// Anthropic Messages → OpenAI chat completions（对齐 `convert_request`）。
+/// Anthropic Messages → OpenAI chat completions。
 pub fn convert_request(req: &Value, service: &Service) -> Value {
     let Some(req_obj) = req.as_object() else {
-        // Python 对非 dict req 会 AttributeError；引擎恒传 object，此处安全兜底
+        // 非 object 的 req：引擎恒传 object，此处安全兜底
         return json!({
             "model": service.model,
             "messages": [],
@@ -57,9 +56,9 @@ pub fn convert_request(req: &Value, service: &Service) -> Value {
     let mut messages: Vec<Value> = Vec::new();
     for msg in raw_messages {
         let Some(m) = msg.as_object() else {
-            continue; // Python 对非 dict 会 AttributeError；安全化跳过
+            continue; // 非 object 的项：安全化跳过
         };
-        // role：键缺失回退 "user"；键存在（含 null）原样保留（Python dict.get 语义）
+        // role：键缺失回退 "user"；键存在（含 null）原样保留（键存在语义）
         let role = m.get("role").cloned().unwrap_or(json!("user"));
         let empty_content = Value::String(String::new());
         let content = m.get("content").unwrap_or(&empty_content);
@@ -323,12 +322,12 @@ pub fn convert_request(req: &Value, service: &Service) -> Value {
     openai_req
 }
 
-/// Python dict 值 → 字符串 best-effort（tool_use_id / id 取值用）。
+/// JSON 值 → 字符串 best-effort（tool_use_id / id 取值用）。
 fn value_as_str_or_empty(v: &Value) -> String {
     v.as_str().unwrap_or("").to_string()
 }
 
-/// Anthropic input_schema → OpenAI function parameters（对齐 `convert_tool_input`）。
+/// Anthropic input_schema → OpenAI function parameters。
 pub fn convert_tool_input(input_schema: &Value) -> Value {
     match input_schema {
         Value::Object(obj) => {
@@ -342,7 +341,7 @@ pub fn convert_tool_input(input_schema: &Value) -> Value {
     }
 }
 
-/// Anthropic thinking → Chat 请求参数（对齐 `_apply_thinking_to_chat`）。
+/// Anthropic thinking → Chat 请求参数。
 pub fn apply_thinking_to_chat(chat: &mut Value, thinking: Option<&Value>, service: &Service) {
     if service.thinking_mode == ThinkingMode::None {
         return;
@@ -393,12 +392,12 @@ pub fn apply_thinking_to_chat(chat: &mut Value, thinking: Option<&Value>, servic
     }
 }
 
-/// OpenAI Responses reasoning（effort 档位）→ Chat 请求参数（对齐 `_apply_reasoning_to_chat`）。
+/// OpenAI Responses reasoning（effort 档位）→ Chat 请求参数。
 pub fn apply_reasoning_to_chat(chat: &mut Value, req: &Value, service: &Service) {
     if service.thinking_mode == ThinkingMode::None {
         return;
     }
-    // req.get("reasoning") or {}：truthy 但非 dict → Python isinstance 检查后按 None 处理
+    // reasoning 取值：truthy 且为 object 才采用，否则按缺失处理
     let reasoning = obj_or_empty(req.get("reasoning"));
     let mut effort: Option<&Value> = reasoning
         .and_then(|r| key(r, "effort"))

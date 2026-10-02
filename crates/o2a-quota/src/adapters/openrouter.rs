@@ -17,7 +17,7 @@ use crate::registry::QuotaAdapter;
 
 pub struct OpenRouterAdapter;
 
-/// `or` 链取第一个 truthy 值（Python falsy 穿透语义），全 falsy → Null。
+/// `or` 链取第一个 truthy 值（falsy 穿透语义），全 falsy → Null。
 pub(crate) fn or_first(vals: Vec<Value>) -> Value {
     vals.into_iter().find(truthy).unwrap_or(Value::Null)
 }
@@ -77,7 +77,7 @@ impl QuotaAdapter for OpenRouterAdapter {
             .map_err(|e| QuotaError::new(format!("openrouter request failed: {}", e)))?;
         let data = body.get("data").cloned().unwrap_or(json!({}));
         if !data.is_object() {
-            // Python: data.get("usage") 在非 dict 上崩溃 → 注册表降级
+            // data 非 object → 报错，由注册表降级
             return Err(QuotaError::new("openrouter unexpected payload shape"));
         }
         let usage = data.get("usage").cloned().unwrap_or(Value::Null);

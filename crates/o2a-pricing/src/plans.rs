@@ -1,8 +1,8 @@
-//! 套餐/计划目录：移植自 Python `o2a/pricing/plans.py`。
+//! 套餐/计划目录。
 //! plans.json 独立于 pricing.json，支持版本化。Plan 是账号能力（不是模型单价），
 //! 通过 services[].pricing.plan 与 account.quota_source 关联；QuotaAdapter 只产出
 //! 统一快照，本模块负责补全套餐余量与额度定义。
-//! 路径解析差异：Python 默认 `PROJECT_ROOT/plans.json`；crate 无法感知项目根，
+//! 路径解析：crate 无法感知项目根，
 //! `load_plans` 接受显式 path（引擎按 §3.1 规则解析后传入），None 时回退当前
 //! 目录 `plans.json`。
 
@@ -47,7 +47,7 @@ fn normalize_plans(raw: Option<Value>) -> Value {
 }
 
 /// 取单个计划。`plans` 可传 load_plans 的返回值或裸 plans dict
-/// （与 Python 一致：直接按键查找，调用方决定传哪一层）。
+/// （直接按键查找，调用方决定传哪一层）。
 pub fn get_plan(plan_name: &str, plans: Option<&Value>) -> Option<Value> {
     if plan_name.is_empty() {
         return None;
@@ -59,7 +59,7 @@ pub fn get_plan(plan_name: &str, plans: Option<&Value>) -> Option<Value> {
     Some(Value::Object(out))
 }
 
-/// 便捷入口：从 raw plans.json 内容取计划（对应 Python get_plan(raw_plans=...)）。
+/// 便捷入口：从 raw plans.json 内容取计划。
 pub fn get_plan_from_raw(plan_name: &str, raw: &Value) -> Option<Value> {
     let loaded = normalize_plans(Some(raw.clone()));
     get_plan(plan_name, loaded.get("plans"))
@@ -84,7 +84,7 @@ pub fn plan_windows_to_snapshot(plan: &Value) -> Vec<Value> {
             .get("unit")
             .and_then(|u| u.as_str())
             .unwrap_or("requests");
-        // Python: included.get(unit) —— 键缺失与值为 null 都得 None
+        // included 按键查找：键缺失与值为 null 都得 None
         let limit = included.get(unit).cloned().unwrap_or(Value::Null);
         out.push(json!({
             "kind": wobj.get("kind").and_then(|k| k.as_str()).unwrap_or("session"),
@@ -102,8 +102,8 @@ pub fn plan_windows_to_snapshot(plan: &Value) -> Vec<Value> {
 /// 套餐目录指纹（canonical JSON + SHA-256，用于缓存失效）。
 pub fn plans_fingerprint(raw: Option<&Value>) -> String {
     let data = load_plans(None, raw);
-    // serde_json Map 为 BTreeMap：键排序 + 紧凑分隔，等价 Python
-    // json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    // canonical JSON：键排序 + 紧凑分隔 + 非 ASCII 原样输出
+    // （serde_json Map 为 BTreeMap = 键排序；分隔符 "," 与 ":"，无多余空白）
     let canonical = serde_json::to_string(&data).unwrap_or_default();
     let mut h = Sha256::new();
     h.update(canonical.as_bytes());
@@ -129,7 +129,7 @@ mod tests {
         .unwrap()
     }
 
-    /// 期望值由 Python o2a/pricing/plans.py 的 plans_fingerprint 预先计算固化。
+    /// 期望值由 Python 实现预先计算并固化，作为跨实现回归基线。
     #[test]
     fn fingerprint_matches_python() {
         assert_eq!(
@@ -151,7 +151,7 @@ mod tests {
         let loaded = load_plans(Some(std::path::Path::new("/nonexistent/plans.json")), None);
         assert_eq!(loaded["_meta"]["schema"], "o2a-plans/v1");
         assert!(loaded["plans"].as_object().unwrap().is_empty());
-        // 注意：加载失败路径无 version 键（与 Python 一致）
+        // 注意：加载失败路径无 version 键
         assert!(loaded["_meta"].get("version").is_none());
     }
 

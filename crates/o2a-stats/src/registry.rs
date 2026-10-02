@@ -28,7 +28,8 @@ impl StatsRegistry {
         &self.env
     }
 
-    /// 按服务 id / 账号 / 计价口径取实例（线程安全懒初始化；键规则对齐 Python get_stats）。
+    /// 按服务 id / 账号 / 计价口径取实例（线程安全懒初始化；键由这三部分构成：
+    /// 服务标识取 service_id，缺失回退 service，再缺失取 "default"）。
     ///
     /// 键必须带**账号**与**计价口径**两个维度：统一入口把自己的 id 写进每条入口流量，
     /// 只按服务 id 建实例时入口下多个成员账号会争抢同一个槽位 —— 实例随账号切换被反复
@@ -106,7 +107,7 @@ pub fn is_cache_stats_enabled() -> bool {
     is_cache_stats_enabled_with(std::env::var("CACHE_STATS_ENABLED").ok().as_deref())
 }
 
-/// 供测试注入的纯函数版本（与 Python is_cache_stats_enabled 同规则）。
+/// 供测试注入的纯函数版本（与 is_cache_stats_enabled 同规则）。
 pub fn is_cache_stats_enabled_with(v: Option<&str>) -> bool {
     match v {
         Some(v) => matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"),

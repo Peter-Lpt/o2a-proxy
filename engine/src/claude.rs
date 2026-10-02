@@ -117,8 +117,8 @@ pub async fn handle_stream(
         let mut clock = Clock::new(pump_req_start);
         let mut tr = ChunkTranslator::new(&svc_model);
         let end = pump_loop(up, tx, &mut tr, &mut clock).await;
-        // 对齐 Python finally：_task_finish(_classify(pending_finish_reason, had_tool_calls))
-        // + _task_end（ClientGone 同样走 finally）
+        // 结束路径统一收尾（ClientGone 也一样）：按待定 finish_reason 与是否出现
+        // 工具调用判定任务状态后再 task_end
         {
             task_st.task_finish(tr.is_final_answer());
             task_st.task_end();
@@ -396,7 +396,7 @@ pub async fn handle_non_stream(
                     .and_then(|f| f.get("arguments"))
                     .cloned()
                     .unwrap_or(json!("{}"));
-                // 对齐 Python：arguments 解析失败时保留原始字符串
+                // arguments 解析失败时保留原始字符串
                 let input = match &args_raw {
                     Value::String(s) => serde_json::from_str::<Value>(s)
                         .unwrap_or_else(|_| Value::String(s.clone())),
@@ -431,11 +431,11 @@ pub async fn handle_non_stream(
 
     let has_tool = !tool_calls.is_empty();
     let stop_reason = anthropic_stop_reason(Some(finish_reason), has_tool);
-    // 任务状态（对齐 Python：非流式单次响应，finish_reason 判定）
+    // 任务状态（非流式单次响应，按 finish_reason 判定）
     {
         st.task_finish(classify(Some(finish_reason), has_tool));
     }
-    // 统计（对齐 record_stats：usage 全量 + req_start 计时；模型取 raw.model）
+    // 统计（usage 全量 + req_start 计时；模型取 raw.model）
     let stats_model = raw
         .get("model")
         .and_then(|v| v.as_str())

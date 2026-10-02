@@ -1,5 +1,4 @@
-//! 鉴权配置、mode 推导、URL/路径解析测试（对照 Python tests/test_auth.py 的 config 侧语义
-//! 与 o2a/base.py 的 URL 归一化行为）。
+//! 鉴权配置、mode 推导、URL/路径解析测试。
 
 use std::fs;
 use std::path::Path;
@@ -115,7 +114,7 @@ fn test_mode_api_openai_is_codex() {
 
 #[test]
 fn test_mode_client_fallback_chain() {
-    // client=openai → codex（Python 不做 kind 检查）
+    // client=openai → codex（不做 kind 检查）
     let svc = make_service(
         make_account("https://o.example.com", ""),
         ClientKind::Openai,
@@ -146,7 +145,7 @@ fn test_with_mode_override_semantics() {
     svc.override_model = false;
     let svc2 = svc.with_mode(DispatchMode::Codex);
     assert_eq!(svc2.mode(), DispatchMode::Codex);
-    assert_eq!(svc2.auth_token, "sk-t"); // with_mode 保留 auth_token（Python test_with_mode_preserves_auth_token）
+    assert_eq!(svc2.auth_token, "sk-t"); // with_mode 保留 auth_token
     assert!(!svc2.override_model);
     assert!(svc2.mode_override.is_some());
     // 原服务不受影响（不共享状态）
@@ -448,7 +447,7 @@ fn test_normalize_pricing_value_unit() {
     let (m, _) = normalize_pricing_value(&json!({"plan": "p1"}));
     assert!(matches!(m, PricingMode::Token));
 
-    // 非法 mode → token 且 extra 丢弃（对齐 Python）
+    // 非法 mode → token 且 extra 丢弃
     let (m, e) = normalize_pricing_value(&json!({"mode": "bogus", "plan": "p1"}));
     assert!(matches!(m, PricingMode::Token));
     assert!(e.is_none());

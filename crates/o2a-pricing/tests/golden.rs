@@ -1,9 +1,8 @@
 //! golden fixtures 回归：固化 `pricing/golden/cases.json` 的期望值。
 //!
-//! 注意：夹具原为 Python / Rust 双实现对齐用，但 pytest 端的
-//! `tests/test_pricing_golden.py` 已随 Python 实现一并删除，**现在只剩单端回归**
-//! （夹具期望值由重构前的算法产出，其中 `fq-*` 三条由新写的公式计算，见
-//! `scripts/gen_pricing_golden.py` 的自述）。它保证的是"不再漂移"，不能用来证明口径正确。
+//! 注意：夹具期望值由 Python 实现预先算出并固化（跨实现基线），**现在只剩单端回归**
+//! （其中 `fq-*` 三条由新写的公式计算）。
+//! 它保证的是"不再漂移"，不能用来证明口径正确。
 //!
 //! 测试逻辑与 desktop/src-tauri/src/pricing.rs 的 golden_fixtures_parity 一致。
 
@@ -20,7 +19,7 @@ fn golden_path() -> std::path::PathBuf {
         .join("cases.json")
 }
 
-/// 从 golden case 字段构造 resolve_cost 的 ctx（与 Python 调用侧一致：
+/// 从 golden case 字段构造 resolve_cost 的 ctx（字段映射：
 /// timestamp / context_tokens → meta / cumulative → cumulative.tokens）。
 fn build_ctx(case: &Value) -> Option<Value> {
     let ts = case.get("timestamp").and_then(|v| v.as_str());

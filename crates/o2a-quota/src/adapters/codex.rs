@@ -40,7 +40,6 @@ fn str_or_none(v: &Value) -> Option<String> {
 }
 
 /// 按优先级取 access/refresh/token_file：quota 显式 > Codex/pi/OpenCode auth 文件 > 账号 key。
-/// 对齐 Python `_resolve_token`。
 fn resolve_token(
     api_key: &str,
     cfg: &serde_json::Map<String, Value>,
@@ -99,7 +98,7 @@ fn norm_token(v: &Value) -> Option<TokenInfo> {
     })
 }
 
-/// 相对路径按当前工作目录解析（Python 按项目根 proxy.py 定位——已知差异，见 lib.rs）。
+/// 相对路径按当前工作目录解析（基准实现按项目根定位——已知差异，见 lib.rs）。
 fn resolve_token_path(token_file: &str) -> PathBuf {
     if let Some(stripped) = token_file.strip_prefix("~/") {
         if let Ok(home) = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {

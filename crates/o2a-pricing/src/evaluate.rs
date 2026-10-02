@@ -11,7 +11,7 @@ use crate::resolve::{resolve_entry_at, resolve_v1_v2};
 
 /// modifier 管道 + 求值。返回 total（breakdown 供后续面板展开用）。
 /// ctx 携带 timestamp（记录本地时间）与 meta（batch 等标记），schedule 判定用；
-/// timestamp 缺失时 schedule 不生效（与 Python 一致）。
+/// timestamp 缺失时 schedule 不生效。
 pub fn evaluate(
     entry: &Value,
     input: i64,
@@ -30,7 +30,7 @@ pub fn evaluate(
     let mut cache_read_p = get("cache_read");
     let mut cache_write_p = get("cache_write");
     let mut request_p = get("request");
-    // modifier 管道（当前注册：discount / batch / schedule；与 Python modifiers/ 注册表对应）
+    // modifier 管道（当前注册：discount / batch / schedule）
     for m in &modifiers {
         let ty = m.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match ty {
@@ -163,10 +163,10 @@ pub fn evaluate(
             }
             "free_quota" => {
                 // 剩余额度冲抵 —— ratio = min(1, max(0, amount-cum)/req_tokens)
-                // applied to 全部分量；cumulative 未知时不生效（与 Python 一致）。
+                // applied to 全部分量；cumulative 未知时不生效。
                 //
                 // 注意语义与直觉相反：**额度内按全价、额度用尽后为 0**（用量越大单价越低）。
-                // 该口径与历史 Python 实现逐项一致、由同一提交引入，属既有行为而非移植偏差；
+                // 该口径属既有行为、由同一提交引入，不是实现偏差；
                 // 想要"前 N 免费、超出按量"请用 cumulative_tier。README「月度额度与阶梯计价」有说明。
                 let used = ctx
                     .and_then(|c| c.get("cumulative"))
@@ -236,7 +236,7 @@ pub fn evaluate(
         + requests as f64 * request_p
 }
 
-/// 解析本地时间戳 "YYYY-MM-DDTHH:MM:SS" → (星期名, "HH:MM")，与 Python 一致。
+/// 解析本地时间戳 "YYYY-MM-DDTHH:MM:SS" → (星期名, "HH:MM")。
 fn parse_local(ts: &str) -> Option<(&'static str, &str)> {
     let date = chrono::NaiveDate::parse_from_str(&ts[..10], "%Y-%m-%d").ok()?;
     let wd = match date.weekday() {
@@ -274,7 +274,7 @@ fn window_matches(w: &Value, wd: &str, hhmm: &str) -> bool {
 
 /// 一步到位：resolve + evaluate。未命中返回 0.0。
 /// ctx 携带 timestamp（记录本地时间）与 meta，供 schedule / batch 判定。
-// 参数与 Python resolve_cost 一一对应，保持签名对齐不合并。
+// 参数保持扁平、不合并为结构体，与既有调用侧签名对齐。
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_cost(
     pricing: &Value,
@@ -293,7 +293,7 @@ pub fn resolve_cost(
     if let Some(entry) = resolve_entry_at(pricing, model, account_keys, service_id, ts) {
         return evaluate(entry, input, read, write, output, 0, ctx);
     }
-    // v3 有 rules 但未命中：与 Python 一致回退 v1/v2 当前价兜底
+    // v3 有 rules 但未命中：回退 v1/v2 当前价兜底
     if let Some(obj) = pricing.as_object() {
         if obj
             .get("rules")

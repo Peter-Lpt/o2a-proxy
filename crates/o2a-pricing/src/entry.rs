@@ -1,10 +1,10 @@
 //! 单条目归一化（元组形态）：从 desktop/src-tauri/src/pricing.rs 逐字提取。
 //! 供 `evaluate` 使用；返回 (components, modifiers)。
-//! Python 侧 dict 形态归一化见 `schema` 模块（fingerprint 用）。
+//! dict 形态归一化见 `schema` 模块（fingerprint 用）。
 
 use serde_json::Value;
 
-/// v1 缺省回退比例（与 Python schema.py 一致）
+/// v1 缺省回退比例（tier 未声明 cache_hit/cache_miss 时，缓存分量取 input 的该倍数）
 const CACHE_READ_RATIO: f64 = 0.2;
 const CACHE_WRITE_RATIO: f64 = 1.0;
 

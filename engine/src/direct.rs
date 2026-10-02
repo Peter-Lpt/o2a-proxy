@@ -1,5 +1,4 @@
-//! direct 模式 handler（对齐 Python engine.py `handle_direct_stream` /
-//! `handle_direct_non_stream` / `upstream_direct_headers`）。
+//! direct 模式 handler（流式 / 非流式透传 + 上游请求头）。
 //! Anthropic 原生透传：请求体除 model/max_tokens 契约注入外原样转发，
 //! 响应原样返回，旁路抓 usage 记统计（message_start / message_delta 的
 //! Anthropic usage、其余事件的 OpenAI usage、prompt_tokens 存在则转换）。
@@ -23,7 +22,7 @@ use crate::state::STREAM_TIMEOUT;
 use crate::state::{classify, ServiceState};
 use crate::upstream::{clip, next_chunk_bounded, read_body_timed};
 
-/// 上游请求头（对齐 `upstream_direct_headers`）：
+/// 上游请求头：
 /// Bearer + x-api-key + anthropic-version + 转发客户端 anthropic-beta + 归因头。
 pub fn upstream_direct_headers(svc: &Service, client: Option<&axum::http::HeaderMap>) -> HeaderMap {
     let mut headers = HeaderMap::new();

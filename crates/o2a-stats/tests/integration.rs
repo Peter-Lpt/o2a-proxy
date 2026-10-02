@@ -1,4 +1,4 @@
-//! o2a-stats 集成测试（对照 tests/test_cache_stats.py 用例语义 + 格式快照）。
+//! o2a-stats 集成测试（记录/聚合语义 + 格式快照）。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -49,7 +49,7 @@ fn read_jsonl(dir: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// Python test_basic_record：基本记录 + JSONL 字段。
+/// 基本记录 + JSONL 字段。
 #[test]
 fn basic_record_fields() {
     let dir = tmp_dir("basic");
@@ -139,7 +139,7 @@ fn conditional_fields() {
     assert_eq!(r["cost"], 0.0);
 }
 
-/// banker's rounding tie：13/20000 = 0.00065 → 0.0006（Python 同值已实测）。
+/// half-even tie：13/20000 = 0.00065 → 0.0006（期望值由 Python 实现算好）。
 #[test]
 fn banker_rounding_tie_in_record() {
     let dir = tmp_dir("tie");
@@ -149,7 +149,7 @@ fn banker_rounding_tie_in_record() {
     assert_eq!(rec["cache_hit_rate"], 0.0006);
 }
 
-/// Python test_summary_query：多条记录的 day/hour 查询。
+/// 多条记录的 day/hour 查询。
 #[test]
 fn summary_query_day_hour() {
     let dir = tmp_dir("summary");
@@ -244,13 +244,13 @@ fn summary_file_fallback() {
     assert_eq!(hours[0]["hour"], format!("{today}T09:00:00"));
     assert_eq!(hours[0]["requests"], 2);
     assert_eq!(hours[0]["total_cost"], 1.5);
-    // round(1.3333/2, 4) = round(0.66665, 4)（Python banker 语义）
+    // 平均命中率 = 1.3333/2 = 0.66665，按 half-even 保留 4 位为 0.6666（断言留 1e-4 容差）
     assert!((hours[0]["avg_cache_hit_rate"].as_f64().unwrap() - 1.3333 / 2.0).abs() < 1e-4);
     assert_eq!(s["daily_total"]["total_cost"], 1.5);
     assert_eq!(s["daily_total"]["requests"], 2);
 }
 
-/// Python test_cleanup：retention 外文件清理（jsonl + summary 子目录）。
+/// retention 外文件清理（jsonl + summary 子目录）。
 #[test]
 fn retention_cleanup() {
     let dir = tmp_dir("cleanup");
@@ -796,7 +796,7 @@ fn account_summary_merge() {
     assert_eq!(all["total"]["requests"], 3);
     assert_eq!(all["days"].as_array().unwrap().len(), 2); // 两个服务各自的 day
 
-    // Python 语义：services 由 config 按账号过滤得出，无匹配服务 = 空列表
+    // services 由调用方按账号过滤后传入；无匹配服务 = 空列表（account 原样回显）
     let none = get_account_summary(&env, "acc-9", &[], "day");
     assert_eq!(none["requests"], 0);
     assert_eq!(none["account"], "acc-9");

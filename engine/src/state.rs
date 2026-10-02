@@ -7,21 +7,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use o2a_config::Service;
 
-/// 上游连接池上限（对齐 `UPSTREAM_POOL_LIMIT`）。
+/// 上游连接池上限。
 pub const UPSTREAM_POOL_LIMIT: usize = 200;
-/// 请求体上限：1M 上下文场景请求可能很大（对齐 `MAX_BODY_SIZE`）。
+/// 请求体上限：1M 上下文场景请求可能很大。
 pub const MAX_BODY_SIZE: usize = 128 * 1024 * 1024;
-/// 上游建连超时（对齐 `CONNECT_TIMEOUT = 120`；reqwest 无 per-request connect
-/// timeout，统一设在 Client 上）。
+/// 上游建连超时（reqwest 无 per-request connect timeout，统一设在 Client 上）。
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(120);
-/// 流式响应总/读间隔超时（对齐 `STREAM_TIMEOUT = 600`）。
+/// 流式响应总/读间隔超时。
 pub const STREAM_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// 重载中标记的引擎级实现（对齐 Python 模块级 `_O2A_RELOADING`：双职，
-/// 既作 503 语义判定，也作重载并发去重）。
+/// 重载中标记的引擎级实现（双职：既作 503 语义判定，也作重载并发去重）。
 ///
-/// Python 中一个进程只有一个引擎，全局即引擎级；Rust 同理把标记挂在
-/// `EngineState` 上（同引擎所有服务共享；测试多引擎实例互不干扰）。
+/// 一个进程只有一个引擎，全局即引擎级：标记挂在 `EngineState` 上
+/// （同引擎所有服务共享；测试多引擎实例互不干扰）。
 #[derive(Default)]
 pub struct ReloadFlag(pub(crate) AtomicBool);
 
@@ -31,8 +29,7 @@ impl ReloadFlag {
         self.0.load(Ordering::SeqCst)
     }
 
-    /// 原子置位：未在重载时置为 true 并返回守卫（Drop 时自动复位，
-    /// 对齐 Python `finally: _O2A_RELOADING = False`）；已在重载中返回 None。
+    /// 原子置位：未在重载时置为 true 并返回守卫（Drop 时自动复位）；已在重载中返回 None。
     pub fn try_begin(&self) -> Option<ReloadGuard<'_>> {
         match self
             .0
@@ -53,7 +50,7 @@ impl Drop for ReloadGuard<'_> {
     }
 }
 
-/// 单服务任务状态（对齐 `_task` / `_task_begin` / `_task_end` / `_task_finish`）。
+/// 单服务任务状态。
 ///
 /// 无会话 id 的启发式：只看“最后到最后”的全局信号：
 /// active = 有在途流 或 最近一次 finish 是 continue（长链中间）。
@@ -101,7 +98,7 @@ fn unix_now() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// finish_reason -> 是否“最终答复”（对齐 `_classify`）。
+/// finish_reason -> 是否“最终答复”。
 ///
 /// tool_calls/tool_use 与 length/max_tokens 均为长链中间（continue）；
 /// stop / end_turn / None / 其它 → final。
@@ -113,7 +110,7 @@ pub fn classify(finish_reason: Option<&str>, has_tool_call: bool) -> bool {
     }
 }
 
-/// Python truthiness：None/False/0/空串/空容器 → false（对齐 o2a-config 内部同名语义）。
+/// truthiness 判定：null / false / 0 / 空串 / 空容器 → false（与 o2a-config 内部同名语义一致）。
 pub fn py_truthy(v: &serde_json::Value) -> bool {
     match v {
         serde_json::Value::Null => false,
@@ -125,7 +122,7 @@ pub fn py_truthy(v: &serde_json::Value) -> bool {
     }
 }
 
-/// 任务状态只读快照（/status 与测试断言用，对齐 `_task_snapshot` 字段）。
+/// 任务状态只读快照（/status 与测试断言用）。
 #[derive(Debug, Clone)]
 pub struct TaskSnapshot {
     pub active: bool,
@@ -140,7 +137,7 @@ pub struct ServiceState {
     pub task: std::sync::Mutex<TaskState>,
     /// 引擎级状态（/_reload 触发用）；测试直连 Router 时可为 None
     pub engine: Option<Weak<EngineState>>,
-    /// 上游客户端（对齐 app["session"]：连接池复用）
+    /// 上游客户端（连接池复用）
     pub client: reqwest::Client,
     /// 统计挂点（生产为 o2a-stats 实现；测试可注入 NoopSink / 捕获 sink）
     pub stats: Arc<dyn crate::proxy::StatsSink>,
@@ -235,7 +232,7 @@ impl ServiceState {
     }
 }
 
-/// 单服务监听句柄（对齐 AppRunner：热重载 stop/swap 用）。
+/// 单服务监听句柄（热重载 stop/swap 用）。
 pub struct RunnerHandle {
     pub state: Arc<ServiceState>,
     shutdown: tokio::sync::watch::Sender<bool>,
@@ -243,7 +240,7 @@ pub struct RunnerHandle {
 }
 
 impl RunnerHandle {
-    /// 停止监听并等待退出（对齐 `runner.cleanup()`；5s 超时兜底 abort）。
+    /// 停止监听并等待退出（5s 超时兜底 abort）。
     pub async fn shutdown(self) {
         let Self {
             shutdown, mut join, ..
@@ -265,8 +262,7 @@ pub struct EngineState {
     pub reloading: ReloadFlag,
     /// 统计注册表（按 config/env 解析；统计禁用时为 None → NoopSink）
     pub stats: Option<Arc<o2a_stats::StatsRegistry>>,
-    /// 引擎级额度查询缓存（对齐 Python 模块级 `_quota_cache = TTLCache(60)`，
-    /// 同引擎所有服务共享，键 = 账号 id）。
+    /// 引擎级额度查询缓存（TTL 60s，同引擎所有服务共享，键 = 账号 id）。
     pub quota_cache: o2a_quota::base::TTLCache,
     /// 引擎侧自动重试设置（顶层 `retry` 块；缺省关闭 = 保持透传语义）。
     pub retry: o2a_config::RetrySettings,
@@ -276,7 +272,7 @@ pub struct EngineState {
 
 impl EngineState {
     pub fn new(config_path: std::path::PathBuf, filter: Option<String>) -> anyhow::Result<Self> {
-        // 统计设置（对齐 Python：CACHE_STATS_* env setdefault + config 顶层字段）
+        // 统计设置（CACHE_STATS_* env 优先，其次 config 顶层字段）
         let cfg_raw: serde_json::Value = std::fs::read_to_string(&config_path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
@@ -384,12 +380,12 @@ pub fn is_loopback_host(host: &str) -> bool {
         || h == "0:0:0:0:0:0:0:1"
 }
 
-/// --service 过滤匹配（对齐 serve 的 filter 判定）：id / comment（显示名）/ 端口三者任一。
+/// --service 过滤匹配：id / comment（显示名）/ 端口三者任一。
 pub fn matches_filter(svc: &Service, filter: &str) -> bool {
     svc.id == filter || svc.name == filter || svc.port.to_string() == filter
 }
 
-/// 装载选择（对齐 serve 开头的过滤链）：enabled 且具备可用上游，再按 --service 过滤。
+/// 装载选择：enabled 且具备可用上游，再按 --service 过滤。
 ///
 /// 入口（聚合）不引用账号，凭证来自参与账号，故跳过 `account.valid()` 判定，
 /// 与普通服务共用同一条装载/启动/热重载路径。
@@ -409,9 +405,9 @@ pub fn service_selectable(svc: &Service) -> bool {
     svc.enabled && (svc.is_entry() || svc.account.valid())
 }
 
-/// 按 id diff（对齐 `diff_services`）：返回 (start_ids, stop_ids, swap_ids)。
+/// 按 id diff：返回 (start_ids, stop_ids, swap_ids)。
 ///
-/// 迭代序以 id 升序固定（BTreeMap）：Python dict 是插入序，HashMap 迭代序随机，
+/// 迭代序以 id 升序固定（BTreeMap）：若用 HashMap，迭代序随机会让输出不稳定，
 /// 取确定性序保证 start/stop 序列可测；仅影响绑定时序不影响正确性。
 ///
 /// - start：新增，或 host/port 变化（需换端口绑定 → 先起新后停旧）

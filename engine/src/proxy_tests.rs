@@ -1,6 +1,5 @@
 //! M3 claude 模式契约测试：mock 上游（可编程 SSE 序列）→ 端到端断言
 //! 客户端收到的事件序列 / usage 尾块时序 / 错误响应 / 客户端断连取消上游。
-//! 行为基准：Python engine.py handle_claude_stream / handle_claude_non_stream。
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -228,7 +227,7 @@ async fn claude_stream_unknown_finish_reason_passthrough() {
     let resp = post_messages(port, "", &anthropic_request(true)).await;
     let events = parse_sse(&resp.text().await.unwrap());
     let delta = events.iter().find(|(t, _)| t == "message_delta").unwrap();
-    // 未知 finish_reason 原样透传（对齐 _anthropic_stop_reason 的兜底分支）
+    // 未知 finish_reason 原样透传（兜底分支）
     assert_eq!(delta.1["delta"]["stop_reason"], "weird_reason");
 }
 
@@ -366,7 +365,7 @@ async fn claude_non_stream_conversion() {
     assert_eq!(body["usage"]["input_tokens"], 60);
     assert_eq!(body["usage"]["cache_read_input_tokens"], 40);
     assert_eq!(body["usage"]["output_tokens"], 20);
-    assert!(body["usage"].get("reasoning_tokens").is_none()); // 响应体无 reasoning 键（对齐 Python）
+    assert!(body["usage"].get("reasoning_tokens").is_none()); // 响应体无 reasoning 键
 }
 
 #[tokio::test]
@@ -419,7 +418,7 @@ async fn model_policy_alias_rewrite_and_clamp_and_reject() {
 
     // 别名命中：对外名 alias-x → 上游名 m-c。
     // 注意：别名改写发生在 payload 上，convert_request 在 override_model=true 时
-    // 会强转主模型，因此别名仅在 override_model=false 时生效（Python 同序）
+    // 会强转主模型，因此别名仅在 override_model=false 时生效（别名改写发生在强转之前）
     let mock = spawn_mock(200, lines.clone(), Duration::from_millis(1)).await;
     let mut svc = claude_service("svc-al", mock.base.clone());
     svc.override_model = false;

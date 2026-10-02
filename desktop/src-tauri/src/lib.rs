@@ -591,7 +591,7 @@ fn new_random_service_id() -> String {
 }
 
 /// 缺失/重复 id 的补齐：优先按显示名从登记表找回，找不到才生成新 id；
-/// 最终 (comment, id) 对齐回登记表（有变化才写盘）。与引擎侧 o2a/config.py 共用同一份登记表。
+/// 最终 (comment, id) 对齐回登记表（有变化才写盘）。与引擎侧共用同一份登记表。
 fn ensure_service_ids_with_registry(state: &AppState, cfg: &mut serde_json::Value) {
     let Some(services) = cfg.get_mut("services").and_then(|v| v.as_array_mut()) else {
         return;
@@ -3041,7 +3041,7 @@ pub fn run() {
             let resource_root = resource_dir.clone().filter(|d| is_engine_root(d));
             let persistent_config =
                 std::env::var_os("O2A_ROOT").is_none() && resource_root.as_ref() == Some(&root);
-            // 引擎二进制定位；缺失时 start_service 将报错（不再回退 python 引擎）
+            // 引擎二进制定位；缺失时 start_service 将报错（无回退引擎）
             let engine_binary = resolve_engine_binary(&root, resource_dir.as_deref());
             let state = AppState {
                 root: root.clone(),

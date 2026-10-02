@@ -1,6 +1,6 @@
 //! o2a-engine：o2a-proxy 的 Rust 引擎二进制（M2 骨架）。
-//! 行为基准：Python `o2a/engine.py` 的 serve / _start_service_app / handle_get /
-//! _check_auth / _task_* / 热重载 / 父进程 watchdog（见 docs/rust-rewrite.md §3/§4/§11）。
+//! 引擎范围：HTTP 服务启动 / 路由与 GET 端点 / 鉴权 / 任务状态 / 热重载 /
+//! 父进程 watchdog。
 //! CLI：
 //!   o2a-engine [--service <id|comment|port>] [--config <路径|目录>] [--auth <路径|目录>]
 //!   o2a-engine --service <入口服务 id>     推荐：入口（聚合）也是一条服务，装载/启动/热重载同构
@@ -91,7 +91,7 @@ fn init_logging() {
     use tracing_subscriber::fmt::format::Writer as FmtWriter;
     use tracing_subscriber::fmt::FormatFields;
     use tracing_subscriber::{fmt, EnvFilter};
-    // 日志行格式对齐 Python logging："2026-09-03 21:40:09 [INFO] 消息"
+    // 日志行格式："2026-09-03 21:40:09 [INFO] 消息"
     // （本地时间、无 ANSI 色码、等级加方括号；tracing 的 WARN 映射为 WARNING）
     struct PyFormat;
     impl<S, N> fmt::FormatEvent<S, N> for PyFormat
@@ -175,8 +175,7 @@ pub fn pick_accounts(
 
 fn main() -> ExitCode {
     let args = parse_args(std::env::args().skip(1).collect());
-    // --config / --auth 写等价 env（对齐 Python main() 的 os.environ 方式，
-    // load_config / 路径解析统一走 env 语义）
+    // --config / --auth 统一写入等价 env（load_config / 路径解析都走 env 语义）
     if let Some(c) = &args.config {
         std::env::set_var("O2A_CONFIG", c);
     }
@@ -401,8 +400,8 @@ impl ShutdownSignals {
     }
 }
 
-/// 父进程退出后自动关闭（对齐 `_parent_watchdog`：线程 2s 检查 getppid 变化）。
-/// Windows 无 getppid 等价（Python os.getppid 在 Windows 可用但语义弱），
+/// 父进程退出后自动关闭（线程 2s 检查 getppid 变化）。
+/// Windows 无 getppid 等价物（语义弱，不可靠），
 /// 桌面端本就通过子进程句柄管理生命周期，此处 cfg 跳过。
 ///
 /// `parent_arg` 为桌面端显式传入的 `--parent`：PID 在 spawn 前就确定，父进程退出后
@@ -436,7 +435,7 @@ fn spawn_watchdog(parent_arg: Option<i32>) {
     }
 }
 
-/// SIGHUP 热重载（仅 POSIX；Windows 走 POST /_reload，对齐 Python 注册逻辑）。
+/// SIGHUP 热重载（仅 POSIX；Windows 走 POST /_reload）。
 #[cfg(unix)]
 fn spawn_sighup_handler(state: Arc<EngineState>) {
     use tokio::signal::unix::{signal, SignalKind};

@@ -1,4 +1,4 @@
-//! 配置迁移与 id 化回归测试（对照 Python tests/test_config_migration.py 用例语义）。
+//! 配置迁移与 id 化回归测试。
 
 use std::fs;
 use std::path::Path;
@@ -245,7 +245,7 @@ fn test_write_back_format_and_backup() {
     let written = fs::read_to_string(&p).unwrap();
     let backup = fs::read_to_string(format!("{}.bak", p.display())).unwrap();
     assert_eq!(backup, original); // .bak = 写回前原始内容
-    assert!(written.contains("中文服务名")); // ensure_ascii=False 语义：非 ASCII 不转义
+    assert!(written.contains("中文服务名")); // 非 ASCII 不转义
     assert!(written.contains("\n  \"services\"")); // 2 空格缩进
     let cfg: Value = serde_json::from_str(&written).unwrap();
     assert!(cfg["services"][0]["id"]

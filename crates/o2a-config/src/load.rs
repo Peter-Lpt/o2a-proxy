@@ -165,7 +165,7 @@ fn load_service_id_registry(config_path: &Path) -> Map<String, Value> {
 }
 
 fn save_service_id_registry(config_path: &Path, reg: &Map<String, Value>) {
-    // 对齐 Python json.dump(..., ensure_ascii=False, indent=2)
+    // 写回格式：两空格缩进、非 ASCII 原样输出（不转义）
     if let Ok(s) = serde_json::to_string_pretty(&Value::Object(reg.clone())) {
         atomic_write_json(&service_id_registry_path(config_path), &s);
     }
@@ -304,7 +304,7 @@ pub fn ensure_service_ids(config_path: &Path, config: &mut Value) {
     }
 }
 
-/// 统计设置（Python 经环境变量 setdefault 传递；Rust 显式解析，env 优先）。
+/// 统计设置（显式解析，环境变量优先于 config 顶层字段）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatsSettings {
     pub enabled: bool,
@@ -1374,7 +1374,7 @@ mod tests {
         );
     }
 
-    /// context_1m：Python truthiness（真值 / 假值全覆盖；缺失 = false）。
+    /// context_1m：真值判断（真值 / 假值全覆盖；缺失 = false）。
     #[test]
     fn parse_account_defaults_context_1m_truthy_matrix() {
         use serde_json::json;

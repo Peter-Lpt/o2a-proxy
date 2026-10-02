@@ -1,4 +1,4 @@
-//! o2a-quota 集成测试：对照 Python tests/test_quota.py 的用例语义。
+//! o2a-quota 集成测试：对照基准实现的用例语义。
 //!
 //! HTTP 类适配器通过本地 mock 服务器（原始 TCP 应答固定 JSON/HTML）验证。
 
@@ -595,7 +595,7 @@ async fn opencode_go_gateway_usage_v2_mock() {
     assert!(!snap["windows"][0]["reset_at"].is_null());
 }
 
-// ---------- 补充：显式未注册名继续嗅探（Python 行为，评审修订点） ----------
+// ---------- 补充：显式未注册名继续嗅探（评审修订点） ----------
 
 #[test]
 fn unregistered_explicit_name_still_sniffs() {
@@ -651,7 +651,7 @@ async fn codex_window_classification_swapped_fields() {
 #[tokio::test]
 async fn codex_missing_token_errors() {
     let tmp = tempfile::tempdir().unwrap();
-    // api_key 为空且无 token 配置 → 才是 Python 语义下的 missing token
+    // api_key 为空且无 token 配置 → 才是 missing token
     let mut acc = make_account("codex", None);
     acc.api_key = String::new();
     let c = ctx(

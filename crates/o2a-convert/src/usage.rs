@@ -1,13 +1,13 @@
-//! usage 语义转换（对齐 `convert.py` 的 `_convert_usage` / `_chat_usage_to_responses` / `_to_int`）。
-//! Python 源实现是**混合语义**，必须区分（docs/rust-rewrite.md §5.1）：
-//! - **键存在即命中**（dict.get 链，仅键缺失才回退；显式 null/0 不穿透）
-//! - **falsy(0) 穿透**（`or` 链，值为 0/None 时继续回退）
+//! usage 语义转换。
+//! 本模块是**混合语义**，必须区分：
+//! - **键存在即命中**（仅键缺失才回退；显式 null/0 不穿透）
+//! - **falsy(0) 穿透**（值为 0/null 时继续回退）
 
 use serde_json::{json, Map, Value};
 
 use crate::common::{coerce_int, key, obj_or_empty, truthy};
 
-/// OpenAI usage → Anthropic 语义（对齐 `_convert_usage`）。
+/// OpenAI usage → Anthropic 语义。
 pub fn convert_usage(usage: Option<&Value>) -> Value {
     let usage = match usage {
         Some(v) if v.is_object() => v,
@@ -31,7 +31,7 @@ pub fn convert_usage(usage: Option<&Value>) -> Value {
             .unwrap_or(0),
     };
 
-    // DeepSeek 顶层命中字段（键存在即命中，无 or 链）
+    // DeepSeek 顶层命中字段（键存在即命中，不再继续回退）
     let ds_cache_hit = key(u, "prompt_cache_hit_tokens")
         .map(|v| coerce_int(v, 0))
         .unwrap_or(0);
@@ -62,7 +62,7 @@ pub fn convert_usage(usage: Option<&Value>) -> Value {
     // Anthropic 把 cache write 单独报，普通输入要扣除
     let input_tokens = (prompt_total - cached_tokens - cache_write_tokens).max(0);
 
-    // reasoning：or 链（falsy 穿透）
+    // reasoning：falsy 穿透（值为 0/null 时继续回退）
     let reasoning_tokens = match obj_or_empty(u.get("completion_tokens_details"))
         .and_then(|m| key(m, "reasoning_tokens"))
     {
@@ -98,7 +98,7 @@ fn key_in<'a>(m: Option<&'a Map<String, Value>>, k: &str) -> Option<&'a Value> {
     m.and_then(|m| m.get(k))
 }
 
-/// Chat usage → Responses API usage 格式（对齐 `_chat_usage_to_responses`）。
+/// Chat usage → Responses API usage 格式。
 pub fn chat_usage_to_responses(usage: Option<&Value>) -> Value {
     // 非 falsy 分支已在上方 return；此处必有对象形态的 usage
     let Some(u) = usage.and_then(|v| v.as_object()) else {
@@ -117,13 +117,13 @@ pub fn chat_usage_to_responses(usage: Option<&Value>) -> Value {
             .map(|v| coerce_int(v, 0))
             .unwrap_or(0),
     };
-    // or 链（falsy 穿透）：DeepSeek 顶层 → prompt details → input details
+    // falsy 穿透：DeepSeek 顶层 → prompt details → input details
     let cached = or_chain_int(&[
         key(u, "prompt_cache_hit_tokens"),
         obj_or_empty(u.get("prompt_tokens_details")).and_then(|m| key(m, "cached_tokens")),
         obj_or_empty(u.get("input_tokens_details")).and_then(|m| key(m, "cached_tokens")),
     ]);
-    // or 链（falsy 穿透）
+    // falsy 穿透
     let reasoning = or_chain_int(&[
         obj_or_empty(u.get("completion_tokens_details")).and_then(|m| key(m, "reasoning_tokens")),
         obj_or_empty(u.get("output_tokens_details")).and_then(|m| key(m, "reasoning_tokens")),

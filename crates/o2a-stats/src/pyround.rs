@@ -1,8 +1,7 @@
-//! Python 兼容舍入。
-//! Python 内建 `round()` 是 banker's rounding（half-even）；Rust `f64::round`
-//! 是 half-away-from-zero，直接用会在 tie 场景产生偏差。
+//! half-even 舍入（四舍六入五成双：恰好 .5 时向偶数取整）。
+//! `f64::round` 是 half-away-from-zero，直接用会在 tie 场景产生偏差。
 //! `format!("{:.n$}", x)` 的十进制格式化同为 half-even（已用 13/20000、0.125、
-//! 0.375、1.0000005 等探针与 Python round 逐一对照），格式化后 parse 回 f64。
+//! 0.375、1.0000005 等探针核对），格式化后 parse 回 f64。
 
 pub fn py_round(x: f64, n: usize) -> f64 {
     if !x.is_finite() {
@@ -35,7 +34,7 @@ mod tests {
 
     #[test]
     fn banker_ties_match_python() {
-        // Python: round(13/20000,4)=0.0006 / round(0.125,2)=0.12 / round(0.375,2)=0.38
+        // half-even：13/20000 → 0.0006（4 位）/ 0.125 → 0.12、0.375 → 0.38（2 位）
         assert_eq!(py_round(13.0 / 20000.0, 4), 0.0006);
         assert_eq!(py_round(0.125, 2), 0.12);
         assert_eq!(py_round(0.375, 2), 0.38);

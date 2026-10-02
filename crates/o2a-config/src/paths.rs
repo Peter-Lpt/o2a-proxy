@@ -3,7 +3,7 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
-/// 读取环境变量并 trim；空串视为未设置（Python `.strip()` 后 truthy 判断）。
+/// 读取环境变量并 trim；空串视为未设置（trim 后为空即不返回）。
 pub fn env_value(key: &str) -> Option<String> {
     env::var(key)
         .ok()
@@ -12,7 +12,6 @@ pub fn env_value(key: &str) -> Option<String> {
 }
 
 /// 环境变量值 → 具体路径：指向已存在目录或以分隔符结尾 → 目录下 filename；否则当作文件。
-/// 对齐 Python `_resolve_config_path`。
 pub fn resolve_env_path(env_val: &str, filename: &str) -> PathBuf {
     let p = Path::new(env_val);
     if p.is_dir() || env_val.ends_with('/') || env_val.ends_with('\\') {
@@ -23,8 +22,8 @@ pub fn resolve_env_path(env_val: &str, filename: &str) -> PathBuf {
 }
 
 /// config.json 路径：O2A_CONFIG（文件或目录），未设置时回退当前工作目录。
-/// （Python 缺省回退 PROJECT_ROOT——由 proxy.py 标记定位；Rust 无该标记，
-/// 桌面端总是显式传 O2A_CONFIG，CLI 单独使用时回退 cwd。）
+/// （默认回退当前工作目录：桌面端总是显式传 O2A_CONFIG，
+/// CLI 单独使用时回退 cwd。）
 pub fn resolve_config_path() -> PathBuf {
     match env_value("O2A_CONFIG") {
         Some(v) => resolve_env_path(&v, "config.json"),
@@ -44,7 +43,7 @@ pub fn resolve_auth_path(config_path: &Path) -> PathBuf {
 }
 
 /// 数据文件路径通用解析：env（文件或目录）> config.json 同目录 > 当前工作目录。
-/// pricing.json / plans.json 依赖此规则（docs/rust-rewrite.md §3.1）。
+/// pricing.json / plans.json 依赖此规则。
 pub fn resolve_data_file_path(
     env_key: &str,
     filename: &str,

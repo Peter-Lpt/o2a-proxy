@@ -1,4 +1,4 @@
-//! claude 模式流式状态机（对齐 `engine.handle_claude_stream` 的纯函数抽取）。
+//! claude 模式流式状态机（上游 chat chunk → Anthropic SSE 事件的纯函数实现）。
 //! 输入：上游 Chat Completions SSE 的 `data:` 载荷（单个 chunk JSON）。
 //! 输出：Anthropic Messages SSE 事件 JSON 列表（engine 逐个经 [`crate::sse_event`] 写出）。
 //! 事件骨架：message_start → content_block_start/delta/stop（thinking/text/tool_use，
@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use crate::common::{anthropic_stop_reason, coerce_int, truthy};
 use crate::usage::convert_usage;
 
-/// finish_reason → 是否"最终答复"（对齐 `engine._classify`）。
+/// finish_reason → 是否"最终答复"。
 pub fn classify_final(finish_reason: Option<&str>, has_tool_call: bool) -> bool {
     if has_tool_call || matches!(finish_reason, Some("tool_calls") | Some("tool_use")) {
         return false;
@@ -100,7 +100,7 @@ impl ChunkTranslator {
         self.had_tool_calls
     }
 
-    /// 是否"最终答复"（`_task_finish` 用：`_classify(pending_finish_reason, had_tool_calls)`）。
+    /// 是否"最终答复"（收尾判定：classify_final(pending_finish_reason, had_tool_calls)）。
     pub fn is_final_answer(&self) -> bool {
         classify_final(self.pending_finish_reason.as_deref(), self.had_tool_calls)
     }
@@ -176,7 +176,7 @@ impl ChunkTranslator {
             return events;
         };
 
-        // usage 提取（先于 choices 判空；对齐 Python 循环内顺序）
+        // usage 提取（先于 choices 判空）
         if let Some(u) = obj.get("usage") {
             if truthy(u) {
                 let converted = convert_usage(Some(u));
@@ -198,7 +198,7 @@ impl ChunkTranslator {
         let choices = match obj.get("choices").and_then(|c| c.as_array()) {
             Some(c) => c,
             None => {
-                // choices 缺失/非数组：Python 走 `if not choices` 分支
+                // choices 缺失/非数组：走"choices 为空"分支
                 return self.on_choices_empty(events);
             }
         };
@@ -295,7 +295,7 @@ impl ChunkTranslator {
 
         if let Some(fr) = finish_reason {
             // 只关块不发 message_delta：等 usage 尾块（标准顺序在 finish_reason 之后）。
-            // Python 的 `if finish_reason and not finished:` 是 truthy 检查：空串不触发；
+            // 触发条件是 finish_reason 非空（truthy）且尚未收尾：空串不触发；
             // 收尾（usage 尾块/[DONE]）后到达的 finish_reason 同样被忽略。
             if !fr.is_empty() && !self.finished {
                 self.pending_finish_reason = Some(fr);
@@ -330,7 +330,7 @@ impl ChunkTranslator {
         let Some(tco) = tc.as_object() else {
             return;
         };
-        // Python: int(tc.get("index", len(tool_index_to_block_index)))
+        // index：存在则取整数值，缺失/null 回退为已缓冲的 tool 块数
         let tool_call_index = match tco.get("index") {
             Some(v) if !v.is_null() => coerce_int(v, self.tool_index_to_block_index.len() as i64),
             _ => self.tool_index_to_block_index.len() as i64,
@@ -425,8 +425,8 @@ impl ChunkTranslator {
                             buf.name = tc_name.to_string();
                         }
                     }
-                    // 块缓冲已被收尾清空（finish_reason 后到达的续块）：Python 会 KeyError
-                    // 进流内 error 事件；此处静默跳过（见 lib.rs 已知差异）
+                    // 块缓冲已被收尾清空（finish_reason 后到达的续块）：静默跳过
+                    // （见 lib.rs 已知差异）
                 } else if let Some(buf) = self.tool_input_buf.get_mut(&idx) {
                     if buf.name.is_empty() && !tc_name.is_empty() {
                         buf.name = tc_name.to_string();

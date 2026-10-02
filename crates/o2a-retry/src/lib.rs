@@ -8,7 +8,6 @@
 //!
 //! 接线惯例：engine 侧 codex/claude 分支注入 `o2a_retry::qianwen::classify`；
 //! Anthropic 直连(direct)注入 `o2a_retry::classify`（通用 HTTP 规则）。
-//! 详细设计见 docs/retry-design.md。
 
 pub mod qianwen;
 pub mod retry;

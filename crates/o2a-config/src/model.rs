@@ -2,7 +2,7 @@
 
 use serde_json::{Map, Value};
 
-/// 账号端点类型（对齐 `Account.kind` property）。
+/// 账号端点类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccountKind {
     Both,
@@ -35,7 +35,7 @@ pub enum UpstreamApi {
     OpenaiResponses,
 }
 
-/// 思考深度透传模式（对齐 `_THINKING_MODES`）。
+/// 思考深度透传模式（`auto`/`on`/`off`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThinkingMode {
     #[default]
@@ -46,7 +46,7 @@ pub enum ThinkingMode {
     None,
 }
 
-/// 模型白名单外请求处理策略（对齐 `MODEL_POLICIES`）。
+/// 模型白名单外请求处理策略（放行或夹取到主模型）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ModelPolicy {
     #[default]
@@ -55,7 +55,7 @@ pub enum ModelPolicy {
     Passthrough,
 }
 
-/// 分派模式（对齐 `Service.mode`）。
+/// 分派模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DispatchMode {
     Claude,
@@ -99,7 +99,7 @@ pub struct AccountDefaults {
     pub pricing_raw: Option<Value>,
 }
 
-/// 账号：凭证 + 端点（对齐 `Account`）。
+/// 账号：凭证 + 端点。
 #[derive(Debug, Clone)]
 pub struct Account {
     pub id: String,
@@ -205,8 +205,8 @@ impl ModelsMap {
         self.0.iter().map(|(k, _)| k)
     }
 
-    /// {上游名: 对外名}（统计按对外名记录用），对齐 `reverse_models_map`。
-    /// Python dict 推导后同名上游后者覆盖前者，此处保持一致（后者覆盖）。
+    /// {上游名: 对外名}（统计按对外名记录用）。
+    /// 同名上游后者覆盖前者：按插入顺序遍历，最后一个同名映射生效。
     pub fn reverse(&self) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = Vec::new();
         for (external, upstream) in &self.0 {
@@ -223,7 +223,7 @@ impl ModelsMap {
     }
 }
 
-/// 单个服务（接入点）：独立端口 + 引用账号 + 客户端类型 + 入口协议（对齐 `Service`）。
+/// 单个服务（接入点）：独立端口 + 引用账号 + 客户端类型 + 入口协议。
 #[derive(Debug, Clone)]
 pub struct Service {
     /// 稳定身份（svc-<8hex>），生成后终生不变
@@ -258,7 +258,7 @@ pub struct Service {
     /// {对外名: 上游名} 别名映射
     pub models_map: ModelsMap,
     pub model_policy: ModelPolicy,
-    /// auto 服务每次请求识别后的模式覆盖（对齐 `_mode_override` / `with_mode`）
+    /// auto 服务每次请求识别后的模式覆盖（不回写共享配置）
     pub mode_override: Option<DispatchMode>,
     /// 引擎每请求计算的运行时归因头（当前：opencode.ai 会话归因 x-opencode-session）。
     /// 配置加载恒为空；仅存在于 handle_proxy 每请求克隆出的 Service 副本上。
@@ -276,7 +276,7 @@ impl Service {
 }
 
 impl Service {
-    /// api_key 快捷访问（对齐 `Service.api_key` property）。
+    /// api_key 快捷访问。
     pub fn api_key(&self) -> &str {
         &self.account.api_key
     }
@@ -285,7 +285,7 @@ impl Service {
         self.account.kind()
     }
 
-    /// 推导出的分派模式（对齐 `Service.mode` property）。
+    /// 推导出的分派模式。
     pub fn mode(&self) -> DispatchMode {
         if let Some(m) = self.mode_override {
             return m;
@@ -324,7 +324,7 @@ impl Service {
         }
     }
 
-    /// 返回模式确定的服务拷贝（auto 服务每个请求用），对齐 `with_mode`。
+    /// 返回模式确定的服务拷贝（auto 服务每个请求用）。
     /// 其余字段（含 auth_token / 白名单 / 计价）全部保留。
     pub fn with_mode(&self, mode: DispatchMode) -> Service {
         let mut s = self.clone();
@@ -333,7 +333,7 @@ impl Service {
     }
 }
 
-/// Python truthiness：None/False/0/空串/空容器 → false。
+/// 真值判断：None/False/0/空串/空容器 → false。
 pub(crate) fn truthy(v: &Value) -> bool {
     match v {
         Value::Null => false,
@@ -369,11 +369,11 @@ pub(crate) fn coerce_int(v: &Value, default: i64) -> i64 {
     }
 }
 
-/// 归一化 services[].pricing → (mode, extra)（对齐 `normalize_pricing_value`）。
+/// 归一化 services[].pricing → (mode, extra)。
 ///
 /// - ""（缺省）→ Token；"none" → Subscription 兼容别名
 /// - 对象 → mode 必填合法；可附 plan / quota_source / batch 等
-/// - 非法值回退 Token 并警告（extra 一并丢弃，与 Python 一致）
+/// - 非法值回退 Token 并警告（extra 一并丢弃）
 pub fn normalize_pricing_value(raw: &Value) -> (PricingMode, Option<Map<String, Value>>) {
     const PRICING_MODES: [&str; 3] = ["token", "subscription", "free"];
     if let Value::Object(obj) = raw {

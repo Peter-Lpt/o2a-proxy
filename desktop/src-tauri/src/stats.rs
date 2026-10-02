@@ -52,7 +52,7 @@ impl Agg {
             let output = rec["output_tokens"].as_f64().unwrap_or(0.0);
             let duration_ms = rec["duration_ms"].as_f64().unwrap_or(0.0);
             let first_ms = rec["first_token_ms"].as_f64().unwrap_or(0.0);
-            // 与 Python record_stats 的口径保持一致：
+            // token 速率口径：
             // 流式请求 = (duration_ms - first_token_ms) / 1000，
             // 非流式/无首字 = duration_ms / 1000。
             let seconds = if duration_ms > first_ms && first_ms > 0.0 {
@@ -197,10 +197,10 @@ fn load_account_aliases(stats_dir: &Path) -> BTreeMap<String, String> {
     out
 }
 
-/// 参考 o2a/pricing（Python 同构模块）：按当前 pricing.json 重算单次请求费用。
+/// 参考 pricing 模块：按当前 pricing.json 重算单次请求费用。
 /// 历史记录写入时可能缺少 cost 或定价表后补，读取时统一重算，保证口径一致。
 /// ：解析与求值委托 pricing 模块（v1 兼容映射在模块内，行为不变，
-/// 与 Python 双端跑同一份 golden fixtures）。
+/// 期望值由 Python 实现算好，Rust 侧跑同一份 golden fixtures）。
 /// no_cost（订阅制，如 opencode token/code plan）时直接返回 0，不按 token 计价。
 /// account_name 是记录自带的显示名快照（account 是 id）；两者都参与账号键序。
 fn recalc_cost(

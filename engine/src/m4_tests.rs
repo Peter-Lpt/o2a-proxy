@@ -1,6 +1,5 @@
 //! M4 契约测试：codex（responses→chat / chat 透传 / passthrough 错误）与
 //! direct（流式透传 + usage 抓取）+ stats 接线。
-//! 行为基准：Python engine.py handle_passthrough / handle_openai_* / handle_direct_*。
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -203,7 +202,7 @@ async fn codex_chat_passthrough_normalizes_developer_role() {
     // normalize_roles：developer → system（修改才重序列化）
     assert_eq!(body["messages"][0]["role"], "system");
     assert_eq!(body["messages"][1]["role"], "user");
-    // 整包透传：不补 max_tokens（对齐 Python：passthrough 不重建、不补字段）
+    // 整包透传：不补 max_tokens（透传不重建请求体、不补字段）
     assert!(body.get("max_tokens").is_none());
 }
 

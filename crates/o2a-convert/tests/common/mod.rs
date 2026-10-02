@@ -1,4 +1,4 @@
-//! 测试公共构造器（对齐 Python tests 的 `make_service`）。
+//! 测试公共构造器（make_service）。
 
 use o2a_config::{Account, Service, ServiceKind, ThinkingMode};
 

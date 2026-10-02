@@ -1,5 +1,4 @@
-//! OpenAI Responses ↔ Chat 转换（对齐 `convert.py` 的 `_responses_to_chat` /
-//! `_chat_to_responses_json` / `_ResponsesStreamTranslator` / `_responses_content_to_text`）。
+//! OpenAI Responses ↔ Chat 转换（请求 / 非流式响应 / 流式翻译器）。
 
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -10,7 +9,7 @@ use crate::common::{key, truthy};
 use crate::request::apply_reasoning_to_chat;
 use crate::usage::chat_usage_to_responses;
 
-/// 将 Responses API 消息 content parts 提取为纯文本（对齐 `_responses_content_to_text`）。
+/// 将 Responses API 消息 content parts 提取为纯文本。
 pub fn responses_content_to_text(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),
@@ -42,7 +41,7 @@ pub fn responses_content_to_text(content: &Value) -> String {
     }
 }
 
-/// 将 OpenAI Responses API 请求转成 Chat Completions 请求（对齐 `_responses_to_chat`）。
+/// 将 OpenAI Responses API 请求转成 Chat Completions 请求。
 pub fn responses_to_chat(req: &Value, service: &Service) -> Value {
     let Some(req_obj) = req.as_object() else {
         return json!({"model": service.model, "messages": [], "stream": false, "max_tokens": service.max_tokens});
@@ -76,7 +75,7 @@ pub fn responses_to_chat(req: &Value, service: &Service) -> Value {
         if let Some(arr) = chat.get("messages").and_then(|m| m.as_array()) {
             for msg in arr {
                 let Some(m) = msg.as_object() else {
-                    continue; // 非 dict 项丢弃（Python continue）
+                    continue; // 非 object 项丢弃
                 };
                 let mut m = m.clone();
                 if m.get("role").and_then(|r| r.as_str()) == Some("developer") {
@@ -164,7 +163,7 @@ pub fn responses_to_chat(req: &Value, service: &Service) -> Value {
             .unwrap_or(false);
         if first_is_system {
             // input 已含 system 角色消息时合并，避免产生两条 system
-            // Python：messages[0]["content"] = instructions + "\n\n" + prev（纯字符串拼接）
+            // instructions 与已有 system 内容按 "\n\n" 拼接（纯字符串拼接）
             let prev = messages[0].get("content").cloned().unwrap_or(json!(""));
             let prev_str = prev.as_str().unwrap_or("").to_string();
             let instr_str = instructions.as_str().unwrap_or("").to_string();
@@ -269,7 +268,7 @@ pub fn responses_to_chat(req: &Value, service: &Service) -> Value {
     chat
 }
 
-/// Chat Completions 非流式响应 → Responses API 响应（对齐 `_chat_to_responses_json`）。
+/// Chat Completions 非流式响应 → Responses API 响应。
 pub fn chat_to_responses_json(data: &Value, model: &str) -> Value {
     let mut output: Vec<Value> = Vec::new();
     let choice = data
@@ -343,7 +342,7 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
-/// 24 位十六进制随机串（对齐 `uuid4().hex[:24]`）。
+/// 24 位十六进制随机串。
 pub fn random_hex24() -> String {
     use rand::Rng;
     let mut rng = rand::thread_rng();
@@ -366,7 +365,7 @@ struct ToolState {
 }
 
 /// 将 Chat Completions 流式 SSE 翻译为 Responses API 流式 SSE
-/// （对齐 `_ResponsesStreamTranslator`，逐事件复刻）。
+/// （逐事件语义见本模块的流式翻译器实现）。
 pub struct ResponsesStreamTranslator {
     model: String,
     response_id: String,
@@ -520,7 +519,7 @@ impl ResponsesStreamTranslator {
         }));
     }
 
-    /// 处理一个 chat chunk，返回 Responses 事件列表（对齐 `translate`）。
+    /// 处理一个 chat chunk，返回 Responses 事件列表。
     pub fn translate(&mut self, data: &Value) -> Vec<Value> {
         let mut events: Vec<Value> = Vec::new();
         let choices = data.get("choices").and_then(|c| c.as_array());
@@ -716,7 +715,7 @@ impl ResponsesStreamTranslator {
         }
     }
 
-    /// 完整收尾：done 事件 + response.completed（含最终 usage，幂等；流结束（[DONE]/EOF）时调用，对齐 `_finish`）。
+    /// 完整收尾：done 事件 + response.completed（含最终 usage，幂等；流结束（[DONE]/EOF）时调用）。
     pub fn finish(&mut self) -> Vec<Value> {
         let mut events = Vec::new();
         if self.completed {

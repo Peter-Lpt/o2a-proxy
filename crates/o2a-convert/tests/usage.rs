@@ -1,8 +1,8 @@
-//! `_convert_usage` / `_chat_usage_to_responses` 混合 fallback 语义表驱动测试。
+//! usage 转换混合 fallback 语义表驱动测试。
 //!
-//! 核心区分（docs/rust-rewrite.md §5.1）：
-//! - 键存在即命中（dict.get 链）：显式 null/0 不穿透
-//! - falsy(0) 穿透（or 链）：DeepSeek 顶层命中字段、reasoning_tokens
+//! 核心区分：
+//! - 键存在即命中：显式 null/0 不穿透
+//! - falsy(0) 穿透：DeepSeek 顶层命中字段、reasoning_tokens
 
 use o2a_convert::{chat_usage_to_responses, convert_usage};
 use serde_json::json;
@@ -29,7 +29,7 @@ fn input_tokens_variant_fallback() {
 
 #[test]
 fn prompt_tokens_null_does_not_penetrate() {
-    // 键存在但为 null：Python usage.get("prompt_tokens", ...) 返回 None → _to_int(None)=0
+    // 键存在但为 null：命中该键（值 None）→ 强转 0
     // 不穿透到 input_tokens
     let out = convert_usage(Some(&json!({
         "prompt_tokens": null, "input_tokens": 50,
@@ -70,7 +70,7 @@ fn deepseek_nonzero_hit_wins_over_details() {
 
 #[test]
 fn details_null_does_not_penetrate_deeper() {
-    // 键存在但为 null：不穿透到 input_details（Python .get 返回 None → _to_int(None)=0）
+    // 键存在但为 null：不穿透到 input_details（命中该键，值 None → 强转 0）
     let out = convert_usage(Some(&json!({
         "prompt_tokens_details": {"cached_tokens": null},
         "input_tokens_details": {"cached_tokens": 3},
@@ -140,7 +140,7 @@ fn reasoning_tokens_or_chain_penetrates_zero() {
 
 #[test]
 fn string_coercion_best_effort() {
-    // Python int("42") 可解析；int("42.5") 抛异常 → 0
+    // "42" 可解析；"42.5" 非整数形式 → 失败转 0
     let out = convert_usage(Some(
         &json!({"prompt_tokens": "42", "completion_tokens": "7"}),
     ));

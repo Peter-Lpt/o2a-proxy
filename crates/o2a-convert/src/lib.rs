@@ -6,12 +6,12 @@
 //! - [`responses`]：OpenAI Responses ↔ Chat 转换（请求 / 非流式响应 / 流式翻译器）
 //! - [`claude_stream`]：claude 模式流式状态机（chat chunk → Anthropic SSE 事件列表）
 //!
-//! 与 Python 的已知差异（有意为之，全部为 Python 崩溃路径的安全化）：
-//! - JSON 序列化为紧凑格式（Python json.dumps 默认带 `, ` / `: ` 空格）；sse_event 输出
-//!   ensure_ascii=True 等价的 \uXXXX 转义，语义与字节兼容客户端解析
-//! - messages 数组中的非 dict 项：Python 抛 AttributeError（引擎转 500），Rust 跳过
-//! - tool_call index 为 null 时：Python int(None) 崩溃，Rust 按 index 缺失处理
-//! - claude 流收尾后继续到达的 tool args（Python KeyError → 流内 error 事件）：
+//! 与基准实现的已知差异（有意为之，全部为崩溃路径的安全化兜底）：
+//! - JSON 序列化为紧凑格式（基准实现默认带 `, ` / `: ` 空格）；sse_event 输出
+//!   非 ASCII 转 \uXXXX 的转义，语义与字节兼容客户端解析
+//! - messages 数组中的非 object 项：基准实现抛错（引擎转 500），Rust 跳过
+//! - tool_call index 为 null 时：基准实现崩溃，Rust 按 index 缺失处理
+//! - claude 流收尾后继续到达的 tool args（基准实现会进流内 error 事件）：
 //!   Rust 静默跳过
 
 pub mod claude_stream;

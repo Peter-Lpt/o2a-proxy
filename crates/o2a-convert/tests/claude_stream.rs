@@ -1,6 +1,6 @@
 //! claude 模式流式状态机（`ChunkTranslator`）事件序列快照测试。
 //!
-//! 对齐 `engine.handle_claude_stream` 的关键边界：
+//! 关键边界：
 //! - 块切换（thinking → text → tool_use）与 index 递增
 //! - thinking 块不因空 reasoning_content 提前关闭
 //! - tool_calls orphan id 首块缓冲
@@ -32,8 +32,7 @@ fn types(events: &[Value]) -> Vec<String> {
         .collect()
 }
 
-/// usage 尾块（真实上游形态：choices 为空 + usage）。对齐 Python
-/// `handle_claude_stream` 中 `if not choices:` 分支的输入形状。
+/// usage 尾块（真实上游形态：choices 为空 + usage），即"choices 为空"分支的输入形状。
 fn usage_tail_chunk(usage: Value) -> Value {
     json!({
         "id": "chatcmpl-1", "object": "chat.completion.chunk", "model": "gpt-x",
@@ -186,7 +185,7 @@ fn tool_calls_orphan_args_buffered_until_id() {
         None,
         None,
     ));
-    // Python：首个带非空 choices 的 chunk 无条件发 message_start（无论有无内容），
+    // 首个带非空 choices 的 chunk 无条件发 message_start（无论有无内容），
     // 之后才处理 tool_calls。无 id 首块不应产生 content_block 事件。
     assert_eq!(
         types(&e1),
@@ -195,7 +194,7 @@ fn tool_calls_orphan_args_buffered_until_id() {
     );
 
     let e2 = t.on_chunk(&chunk(
-        // OpenAI 格式：name 在 function 内（Python 读 tc["function"]["name"]）
+        // OpenAI 格式：name 在 function 内
         json!({"tool_calls": [{"index": 0, "id": "t1", "function": {"name": "f", "arguments": "\":1}"}}]}),
         None,
         None,
@@ -383,7 +382,7 @@ fn finish_reason_after_tool_stop_reason_tool_use() {
         None, None,
     ));
     let _ = t.on_chunk(&chunk(json!({}), Some("tool_calls"), None));
-    // finish_reason 已关块（实现与 Python 一致）：[DONE] 时不重复关块，
+    // finish_reason 已关块：[DONE] 时不重复关块，
     // 事件序列为 [message_delta, message_stop]（e[0] 即 message_delta）。
     let e = t.on_done();
     assert_eq!(types(&e), vec!["message_delta", "message_stop"]);

@@ -1,6 +1,5 @@
 //! 账号级归并。
-//! Python 经 load_config 找账号下服务；Rust 无配置访问权，由调用方
-//! （engine）传入账号下的服务列表。
+//! 本模块不访问配置，账号下的服务列表由调用方（engine）传入。
 
 use std::path::PathBuf;
 
@@ -8,7 +7,7 @@ use serde_json::{json, Value};
 
 use crate::stats::{CacheStats, CacheStatsConfig};
 
-/// 账号聚合用的环境参数（对应 Python get_stats 读取的 env 缺省值，由调用方解析）。
+/// 账号聚合用的环境参数（stats 目录、保留天数、定价路径；由调用方解析 env 后传入）。
 #[derive(Debug, Clone)]
 pub struct StatsEnv {
     pub stats_dir: PathBuf,
@@ -30,7 +29,7 @@ fn instance(env: &StatsEnv, svc: &ServiceSummaryRef, account_id: &str) -> CacheS
         service: svc.name.clone(),
         service_id: svc.service_id.clone(),
         account: account_id.to_string(),
-        // 与 Python get_account_summary 一致：默认按 token 计价重放
+        // 账号归并默认按 token 计价重放：no_cost=false、account_name 留空
         account_name: String::new(),
         no_cost: false,
         pricing_path: env.pricing_path.clone(),
@@ -145,7 +144,7 @@ pub fn get_account_summary(
                     ] {
                         c[k] = sum_vals(&c[k], &h[k]);
                     }
-                    // Python 近似口径：重复小时命中率取两者平均
+                    // 近似口径：重复小时的命中率取两者相加除二（不做 token 加权）
                     c["avg_cache_hit_rate"] = json!(
                         (c["avg_cache_hit_rate"].as_f64().unwrap_or(0.0)
                             + h["avg_cache_hit_rate"].as_f64().unwrap_or(0.0))

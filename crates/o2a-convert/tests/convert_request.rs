@@ -1,5 +1,5 @@
 //! convert_request / responses_to_chat 请求方向转换测试
-//!（对齐 convert.py 语义；`detect_client` / `normalize_roles` / `sse_event` 单元边界）。
+//!（`detect_client` / `normalize_roles` / `sse_event` 单元边界）。
 
 use o2a_config::{ClientKind, Service, ThinkingMode};
 use o2a_convert::{
@@ -336,7 +336,7 @@ fn sse_event_format_with_ascii_escaping() {
     let ev = json!({"type": "content_block_delta", "text": "你好"});
     let s = sse_event(&ev);
     assert!(s.starts_with("event: content_block_delta\n"));
-    assert!(s.contains("\"text\": \"\\u4f60\\u597d\"")); // ensure_ascii 等价
+    assert!(s.contains("\"text\": \"\\u4f60\\u597d\"")); // 非 ASCII 已转义
     assert!(s.ends_with("\n\n"));
 
     // 无 type 键 → 无 event 行
@@ -414,7 +414,7 @@ fn responses_chat_passthrough_branch() {
     assert_eq!(out["messages"][0]["role"], json!("system"));
     assert_eq!(out["stop"], json!(["END"])); // 整包字段保留
     assert_eq!(out["max_tokens"], json!(4096)); // 缺省补服务默认
-                                                // Python 的 Chat 直通分支不补 stream_options（仅 input 分支才补）；
+                                                // Chat 直通分支不补 stream_options（仅 input 分支才补）；
                                                 // 客户端自带的字段经整包保留
     assert_eq!(out.get("stream_options"), None);
 }

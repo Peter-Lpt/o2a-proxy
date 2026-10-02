@@ -1,5 +1,4 @@
-//! 接入层鉴权（对齐 Python engine.py `_check_auth` / `_extract_client_token` /
-//! `auth_error_response`）。
+//! 接入层鉴权（凭证提取 / 判定 / 401 错误响应）。
 //! - service.auth_token 为空 → 放行（历史行为；引擎启动时另行打安全警告）
 //! - `/health` path 精确豁免（不分 HTTP 方法）
 //! - 凭证提取：`Authorization: Bearer <token>` 优先，其次 `x-api-key`
@@ -31,7 +30,7 @@ pub fn extract_client_token(headers: &HeaderMap) -> String {
         .to_string()
 }
 
-/// 鉴权判定（对齐 `_check_auth`）。token 未配置 → 放行；/health 恒放行。
+/// 鉴权判定。token 未配置 → 放行；/health 恒放行。
 pub fn check(st: &ServiceState, headers: &HeaderMap, path: &str) -> bool {
     let token = st
         .service
@@ -64,7 +63,7 @@ pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
     }
     diff == 0
 }
-/// 401 凭证错误响应（对齐 `auth_error_response`）。
+/// 401 凭证错误响应。
 pub fn error_response() -> Response {
     (
         StatusCode::UNAUTHORIZED,

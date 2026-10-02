@@ -21,7 +21,7 @@ impl QuotaError {
     }
 }
 
-/// 注入时钟：返回 naive 本地时间（Python `datetime.now()` 即 naive）。
+/// 注入时钟：返回 naive 本地时间（不带时区）。
 pub type NowFn = Arc<dyn Fn() -> NaiveDateTime + Send + Sync>;
 
 pub fn default_now() -> NaiveDateTime {
@@ -64,13 +64,13 @@ impl QuotaContext {
         (self.now_fn)()
     }
 
-    /// naive 本地时间 → "%Y-%m-%dT%H:%M:%S"（对齐 `ctx.iso`）。
+    /// naive 本地时间 → "%Y-%m-%dT%H:%M:%S"。
     pub fn iso(&self, dt: &NaiveDateTime) -> String {
         dt.format("%Y-%m-%dT%H:%M:%S").to_string()
     }
 }
 
-/// Python truthiness（o2a-config 的 `truthy` 未导出，此处独立实现）。
+/// truthy 判定（o2a-config 的 `truthy` 未导出，此处独立实现）。
 pub(crate) fn truthy(v: &Value) -> bool {
     match v {
         Value::Null => false,
@@ -82,13 +82,13 @@ pub(crate) fn truthy(v: &Value) -> bool {
     }
 }
 
-/// Python `round(x, 1)` 的 half-even 语义（与 o2a-stats::pyround 同款思路；
+/// half-even 舍入到 1 位小数（与 o2a-stats::pyround 同款思路；
 /// Rust `{:.1}` 格式化同为 round-half-to-even）。
 pub fn py_round1(x: f64) -> f64 {
     format!("{:.1}", x).parse::<f64>().unwrap_or(x)
 }
 
-/// 构造一个窗口条目（对齐 `empty_window`）。
+/// 构造一个窗口条目。
 pub fn empty_window(
     kind: &str,
     unit: &str,
@@ -127,10 +127,10 @@ pub fn make_snapshot(
     })
 }
 
-/// 供 local 系适配器共用的窗口起点（对齐 `window_start`）。
+/// 供 local 系适配器共用的窗口起点。
 ///
 /// day → 当日零点；week → 本周一零点；month → 本月 1 日零点。
-/// 未知 kind：Python 抛 ValueError，此处 panic（调用方均已校验）。
+/// 未知 kind：此处 panic（调用方均已校验）。
 pub fn window_start(now: &NaiveDateTime, kind: &str) -> NaiveDateTime {
     let date = now.date();
     let target = match kind {
@@ -203,7 +203,6 @@ pub(crate) fn ts_to_local_naive(reset_ts: &Value) -> Option<NaiveDateTime> {
 }
 
 /// aware 时间字符串（RFC3339 / Z 后缀）→ 本地 naive；naive 字符串按本地时间理解。
-/// 对齐 Python `datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone()`。
 pub(crate) fn parse_resets_at(value: &Value) -> Option<NaiveDateTime> {
     let s = value.as_str()?.trim();
     if s.is_empty() {
@@ -222,7 +221,7 @@ pub(crate) fn parse_resets_at(value: &Value) -> Option<NaiveDateTime> {
     None
 }
 
-/// `Local::now()` 的 naive 形式（iter_records 文件范围用真实时钟，与 Python 一致）。
+/// `Local::now()` 的 naive 形式（iter_records 文件范围用真实时钟）。
 pub(crate) fn real_now() -> NaiveDateTime {
     Local::now().naive_local()
 }

@@ -1,4 +1,4 @@
-//! thinking 五态映射测试（对齐 tests/test_thinking.py 用例语义）。
+//! thinking 五态映射测试。
 
 use o2a_config::ThinkingMode;
 use o2a_convert::budget_to_effort;
@@ -24,7 +24,7 @@ fn budget_to_effort_thresholds() {
     assert_eq!(b(Some(json!(32000))), Some("high"));
     assert_eq!(b(None), None);
     assert_eq!(b(Some(json!(0))), None);
-    assert_eq!(b(Some(json!("abc"))), None); // Python int("abc") 抛异常 → None
+    assert_eq!(b(Some(json!("abc"))), None); // 非整数字面量解析失败 → None
     assert_eq!(b(Some(json!(null))), None);
 }
 

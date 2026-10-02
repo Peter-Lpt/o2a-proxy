@@ -1,6 +1,6 @@
 //! CacheStats：记录（JSONL）、小时聚合、费用、清理。
-//! 行为基准：Python o2a/stats.py（逐字段/逐分支对齐，差异见各处注释与
-//! docs/rust-rewrite.md §8）。
+//! 口径基准：本模块写入侧产出的记录字段全集（见 `build_record`）与 summary 聚合结构，
+//! 读侧（本 crate 的读路径与桌面端）遵循同一套。
 
 use std::collections::HashMap;
 use std::fs::{self, File, TryLockError};
@@ -27,7 +27,7 @@ pub struct Usage {
 }
 
 impl Usage {
-    /// 从 serde_json usage 对象构造（引擎侧 _convert_usage 产物；缺省 0）。
+    /// 从 serde_json usage 对象构造（引擎侧产出的 usage 字段；缺省 0）。
     pub fn from_value(v: &Value) -> Self {
         let get = |k: &str| v.get(k).and_then(|x| x.as_i64()).unwrap_or(0);
         Usage {
@@ -45,8 +45,8 @@ impl Usage {
     }
 }
 
-/// 构造参数（对齐 Python CacheStats.__init__；account_name 与 pricing_path 为
-/// Rust 侧显式传入，Python 分别经 load_config 反查与 PROJECT_ROOT 定位）。
+/// 构造参数。account_name（账号显示名）与 pricing_path（pricing.json 路径）由调用方
+/// 显式传入，不在本模块反查配置或定位项目根目录。
 #[derive(Debug, Clone)]
 pub struct CacheStatsConfig {
     pub stats_dir: PathBuf,
@@ -65,7 +65,7 @@ pub struct CacheStatsConfig {
 
 pub struct CacheStats {
     cfg: CacheStatsConfig,
-    /// 对应 Python self._lock（record / get_summary 串行化）
+    /// 记录与汇总的串行化锁（record / get_summary 互斥）
     lock: Mutex<()>,
     pricing_cache: Mutex<Option<(PricingSig, Value)>>,
     /// 月累计文件前缀和缓存：**按月保留最近若干个月**。
@@ -395,7 +395,7 @@ impl CacheStats {
         }
     }
 
-    /// 加载定价数据（mtime+size 签名缓存，热加载；对齐 Python _load_pricing）。
+    /// 加载定价数据（mtime+size 签名缓存，热加载）。
     pub fn load_pricing(&self) -> Value {
         let path = pricing_path_resolve(self.cfg.pricing_path.as_deref());
         let sig = fs::metadata(&path).ok().and_then(|m| {
@@ -410,7 +410,7 @@ impl CacheStats {
                 return value.clone();
             }
         }
-        // 读取成功 → 新值；失败 → 从未加载过则落空表，否则沿用旧缓存（对齐 Python）
+        // 读取成功 → 新值；失败 → 从未加载过则落空表，否则沿用旧缓存
         let value = fs::read_to_string(&path)
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok());
@@ -624,7 +624,7 @@ impl CacheStats {
         )
     }
 
-    /// 构建一条统计记录（字段全集与可选字段条件对齐 Python _build_record）。
+    /// 构建一条统计记录（字段全集与可选字段的出现条件见下）。
     pub fn build_record(
         &self,
         model: &str,

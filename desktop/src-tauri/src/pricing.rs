@@ -3,7 +3,7 @@
 //! 实现已收敛到 workspace 的 o2a-pricing crate（crates/o2a-pricing/），
 //! 此处仅 re-export 保持 `crate::pricing::*` 调用点不变，消除双实现漂移。
 //! 双端一致仍由共享 golden fixtures 保证：`pricing/golden/cases.json`
-//! 与 pytest 跑同一份文件（见下方 `golden_fixtures_parity` 测试）。
+//! 桌面端与 crate 侧跑同一份文件（见下方 `golden_fixtures_parity` 测试）。
 
 // 模块本身为私有（lib.rs `mod pricing;`），非 resolve_cost 的 re-export 在
 // 非 test 构建下无 crate 内使用方；tests 通过 `use super::*` 取用。
@@ -15,8 +15,8 @@ mod tests {
     use super::*;
     use serde_json::Value;
 
-    /// 与 pytest 跑同一份共享 golden fixtures（pricing/golden/cases.json），
-    /// 固化 Python / Rust 双实现零漂移。
+    /// 共享 golden fixtures（pricing/golden/cases.json）：期望值由 Python 实现算好，
+    /// Rust 侧跑同一份，固化跨实现零漂移。
     #[test]
     fn golden_fixtures_parity() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

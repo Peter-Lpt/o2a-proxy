@@ -1,4 +1,4 @@
-//! v1/v2/v3 pricing 归一化：移植自 Python `o2a/pricing/schema.py`。
+//! v1/v2/v3 pricing 归一化。
 //! 供 `fingerprint` 使用（canonical 化前的归一化层）。求值路径用的是
 //! `entry` 模块的元组形态（desktop 版），两者对 v1 tier 的 components
 //! 推导一致（tiers[0] + 缓存回退比例 0.2/1.0 烘焙）。
@@ -52,7 +52,7 @@ fn v1_context_tier(tiers: &[Value]) -> Vec<Value> {
     vec![json!({"type": "context_tier", "by": "context_tokens", "tiers": specs})]
 }
 
-/// Python %g（6 位有效数字）格式的 Rust 等价，用于 discount note 文案。
+/// %g 风格数字格式（6 位有效数字）的 Rust 等价，用于 discount note 文案。
 /// 例：0.35 → "0.35"，2.0 → "2"，0.123456789 → "0.123457"，1234567 → "1.23457e+06"。
 fn format_g(v: f64) -> String {
     if v == 0.0 {
@@ -76,7 +76,7 @@ fn format_g(v: f64) -> String {
         }
         s
     } else {
-        // 科学计数法：5 位小数 + 去尾零，指数至少 2 位（Python 风格 e+06 / e-07）
+        // 科学计数法：5 位小数 + 去尾零，指数至少 2 位（e+06 / e-07）
         let mantissa_exp = format!("{:.*e}", 5, v);
         let (m, e) = mantissa_exp
             .split_once('e')
@@ -99,7 +99,7 @@ fn format_g(v: f64) -> String {
     }
 }
 
-/// 解析 v1 range（Python schema.parse_range 语义）："0-256K" / "unlimited"
+/// 解析 v1 range："0-256K" / "unlimited"
 /// → (low, upto)；upto=None 表示无上限；解析失败返回 None。
 pub fn parse_range_py(text: &str) -> Option<(i64, Option<i64>)> {
     let t = text.trim().to_lowercase();
@@ -146,7 +146,8 @@ fn v1_tier_to_components(tier: &Value) -> Map<String, Value> {
         .get("cache_miss")
         .map(|v| !v.is_null())
         .unwrap_or(false);
-    // Python: tier["cache_hit"] if "cache_hit" in tier else inp*ratio；随后 float(cache_read or 0)
+    // cache_read：tier 含非 null 的 cache_hit 时取其数值，否则取 inp × 回退比例；
+    // 取不到数值（null / 非数字）按 0 计
     let cache_read = if has_hit {
         tier.get("cache_hit")
             .and_then(|v| v.as_f64())
@@ -202,7 +203,7 @@ fn sorted_strings(mut v: Vec<String>) -> Vec<Value> {
     v.into_iter().map(Value::String).collect()
 }
 
-/// 单模型条目归一化（Python schema._entry_to_v2 语义）：v1（tiers）与
+/// 单模型条目归一化：v1（tiers）与
 /// v2（components/modifiers）均接受；无有效 tier → components 全 0。
 pub fn entry_to_v2_entry(entry: &Value) -> Value {
     let mut out = Map::new();
@@ -697,9 +698,9 @@ mod tests {
 
     #[test]
     fn entry_level_idempotent() {
-        // 条目级幂等（与 Python _entry_to_v2 一致）：归一化输出再入 _explicit 分支原样通过。
+        // 条目级幂等：归一化输出再入 _explicit 分支原样通过。
         // 注意：顶层 normalize_pricing(归一化输出) 不幂等（"models" 键会被当作 provider 名），
-        // Python 同样如此（已实测确认），此处不测。
+        // 该行为已实测确认，此处不测。
         let e = json!({"tiers": [{"input": 1.0, "output": 4.0}], "discount": 0.5});
         let once = entry_to_v2_entry(&e);
         let twice = entry_to_v2_entry(&once);

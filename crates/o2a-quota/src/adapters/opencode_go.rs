@@ -1,6 +1,6 @@
 //! OpenCode Go 适配器：Cookie 工作区用量页优先，Bearer usage endpoint 兜底。
 //!
-//! 优先级（对齐 Python OpenCodeGoAdapter.fetch）：
+//! 优先级：
 //! 1. {base}/usage（v2 订阅窗口：rolling/weekly/monthly 百分比）→ {base}/v1/usage（base 非 /v1 时）
 //!    同体旧形态（usage/limit 标量）兜底
 //! 2. Cookie + workspace 工作区 SSR 页面（data-slot=usage-item 内联用量）
@@ -105,7 +105,7 @@ fn extract_v2(data: &Value, now: &NaiveDateTime) -> Vec<Value> {
     windows
 }
 
-/// 解析旧形态 usage / limit 标量（data 包裹兼容，or 链 + dict 解包）。
+/// 解析旧形态 usage / limit 标量（data 包裹兼容，falsy 穿透 + 对象解包）。
 fn extract(data: &Value) -> (Value, Value) {
     let obj = match data.get("data") {
         Some(d) if d.is_object() => d.clone(),
@@ -135,7 +135,7 @@ fn extract(data: &Value) -> (Value, Value) {
     (usage, limit)
 }
 
-/// 工作区 id 仅做安全转义（对齐 Python `_quote`，避免引入额外依赖）。
+/// 工作区 id 仅做安全转义（避免引入额外依赖）。
 fn quote(value: &str) -> String {
     value
         .replace('/', "%2F")

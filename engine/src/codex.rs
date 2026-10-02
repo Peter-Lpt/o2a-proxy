@@ -1,5 +1,4 @@
-//! codex 模式 handler（对齐 Python engine.py `handle_passthrough` /
-//! `handle_openai_stream` / `handle_openai_non_stream`）。
+//! codex 模式 handler（Chat 整包透传 / Responses 透传 / Responses→Chat 转换）。
 //! 三条路径：
 //! - Chat 整包透传（api=openai-completions）：不重建请求体，仅 model 注入
 //! - Responses 整包透传（api=responses + upstream=responses）：usage 从
@@ -27,7 +26,7 @@ use crate::sse_pump::{
 use crate::state::{classify, py_truthy, ServiceState, STREAM_TIMEOUT};
 use crate::upstream::{clip, next_chunk_bounded, read_body_timed};
 
-/// codex 请求的统计模型名（对齐 Python：override ? svc.model : req.model or svc.model）。
+/// codex 请求的统计模型名：override_model 开则取 svc.model，否则取 req.model，为空则回退 svc.model。
 fn stats_model(svc: &Service, req: &Value) -> String {
     if svc.override_model {
         return svc.model.clone();
@@ -58,7 +57,7 @@ fn has_usage_tokens(converted: &Value) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// 整包透传（Chat / Responses 共用；对齐 handle_passthrough）
+// 整包透传（Chat / Responses 共用）
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
@@ -72,7 +71,7 @@ pub async fn passthrough(
     responses_usage: bool,
     query: Option<&str>,
 ) -> Response {
-    // model 注入（对齐 Python：解析 → 注入 → 仅缺失/需覆盖时重序列化）
+    // model 注入（解析 → 注入 → 仅缺失/需覆盖时重序列化）
     let mut payload: Value = match serde_json::from_slice(&body) {
         Ok(p) => p,
         Err(_) => return openai_error_response(StatusCode::BAD_REQUEST, "invalid json"),
@@ -258,7 +257,7 @@ pub async fn passthrough(
                     .unwrap_or(0),
             ),
         );
-        // responses_usage 的任务状态在 response.completed 事件内判定（对齐 Python）
+        // responses_usage 的任务状态在 response.completed 事件内判定
         if !responses_usage {
             task_st.task_finish(classify(finish_reason.as_deref(), false));
         }
@@ -333,7 +332,7 @@ async fn pump_passthrough(
         first_seen = true;
         line_buf.extend_from_slice(&chunk);
         while let Some(line) = split_line(&mut line_buf) {
-            // 逐行原样转发（含非 data 行），对齐 Python stream_write(resp, line)
+            // 逐行原样转发（含非 data 行）
             if !raw_line(tx, &line).await {
                 return PumpOutcome::ClientGone; // 客户端断连：静默退出，取消上游
             }
@@ -447,7 +446,7 @@ fn responses_completed(base: Option<&Value>, output: &[Value], usage: Option<&Va
 }
 
 // ---------------------------------------------------------------------------
-// Responses → Chat 转换路径（对齐 handle_openai_stream / handle_openai_non_stream）
+// Responses → Chat 转换路径（流式 / 非流式两个入口）
 // ---------------------------------------------------------------------------
 
 pub async fn openai_stream(
@@ -622,7 +621,7 @@ async fn pump_openai(
             };
             let line = line.trim();
             if !is_responses {
-                // Chat 直通：原样转发每行（含非 data 行，对齐 Python stream_write(resp, line)），
+                // Chat 直通：原样转发每行（含非 data 行），
                 // 仅旁路抓 usage / finish_reason
                 if !raw_line(tx, line.as_bytes()).await {
                     return PumpOutcome::ClientGone;

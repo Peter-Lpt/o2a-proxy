@@ -1,5 +1,4 @@
-//! M5：/quota 与 /pricing-meta 端点（对齐 Python engine.py 的
-//! `_quota_snapshot` / `_plan_for_account` / handle_get 对应分支）。
+//! M5：/quota 与 /pricing-meta 端点（账号解析 → 快照组装 → plan 注入 / 定价目录指纹）。
 //! - /quota：统计禁用检查 → 账号解析（load_config 现读，热重载即时生效）→
 //!   引擎级 TTLCache(60) → 注册表适配器（降级链由 crate 内实现）→ plan 注入
 //! - /pricing-meta：pricing.json / plans.json 指纹与概览（§4.2 字段逐一对齐）
@@ -25,13 +24,13 @@ fn fallback_quota_cache() -> &'static TTLCache {
     CACHE.get_or_init(|| TTLCache::new(60))
 }
 
-/// GET /quota（对齐 handle_get 的 /quota 分支）。
+/// GET /quota。
 pub async fn handle_quota(st: &ServiceState, query: Option<&str>) -> Response {
-    // 统计禁用时明确报错（Python /stats 与 /quota 同规则）
+    // 统计禁用时明确报错（/stats 与 /quota 同规则）
     if !o2a_stats::is_cache_stats_enabled() {
         return json_response(&json!({"error": "cache stats is disabled"}), StatusCode::OK);
     }
-    // Python `request.query.get("account") or service.account.id`：空串按缺省回退
+    // account 参数为空串时回退到当前服务的账号（空串按缺省处理）
     let account_id = {
         let svc = st.service.read().unwrap_or_else(|e| e.into_inner());
         let qp = crate::handlers::query_params(query);
@@ -57,7 +56,7 @@ pub async fn handle_quota(st: &ServiceState, query: Option<&str>) -> Response {
     json_response(&snapshot, StatusCode::OK)
 }
 
-/// 快照组装（对齐 `_quota_snapshot`；registry 参数化供测试注入 stub 适配器）。
+/// 快照组装（registry 参数化供测试注入 stub 适配器）。
 pub async fn quota_snapshot(
     account_id: &str,
     cache: &TTLCache,
@@ -65,7 +64,7 @@ pub async fn quota_snapshot(
     client: Option<&reqwest::Client>,
     registry: &Registry,
 ) -> Value {
-    // Python 每次 load_config() 现读：热重载后新配置即时生效。
+    // 每次现读配置：热重载后新配置即时生效。
     // 账号优先（账号直达/仅入口模式下账号可能没有任何服务），
     // 回退到"账号只出现在服务里"的老配置形态。
     let path = config_path
@@ -90,12 +89,12 @@ pub async fn quota_snapshot(
     if let Some(c) = client {
         ctx = ctx.with_session(c.clone());
     }
-    // Python 双保险 try/except → snapshot None；crate 版降级链内部完成，不外泄错误
+    // 取快照失败（双保险）→ snapshot None；降级链在 crate 内部完成，不外泄错误
     let snapshot = o2a_quota::get_snapshot_async(registry, &acc, &ctx, Some(cache), true).await;
     let Some(mut snapshot) = snapshot else {
-        return Value::Null; // Python: json_response(None)
+        return Value::Null; // 无快照 → 响应体为 JSON null
     };
-    // plan 注入（对齐 `_plan_for_account` + snapshot 补全段）
+    // plan 注入 + snapshot 补全段
     let (plan_name, plan) = plan_for_account(account_id, config_path);
     if let (Some(pname), Some(p)) = (plan_name, plan) {
         if let Some(obj) = snapshot.as_object_mut() {
@@ -104,7 +103,7 @@ pub async fn quota_snapshot(
             plan_obj.insert("name".into(), json!(pname));
             obj.insert("plan".into(), Value::Object(plan_obj));
             obj.insert("planName".into(), json!(pname));
-            // 仅当适配器未产出窗口时用套餐模板补全（Python `if not snapshot.get("windows")`）
+            // 仅当适配器未产出有效窗口时用套餐模板补全（缺失或空数组都算未产出）
             let windows_missing = obj.get("windows").map(|w| !py_truthy(w)).unwrap_or(true);
             if windows_missing {
                 obj.insert(
@@ -117,10 +116,10 @@ pub async fn quota_snapshot(
     snapshot
 }
 
-/// 按账号找 services[].pricing_extra.plan → get_plan（对齐 `_plan_for_account`）。
+/// 按账号找 services[].pricing_extra.plan → get_plan。
 ///
 /// 返回 (plan_name, plan)；无 plan 声明或套餐目录缺失时对应项为 None。
-/// Python 对非字符串 plan 值做 str() 强转后查目录，此处仅接受字符串（配置约定为字符串）。
+/// plan 值仅接受字符串，非字符串一律按未声明处理（配置约定为字符串）。
 fn plan_for_account(
     account_id: &str,
     config_path: Option<&Path>,
@@ -152,15 +151,14 @@ fn plan_for_account(
     let Some(pname) = plan_name else {
         return (None, None);
     };
-    // Python get_plan(plan_name) 无参 → 按缺省路径加载 plans.json；Rust 按 §3.1 解析
+    // plans.json 按 §3.1 解析路径加载后查目录
     let plans_path = o2a_config::paths::resolve_plans_path(config_path);
     let loaded = o2a_pricing::load_plans(Some(&plans_path), None);
     let plan = o2a_pricing::get_plan(&pname, loaded.get("plans"));
     (Some(pname), plan)
 }
 
-/// 额度适配器用的统计目录（Python 有效值 = env，load_config 曾把
-/// config.cache_stats_dir setdefault 进 env —— 等价于 env → config → 缺省链）。
+/// 额度适配器用的统计目录（优先级：CACHE_STATS_DIR env → config.cache_stats_dir → 缺省）。
 fn effective_stats_dir() -> PathBuf {
     if let Some(v) = o2a_config::paths::env_value("CACHE_STATS_DIR") {
         return PathBuf::from(v);
@@ -173,12 +171,12 @@ fn effective_stats_dir() -> PathBuf {
     o2a_config::resolve_stats_settings(&cfg).dir
 }
 
-/// GET /pricing-meta（对齐 handle_get 的 /pricing-meta 分支，§4.2 字段）。
+/// GET /pricing-meta（§4.2 字段）。
 pub fn handle_pricing_meta(st: &ServiceState) -> Response {
     let engine = st.engine.as_ref().and_then(|w| w.upgrade());
     let config_path = engine.as_ref().map(|e| e.config_path.clone());
     let pricing_path = o2a_config::paths::resolve_pricing_path(config_path.as_deref());
-    // Python：文件缺失/解析失败 → raw = {}（继续按空目录产出）
+    // 文件缺失/解析失败 → raw = {}（继续按空目录产出）
     let raw: Value = std::fs::read_to_string(&pricing_path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -198,7 +196,7 @@ pub fn handle_pricing_meta(st: &ServiceState) -> Response {
             None => json!("v2"),
         },
     };
-    // currency: raw.currency → raw._meta.currency → "CNY"（or 链，falsy 穿透）
+    // currency: raw.currency → raw._meta.currency → "CNY"（falsy 穿透：值为 0/null 时继续回退）
     let currency = [
         raw.get("currency"),
         raw.get("_meta").and_then(|m| m.get("currency")),
@@ -208,21 +206,21 @@ pub fn handle_pricing_meta(st: &ServiceState) -> Response {
     .find(|v| py_truthy(v))
     .cloned()
     .unwrap_or(json!("CNY"));
-    // Python 归一化失败（v3 rules 重叠）会异常冒泡 → 500
+    // 归一化失败（v3 rules 重叠）→ 500
     let fingerprint = match o2a_pricing::pricing_fingerprint(&raw, "") {
         Ok(f) => f,
         Err(e) => return openai_error_response(StatusCode::INTERNAL_SERVER_ERROR, &e),
     };
     let plans_path = o2a_config::paths::resolve_plans_path(config_path.as_deref());
     let loaded_plans = o2a_pricing::load_plans(Some(&plans_path), None);
-    // serde_json Map 为 BTreeMap：keys() 已排序，等价 Python sorted(...keys())
+    // serde_json 的 Map 是 BTreeMap，keys() 已排序
     let plans_keys: Vec<String> = loaded_plans
         .get("plans")
         .and_then(Value::as_object)
         .map(|o| o.keys().cloned().collect())
         .unwrap_or_default();
-    // 指纹对归一化后目录计算（crate 内 normalize，等价 Python fingerprint(load_plans())）；
-    // 文件缺失时按空目录（等价 Python load_plans() 失败路径），不回退 cwd
+    // 指纹对归一化后的目录计算（normalize 在 crate 内完成）；
+    // 文件缺失/解析失败按空目录处理，不回退 cwd
     let raw_plans: Option<Value> = std::fs::read_to_string(&plans_path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
@@ -435,7 +433,7 @@ pub(crate) mod tests {
         assert_eq!(code, 200);
         assert_eq!(body["error"], "account not found: acc-none");
 
-        // account 参数空串 → 回退当前服务账号（Python `or service.account.id`）
+        // account 参数空串 → 回退当前服务账号
         let (code, body) = get(port, "/quota?account=").await;
         assert_eq!(code, 200);
         assert!(body.get("error").is_none());

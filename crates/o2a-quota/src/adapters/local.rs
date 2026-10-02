@@ -53,7 +53,7 @@ impl QuotaAdapter for LocalQuotaAdapter {
             } else {
                 None
             };
-            // 注意：窗口 unit 固定 "requests"，limit 仅在配置 unit=requests 时生效（Python 语义）
+            // 注意：窗口 unit 固定 "requests"，limit 仅在配置 unit=requests 时生效
             windows.push(empty_window(
                 kind,
                 "requests",

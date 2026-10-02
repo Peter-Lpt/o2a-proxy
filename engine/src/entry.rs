@@ -1,14 +1,13 @@
 //! 统一入口（`--entry`）：一个端口 + 一份凭证，按 `model` 字段选服务，
 //! 并按**入站协议**适配各账号不同的上游协议。
-//! 行为基准：docs/one-entry-handover.md §4.4（名字解析算法）、§4.5（未知模型名策略）、
-//! §4.3（入口路径不做静默改写）与 §4.9（/v1/models 双形状）。
+//! 契约就写在下面：名字解析的顺序即契约，端点形状见 `build_router` 与 `handle_entry`。
 //! ## 名字四类
 //! - 钉选形式（服务名/id 整串，仅 `override_model=true` 的服务）：模型字段被服务自身忽略
 //! - 账号命名空间（`账号名/对外名`）：跨账号重名的消歧形式
 //! - 服务命名空间（`服务名/对外名`）：精确到具体服务的逃生门（同账号多服务同名时用）
 //! - 唯一裸名 / 别名（models_map 键，沿用服务自身的别名改写链路）
 //!
-//! 解析规则（§4.4 的账号化扩展，顺序即契约）：
+//! 解析规则（顺序即契约，与 §0「溯源标记的口径」同一套约定）：
 //!   0) 整串精确命中账号裸名表（`acct_bare`）→ 一律按模型名解析：唯一归属 → 命名路由，
 //!      跨账号重名 → 400 + `账号名/模型名` 候选。模型名优先于服务名 —— 同一个字符串
 //!      既是某账号的真实模型名、又是某个服务名时，它首先是模型名，服务名不得抢占
@@ -46,7 +45,7 @@
 //! 关键不变式：**服务自身配置已经能服务的协议一字不改**（`adapt` 只在
 //! 「服务自己解析出来的模式与入站协议不匹配」时才追加 `api` + `mode_override` 覆盖），
 //! 因此入口转发与独立端口直连在共同支持的路由上语义等价（差分测试保护）。
-//! ## 入口路径上的模型策略（§4.3 / 决策 D2）
+//! ## 入口路径上的模型策略
 //! 入口路径不静默改写模型名：白名单外的名字拒绝（400 + 最接近候选），
 //! 服务名（对非钉选服务）也不再被 clamp 成主模型 —— 缺省 `reject`。
 //! ## 未知 POST 路径
@@ -1622,7 +1621,7 @@ fn provider_guide(es: &EntryState, m: &str, owners: &[usize]) -> ResolveError {
     err(StatusCode::BAD_REQUEST, msg)
 }
 
-/// §4.4 名字解析（顺序即契约，见模块文档）。
+/// 名字解析（顺序即契约，见模块文档）。
 pub(crate) fn resolve_raw(es: &EntryState, model: &str) -> Result<Route, ResolveError> {
     let m = model.trim();
     if m.is_empty() {
@@ -1642,7 +1641,7 @@ pub(crate) fn resolve_raw(es: &EntryState, model: &str) -> Result<Route, Resolve
             if svc.override_model {
                 return Ok(Route::Pinned(idxs[0]));
             }
-            // 非钉选式：服务名不是模型名。入口路径不做静默改写（§4.3 / D2）——
+            // 非钉选式：服务名不是模型名。入口路径不做静默改写——
             // 若该字符串本身也是这个服务的对外名（服务名与模型名重名），按模型名走。
             let names = external_names(&svc);
             if names.iter().any(|n| n == m) {
@@ -1688,7 +1687,7 @@ pub(crate) fn resolve_raw(es: &EntryState, model: &str) -> Result<Route, Resolve
             ));
         }
         let (_, idx, rest) = unique[0];
-        // §4.4 第 6 条：余下部分必须在该服务的对外名集合内
+        // 余下部分必须在该服务的对外名集合内
         let svc = es.service(*idx);
         let allowed = if svc.override_model {
             vec![svc.model.clone()]
@@ -1966,7 +1965,7 @@ fn wants_anthropic_shape(headers: &HeaderMap, _query: Option<&str>) -> bool {
     headers.contains_key("x-api-key") && !headers.contains_key(header::AUTHORIZATION)
 }
 
-/// `/v1/models` 双形状（§4.9）：Anthropic 形状给 Claude Code 这类网关模型发现，
+/// `/v1/models` 双形状：Anthropic 形状给 Claude Code 这类网关模型发现，
 /// OpenAI 形状给其余客户端。
 ///
 /// 注意：Claude Code 的发现过滤器只保留 id 里含 `claude` / `anthropic` 的条目，
@@ -2187,7 +2186,7 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Respons
             // 聚合就是一条服务，它的端口同样提供 /stats：口径 = 该入口名下全部账号的记录
             // （桌面端「聚合」视图与之一致）。period 仍走 ?period=hour|day|all。
             "/stats" => stats_response(&es, &app, query.as_deref()),
-            // 额度/定价是账号维度，与当前服务无关（§4.6）：入口端口也提供，
+            // 额度/定价是账号维度、与当前服务无关：入口端口也提供，
             // 这样「仅入口」模式下桌面端仍能取到额度与费用依据。
             "/quota" => match es.states.first() {
                 Some(st) => crate::m5_quota::handle_quota(st, query.as_deref()).await,

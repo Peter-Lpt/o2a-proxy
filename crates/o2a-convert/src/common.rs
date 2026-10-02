@@ -1,9 +1,9 @@
-//! 公共转换原语：入口识别 / 模式解析 / SSE / 文本提取 / thinking 基元（对齐 `convert.py` 顶部公共函数）。
+//! 公共转换原语：入口识别 / 模式解析 / SSE / 文本提取 / thinking 基元。
 
 use o2a_config::{AccountKind, ClientKind, DispatchMode, Service, ThinkingMode};
 use serde_json::{Map, Value};
 
-/// Python truthiness：None/False/0/空串/空容器 → false。
+/// truthy 语义：None/False/0/空串/空容器 → false。
 pub(crate) fn truthy(v: &Value) -> bool {
     match v {
         Value::Null => false,
@@ -16,7 +16,7 @@ pub(crate) fn truthy(v: &Value) -> bool {
 }
 
 /// best-effort int 强转。
-/// 字符串只接受整数字面量（Python `int("12.5")` 抛异常 → 按失败处理）。
+/// 字符串只接受整数字面量（`"12.5"` 这类非整数形式按失败处理）。
 pub(crate) fn coerce_int(v: &Value, default: i64) -> i64 {
     match v {
         Value::Number(n) => n
@@ -35,13 +35,13 @@ pub(crate) fn coerce_int(v: &Value, default: i64) -> i64 {
     }
 }
 
-/// dict.get 键存在语义：键存在（含 null）返回 Some；缺失 None。
+/// 键存在语义：键存在（含 null）返回 Some；缺失 None。
 pub(crate) fn key<'a>(m: &'a Map<String, Value>, k: &str) -> Option<&'a Value> {
     m.get(k)
 }
 
-/// `(obj or {})` 语义：truthy 且为 object → 该对象；否则视为空（Python 对 truthy
-/// 非 dict 会 AttributeError，此处安全化为空 dict）。
+/// `(obj or {})` 语义：truthy 且为 object → 该对象；否则视为空（truthy
+/// 非 object 值安全化为空 dict）。
 pub(crate) fn obj_or_empty(v: Option<&Value>) -> Option<&Map<String, Value>> {
     v.and_then(|x| x.as_object())
 }
@@ -50,7 +50,7 @@ pub(crate) fn obj_or_empty(v: Option<&Value>) -> Option<&Map<String, Value>> {
 // 入口识别与模式解析
 // ---------------------------------------------------------------------------
 
-/// 自动识别入口协议（对齐 `detect_client`）。返回 "anthropic" 或 "openai"。
+/// 自动识别入口协议。返回 "anthropic" 或 "openai"。
 pub fn detect_client(path: &str, payload: Option<&Value>) -> &'static str {
     let p = path.to_lowercase();
     if p.contains("/v1/messages") {
@@ -84,7 +84,7 @@ pub fn detect_client(path: &str, payload: Option<&Value>) -> &'static str {
     "openai" // 默认
 }
 
-/// 确定一次请求的分派模式（对齐 `resolve_mode`）。
+/// 确定一次请求的分派模式。
 /// 返回 None 表示该组合不支持（OpenAI 客户端 + 无 OpenAI 端点的账号）。
 pub fn resolve_mode(
     service: &Service,
@@ -128,12 +128,12 @@ fn direct_or_claude(service: &Service) -> DispatchMode {
 // SSE 格式化
 // ---------------------------------------------------------------------------
 
-/// ensure_ascii=True 等价：把 serde_json 输出中的非 ASCII 字符转成 \uXXXX
+/// 非 ASCII 全转义：把 serde_json 输出中的非 ASCII 字符转成 \uXXXX
 /// （非 ASCII 只可能出现在字符串字面量内，逐字符替换语义等价）。
-/// Python `json.dumps`（默认参数）等价序列化：`", "` / `": "` 分隔符 +
-/// ensure_ascii（非 ASCII 转 `\uXXXX` 小写十六进制，增补平面用代理对）。
-/// 键序为 serde_json Map 序（默认字典序），与 Python 插入序不同——客户端按
-/// JSON 解析不依赖键序（docs/rust-rewrite.md §3.4）。浮点极端形式（如 1e30
+/// 序列化规则：`", "` / `": "` 分隔符 + 非 ASCII 转义（转 `\uXXXX`
+/// 小写十六进制，增补平面用代理对）。
+/// 键序为 serde_json Map 序（默认字典序），非插入序——客户端按
+/// JSON 解析不依赖键序。浮点极端形式（如 1e30
 /// 的 `1e+30`）不逐一复刻；SSE 事件载荷不含此类值。
 pub fn py_json_dumps(data: &Value) -> String {
     match data {
@@ -156,8 +156,8 @@ pub fn py_json_dumps(data: &Value) -> String {
     }
 }
 
-/// Python json.dumps 的字符串转义：短转义 + 控制字符 `\u00xx` +
-/// 非 ASCII 全量 `\uXXXX`（ensure_ascii=True）。
+/// 字符串转义：短转义 + 控制字符 `\u00xx` +
+/// 非 ASCII 全量 `\uXXXX` 转义。
 fn py_json_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -184,7 +184,7 @@ fn py_json_string(s: &str) -> String {
     out
 }
 
-/// 格式化 SSE 事件（对齐 `sse_event`）。
+/// 格式化 SSE 事件。
 /// event 类型默认取 data["type"]；输出 `event: <type>\ndata: <json>\n\n`。
 pub fn sse_event(data: &Value) -> String {
     let mut event_type: Option<&str> = None;
@@ -205,7 +205,7 @@ pub fn sse_event(data: &Value) -> String {
 // 通用小函数
 // ---------------------------------------------------------------------------
 
-/// OpenAI finish_reason → Anthropic stop_reason（对齐 `_anthropic_stop_reason`）。
+/// OpenAI finish_reason → Anthropic stop_reason。
 /// 未知值原样返回。
 pub fn anthropic_stop_reason(finish_reason: Option<&str>, has_tool_calls: bool) -> String {
     if has_tool_calls || finish_reason == Some("tool_calls") {
@@ -219,7 +219,7 @@ pub fn anthropic_stop_reason(finish_reason: Option<&str>, has_tool_calls: bool) 
     }
 }
 
-/// 将 Anthropic content blocks 转为纯文本字符串（对齐 `_extract_text`）。
+/// 将 Anthropic content blocks 转为纯文本字符串。
 ///
 /// 只做提取，丢弃的块在这里逐块告警（公共 API 拿不到角色/下标上下文，只能就块论块）。
 /// `convert_request` 走 [`extract_text_quiet`]：它掌握消息角色、下标与 tool_use_id，
@@ -305,7 +305,7 @@ fn extract_text_impl(content: &Value, warn_blocks: bool) -> String {
     }
 }
 
-/// 递归移除 cache_control 字段（对齐 `_strip_cache_control`；DashScope 不支持）。
+/// 递归移除 cache_control 字段（DashScope 不支持）。
 pub fn strip_cache_control(obj: &Value) -> Value {
     match obj {
         Value::Object(map) => {
@@ -389,7 +389,7 @@ fn text_weight(s: &str) -> f64 {
     ascii as f64 / 4.0 + wide as f64
 }
 
-/// 将 OpenAI 特有的 developer 角色规范化为 system（对齐 `normalize_roles`）。
+/// 将 OpenAI 特有的 developer 角色规范化为 system。
 /// 处理 chat messages 与 responses input 两处；返回是否发生修改。
 pub fn normalize_roles(payload: &mut Value) -> bool {
     let mut changed = false;
@@ -412,8 +412,7 @@ pub fn normalize_roles(payload: &mut Value) -> bool {
     changed
 }
 
-/// Anthropic tool_choice='any'（必须调用）→ OpenAI：单工具绑定该工具，多工具 required
-/// （对齐 `_tool_choice_any`）。
+/// Anthropic tool_choice='any'（必须调用）→ OpenAI：单工具绑定该工具，多工具 required。
 pub fn tool_choice_any(openai_tools: &Value) -> Value {
     let mut names: Vec<String> = Vec::new();
     if let Some(arr) = openai_tools.as_array() {
@@ -437,18 +436,18 @@ pub fn tool_choice_any(openai_tools: &Value) -> Value {
 // thinking 基元
 // ---------------------------------------------------------------------------
 
-/// Anthropic budget_tokens（token 预算）→ OpenAI reasoning_effort 档位（对齐 `_budget_to_effort`）。
+/// Anthropic budget_tokens（token 预算）→ OpenAI reasoning_effort 档位。
 /// ≥8192 → high，≥2048 → medium，其余 → low；非正数 / 解析失败 → None。
 pub fn budget_to_effort(budget: Option<&Value>) -> Option<&'static str> {
     let v = budget?;
     if !truthy(v) {
-        return None; // Python `budget or 0`：falsy 直接 0 → None
+        return None; // falsy 视作 0 → None
     }
     let b = match v {
         Value::Number(n) => n
             .as_i64()
             .or_else(|| n.as_f64().map(|f| f.trunc() as i64))?,
-        Value::String(s) => s.trim().parse::<i64>().ok()?, // int("12.5") 在 Python 抛异常
+        Value::String(s) => s.trim().parse::<i64>().ok()?, // 非整数形式（如 "12.5"）解析失败 → None
         Value::Bool(true) => 1,
         Value::Bool(false) => return None,
         _ => return None,
@@ -465,7 +464,7 @@ pub fn budget_to_effort(budget: Option<&Value>) -> Option<&'static str> {
     }
 }
 
-/// auto 模式下按上游 URL / 模型名推断思考参数风格（对齐 `_infer_thinking_style`）。
+/// auto 模式下按上游 URL / 模型名推断思考参数风格。
 pub fn infer_thinking_style(service: &Service) -> ThinkingMode {
     infer_thinking_style_with_model(service, "")
 }

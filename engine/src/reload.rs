@@ -13,9 +13,9 @@ use crate::state::{
     diff_services, matches_filter, service_selectable, EngineState, ReloadGuard, RunnerHandle,
 };
 
-/// 重载入口：并发去重 + 失败回滚（对齐 `_do_reload`，绝不留半加载状态）。
-/// 同一个标志位同时承担 503 语义（Python 的 `_O2A_RELOADING` 即双职）。
-/// 守卫 Drop（含 panic 展开）时自动复位，对齐 Python `finally` 语义。
+/// 重载入口：并发去重 + 失败回滚（绝不留半加载状态）。
+/// 同一个标志位同时承担 503 语义与重载并发去重（双职）。
+/// 守卫 Drop（含 panic 展开）时自动复位。
 pub async fn do_reload(state: Arc<EngineState>) {
     match do_reload_result(state).await {
         Ok(_) => {}
@@ -37,7 +37,7 @@ pub async fn do_reload_result(state: Arc<EngineState>) -> anyhow::Result<usize> 
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .len();
-    // _guard 在此 Drop：标记复位（对齐 finally）
+    // _guard 在此 Drop：标记复位
     Ok(n)
 }
 
@@ -115,7 +115,7 @@ async fn reload_services(state: &Arc<EngineState>) -> anyhow::Result<()> {
         let mut runners = state.runners.write().unwrap_or_else(|e| e.into_inner());
         for sid in &stop_ids {
             if let Some(h) = runners.remove(sid) {
-                // 异步清理：不持锁跨 await（与 Python 的同步 cleanup 等价，仅时序差异）
+                // 异步清理：不持锁跨 await（与同步清理相比仅时序差异）
                 tokio::spawn(async move { h.shutdown().await });
             }
         }

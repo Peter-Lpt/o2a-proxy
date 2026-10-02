@@ -1,5 +1,4 @@
-//! POST 代理分发主链路（对齐 Python engine.py `handle_request` 的 POST 段 +
-//! `_apply_model_policy` / `build_target` / 上游请求头）。
+//! POST 代理分发主链路（模型策略 / 目标构造 / 上游请求头）。
 //! 三条分发模式都在本模块下派发：`claude` → [`crate::claude`]、`codex` → [`crate::codex`]、
 //! `direct` → [`crate::direct`]；统计挂点是 [`StatsSink`]，上游失败模型见 [`crate::upstream`]。
 
@@ -34,7 +33,7 @@ pub struct StatsMeta {
     pub output_tokens_per_sec: Option<f64>,
 }
 
-/// 统计 meta 构造（对齐 record_stats 的 duration/first_token/速度计算；
+/// 统计 meta 构造（duration / first_token / 速度计算；
 /// 供 claude/codex/direct 三处流式泵共用）。
 pub fn stats_meta(
     req_start: std::time::Instant,
@@ -43,7 +42,7 @@ pub fn stats_meta(
 ) -> StatsMeta {
     let duration_ms = Some(req_start.elapsed().as_secs_f64() * 1000.0);
     let first_token_ms = first_chunk_ts.map(|t| (t - req_start).as_secs_f64() * 1000.0);
-    // 对齐 record_stats：有首 chunk 时间 → 输出速度 = output / 生成秒数；
+    // 有首 chunk 时间 → 输出速度 = output / 生成秒数；
     // 否则回退总耗时
     let output_tokens_per_sec = match first_chunk_ts {
         Some(t) => {
@@ -104,7 +103,7 @@ pub fn display_model(service: &Service, model: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// 上游请求构造（对齐 build_target / upstream_headers / upstream_kwargs）
+// 上游请求构造（目标 URL / 请求头 / 请求体）
 // ---------------------------------------------------------------------------
 
 // —— opencode.ai 会话归因（x-opencode-session 注入链）——
@@ -367,7 +366,7 @@ pub fn path_suffix_join(base: &str, path: &str) -> Option<String> {
     Some(format!("{base}{suffix}"))
 }
 
-/// 上游 JSON 请求头（对齐 `upstream_headers`：Content-Type + Bearer + 归因头）。
+/// 上游 JSON 请求头（Content-Type + Bearer + 归因头）。
 pub fn upstream_headers(service: &Service) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -382,7 +381,7 @@ pub fn upstream_headers(service: &Service) -> HeaderMap {
     headers
 }
 
-/// 请求元信息日志（对齐 `_payload_summary`：只记元数据，不输出对话内容）。
+/// 请求元信息日志（只记元数据，不输出对话内容）。
 pub(crate) fn payload_summary(openai_request: &Value, body_len: usize) -> String {
     let msgs = openai_request
         .get("messages")
@@ -405,7 +404,7 @@ pub(crate) fn payload_summary(openai_request: &Value, body_len: usize) -> String
 }
 
 // ---------------------------------------------------------------------------
-// 模型白名单 / 别名映射（对齐 `_apply_model_policy`）
+// 模型白名单 / 别名映射
 // ---------------------------------------------------------------------------
 
 /// 白名单与别名映射（转换/透传前施加）。返回 Some(resp) 表示直接回该响应。
@@ -428,7 +427,7 @@ pub fn apply_model_policy(service: &Service, payload: &mut Value) -> Option<Resp
         allowed.push(service.model.clone());
     }
 
-    // 别名命中（Python 先于白名单判断）
+    // 别名命中（先于白名单判断）
     if !req.is_empty() {
         if let Some((_, upstream)) = service.models_map.0.iter().find(|(k, _)| k == req) {
             if !has_whitelist || allowed.iter().any(|a| a == req) {
@@ -506,8 +505,8 @@ pub async fn dispatch_request_as(
 ) -> Response {
     let req_start = std::time::Instant::now();
 
-    // JSON 解析失败的错误风格按服务当前 mode 区分（对齐 Python：
-    // `if service.mode == "codex"` → OpenAI 风格，否则 Anthropic 风格）
+    // JSON 解析失败的错误风格按服务当前 mode 区分：
+    // codex 模式 → OpenAI 风格，否则 Anthropic 风格
     let payload: Value = match serde_json::from_slice(&body) {
         Ok(p) => p,
         Err(_) => {
@@ -533,7 +532,7 @@ pub async fn dispatch_request_as(
             )
         }
     };
-    // auto 服务：本请求用模式确定的拷贝（Python `service.with_mode(mode)`，不回写共享态）
+    // auto 服务：本请求用模式确定的拷贝（不回写共享态）
     let mut svc = if locked.client == o2a_config::ClientKind::Auto && locked.api.is_none() {
         locked.with_mode(mode)
     } else {
@@ -583,7 +582,7 @@ pub async fn dispatch_request_as(
                 claude::handle_non_stream(st, &svc, &openai_req, query, req_start).await
             }
         }
-        // codex / direct 分支（分发顺序与上游错误语义对齐 Python engine.py handle_request）
+        // codex / direct 分支（分发顺序与上游错误语义保持一致）
         DispatchMode::Codex => {
             if svc.account.openai_url.is_empty() {
                 return openai_error_response(
@@ -614,8 +613,8 @@ pub async fn dispatch_request_as(
             // api=openai-completions：Chat 整包透传（直连上游，零转换）
             if svc.api == Some(OpenaiApi::OpenaiCompletions) {
                 // developer 角色降级为 system（DeepSeek 等上游不接受 developer）；
-                // 未修改时透传原始 body 字节（对齐 Python：别名改写因此仅在该分支
-                // normalize_roles 命中或 override=false 且角色有降级时随重序列化生效）
+                // 未修改时透传原始 body 字节（因此别名改写仅在该分支 normalize_roles
+                // 命中、或 override=false 且角色有降级时，才随重序列化生效）
                 let mut p = payload;
                 let body = if normalize_roles(&mut p) {
                     serde_json::to_vec(&p).unwrap_or(body)
@@ -668,7 +667,7 @@ pub async fn dispatch_request_as(
                 body.len(),
                 req_start.elapsed().as_secs_f64(),
             );
-            // direct 透传也遵循 override_model / max_tokens 默认值契约（对齐 Python）
+            // direct 透传也遵循 override_model / max_tokens 默认值契约
             let mut p = payload;
             let mut modified = false;
             if svc.override_model

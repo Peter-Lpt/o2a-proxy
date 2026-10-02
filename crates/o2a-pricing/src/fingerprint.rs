@@ -1,7 +1,8 @@
-//! 价格目录指纹：移植自 Python `o2a/pricing/fingerprint.py`。
+//! 价格目录指纹。
 //! 指纹用于缓存失效：引擎统计读取以重算为主，指纹改变时丢弃聚合缓存。
-//! canonical JSON 语义与 Python `json.dumps(sort_keys=True, separators=(",", ":"),
-//! ensure_ascii=False)` 一致（serde_json Map 默认 BTreeMap = 键排序）。
+//! canonical JSON 语义：键排序、分隔符为 "," 与 ":"（无多余空白）、非 ASCII 原样
+//! 输出不转义（键排序、分隔符 "," 与 ":"、非 ASCII 原样不转义；
+//! serde_json Map 默认 BTreeMap = 键排序）。
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -12,7 +13,7 @@ use crate::DEFAULT_CURRENCY;
 /// 计算价格目录指纹。对归一化后的 v1/v2/v3 结构做 canonical JSON，
 /// 并叠加 provider/route 身份。返回 64 位 hex（SHA-256）。
 ///
-/// v3 rules 区间重叠时归一化失败 → Err（与 Python ValueError 冒泡一致）。
+/// v3 rules 区间重叠时归一化失败 → Err（错误沿调用链向上返回）。
 pub fn pricing_fingerprint(raw: &Value, provider_identity: &str) -> Result<String, String> {
     let normalized = if raw.is_object() {
         normalize_pricing(raw)?
@@ -21,7 +22,7 @@ pub fn pricing_fingerprint(raw: &Value, provider_identity: &str) -> Result<Strin
     };
     let meta = normalized.get("_meta").and_then(|v| v.as_object());
     let get_or = |key: &str, d: Value| -> Value {
-        // Python .get(key, default)：仅键缺失时回退；键存在为 null 则保留 null
+        // 取键语义（.get(key, default)）：仅键缺失时回退；键存在为 null 则保留 null
         match meta.and_then(|m| m.get(key)) {
             Some(v) => v.clone(),
             None => d,
@@ -73,8 +74,8 @@ fn hex_encode(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    /// fixture 指纹由 Python o2a/pricing/fingerprint.py 预先计算并固化：
-    /// 见 docs 内评审记录（双端一致性测试）。
+    /// fixture 指纹由 Python 实现预先计算并固化，作为跨实现回归基线：
+    /// 见 docs 内评审记录。
     const FIXTURE_A: &str = r#"{
         "dashscope": {"models": {"qwen-plus": {"tiers": [{"input": 0.8, "output": 2.0, "cache_hit": 0.2}]}}},
         "accounts": {"acc-1": {"models": {"qwen-plus": {"tiers": [{"input": 0.4, "output": 1.0}]}}}},
@@ -110,7 +111,7 @@ mod tests {
 
     #[test]
     fn non_dict_input_handled() {
-        // Python: normalize_pricing(raw) if isinstance(raw, dict) else {}
+        // 非对象输入按空目录处理（对象才归一化，否则用 {}）
         // → payload 各字段缺失 → null；不 panic
         let fp = pricing_fingerprint(&Value::Null, "").unwrap();
         assert_eq!(fp.len(), 64);

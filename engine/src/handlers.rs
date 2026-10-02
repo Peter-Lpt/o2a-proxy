@@ -1,5 +1,4 @@
-//! 路由与 GET 端点（对齐 Python engine.py `handle_request` 前半段 + `handle_get` +
-//! `_model_entries` / `_model_entry`）。
+//! 路由与 GET 端点（请求路由 + /models 的模型条目展开）。
 //! POST 转发统一交给 [`crate::proxy::handle_proxy`] 按分发模式派发。
 
 use std::sync::Arc;
@@ -32,7 +31,7 @@ pub fn json_response(v: &Value, status: StatusCode) -> Response {
         .into_response()
 }
 
-/// Anthropic 风格错误体（对齐 `error_response`；M3 流式/上游错误使用）。
+/// Anthropic 风格错误体（M3 流式/上游错误使用）。
 pub fn error_response(status: StatusCode, message: &str) -> Response {
     json_response(
         &json!({"type": "error", "error": {"type": "api_error", "message": message}}),
@@ -40,7 +39,7 @@ pub fn error_response(status: StatusCode, message: &str) -> Response {
     )
 }
 
-/// OpenAI 风格错误体（对齐 `openai_error_response`）。
+/// OpenAI 风格错误体。
 pub fn openai_error_response(status: StatusCode, message: &str) -> Response {
     json_response(
         &json!({"error": {"message": message, "type": "api_error"}}),
@@ -147,7 +146,7 @@ fn client_str(c: o2a_config::ClientKind) -> &'static str {
 }
 
 /// GET 端点分发。
-/// /quota 与 /pricing-meta 属 M5；未知 GET 路径回退根摘要（对齐 Python）。
+/// /quota 与 /pricing-meta 属 M5；未知 GET 路径回退根摘要。
 fn handle_get(st: &ServiceState, path: &str, query: Option<&str>) -> Response {
     let svc = st.service.read().unwrap_or_else(|e| e.into_inner());
     match path {
@@ -171,7 +170,7 @@ fn handle_get(st: &ServiceState, path: &str, query: Option<&str>) -> Response {
             )
         }
         "/stats" => {
-            // 对齐 Python：统计禁用时明确报错（不 501）
+            // 统计禁用时明确报错（不 501）
             if !o2a_stats::is_cache_stats_enabled() {
                 return json_response(&json!({"error": "cache stats is disabled"}), StatusCode::OK);
             }
@@ -185,7 +184,7 @@ fn handle_get(st: &ServiceState, path: &str, query: Option<&str>) -> Response {
             let period = qp.get("period").map(String::as_str).unwrap_or("day");
             let svc = st.service.read().unwrap_or_else(|e| e.into_inner());
             match qp.get("account") {
-                // 账号级聚合：归并该账号下所有服务的 summary（load_config 反查，对齐 Python）。
+                // 账号级聚合：归并该账号下所有服务的 summary（load_config 反查）。
                 // 另外必须带上入口服务：经聚合转发的流量记在入口名下、账号是真实转发账号，
                 // 不带入口就查不到这部分（读取端按「服务 + 账号」过滤，不会串到别的账号）。
                 Some(account_id) => {
@@ -245,7 +244,7 @@ fn handle_get(st: &ServiceState, path: &str, query: Option<&str>) -> Response {
     }
 }
 
-/// 最小查询串解析（k=v&…；值做 %XX 与 '+' 反转义，对齐 request.query 语义）。
+/// 最小查询串解析（k=v&…；值做 %XX 与 '+' 反转义）。
 pub(crate) fn query_params(query: Option<&str>) -> std::collections::BTreeMap<String, String> {
     fn decode(s: &str) -> String {
         let s = s.replace('+', " ");
@@ -282,7 +281,7 @@ pub(crate) fn query_params(query: Option<&str>) -> std::collections::BTreeMap<St
     out
 }
 
-/// 单条模型条目（对齐 `_model_entry`）：无 default 键（override=true 时列表固定一条）。
+/// 单条模型条目：无 default 键（override=true 时列表固定一条）。
 pub fn model_entry(svc: &o2a_config::Service) -> Value {
     json!({
         "id": svc.model,
@@ -294,7 +293,7 @@ pub fn model_entry(svc: &o2a_config::Service) -> Value {
     })
 }
 
-/// /v1/models 输出全集（对齐 `_model_entries` 白名单/别名矩阵）。
+/// /v1/models 输出全集（白名单/别名矩阵）。
 ///
 /// - 白名单为空 → 单条（无 default 键）
 /// - 非空 → 白名单全集 + 别名键（上游名不暴露），主模型恒在列（不在白名单且
