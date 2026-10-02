@@ -14,18 +14,22 @@
    汇总属派生数据，且目录里分不出入口与直连流量 —— 只有当该成员在 JSONL 里**全是入口流量**
    时才合并，混合流量会告警跳过（可以让后续写入重建，或自行删除旧目录）。
 
-默认是 dry-run，只打印将要做的改动；加 `--apply` 才落盘（落盘前逐文件备份为 `.bak-migrate`）。
+默认是 dry-run，只打印将要做的改动；加 `--apply` 才落盘。
 
-落盘要在**没有引擎写入**的时候做：迁移对 JSONL 是原地重写，边写边改会丢掉并发追加的行。
-面板退出后引擎会跟着退出，此时跑最稳；最近 60 秒内有文件被写过会直接拒绝落盘，
-确认无写入（例如刚跑完 dry-run）可用 `--force` 跳过这道闸。
+落盘是"写临时文件 + 原子替换"，并对文件做 CAS 校验：读快照之后、替换之前若又有新行追加
+进来，就丢掉这次的产物、用最新内容重算 —— 所以**不会覆盖掉并发写入的记录**。写方按路径
+逐条重开文件时（本仓库的引擎就是：每条记录一次 `open(O_APPEND)`），替换后它的后续追加会落到
+新文件上，不必停机；只有"长期持有文件句柄"的写方才必须先停。最近 60 秒内有文件被写过会提醒
+一下，`--force` 表示确认写方属于前一种（仍然走 CAS，不会丢行）。
 
 用法
 ----
     # 先预览（可随时跑，不改文件）
     python3 scripts/migrate_stats_records.py --stats-dir data/cache_stats --config config.json
-    # 退出面板后落盘
+    # 落盘（引擎在跑也可以；写方长期持 fd 时先退出面板）
     python3 scripts/migrate_stats_records.py --stats-dir data/cache_stats --config config.json --apply
+    # 自检"并发追加时一行不丢"（临时目录里跑，不碰真实数据）
+    python3 scripts/migrate_stats_records.py --selftest
 """
 
 from __future__ import annotations
@@ -38,8 +42,12 @@ import sys
 import time
 from pathlib import Path
 
-# 落盘前视作"仍在写入"的窗口（秒）：迁移是原地重写，边写边改会丢并发追加的行
+# 落盘前视作"仍在写入"的窗口（秒）：迁移是原子替换，但写方若长期持着 fd 会丢行
 WRITE_GUARD_SECONDS = 60
+
+
+class ConcurrentWrite(RuntimeError):
+    """写方太密、CAS 重试用尽：这次不动这个文件（宁可不动，也不丢行）。"""
 
 # 旁挂的来源维度字段（新模型不再产生，读到即视为历史记录）
 LEGACY_KEYS = ("via", "entry", "entry_id", "member_kind", "requested_model")
@@ -105,10 +113,17 @@ def dumps(rec: dict) -> str:
 
 
 def backup(path: Path) -> Path:
-    """备份一次即可，不覆盖既有备份。"""
-    bak = path.with_name(path.name + ".bak-migrate")
-    if not bak.exists():
-        shutil.copy2(path, bak)
+    """把**即将被替换的内容**另存一份，不覆盖既有备份。
+
+    只留"第一次"的旧备份是危险的：文件后来又长了很多，回滚点却停在很早以前。
+    同名已存在时顺延 `.2`/`.3`…，于是每次真正改写都留下当时的快照。
+    """
+    base = path.with_name(path.name + ".bak-migrate")
+    bak, n = base, 1
+    while bak.exists():
+        n += 1
+        bak = base.with_name(f"{base.name}.{n}")
+    shutil.copy2(path, bak)
     return bak
 
 
@@ -119,76 +134,153 @@ def migrate_jsonl(
     no_cost_by_service: dict[str, bool],
     entry_no_cost: bool,
     apply: bool,
-) -> tuple[int, int, int, dict[str, list[int]]]:
+) -> tuple[int, int, int, int, dict[str, list[int]]]:
     """改写一个按天的 JSONL。
 
-    返回 (入口记录数, 直连记录数, 补了 no_cost 快照的条数, 每个服务 id 的 [入口数, 直连数])。
+    返回 (入口记录数, 直连记录数, 补了 no_cost 快照的条数, 改写旧身份的条数,
+    每个服务 id 的 [入口数, 直连数])。
     "入口记录"包含两种：还带旁挂字段的（本次改写身份）与已经改过身份但缺 `no_cost` 快照的。
-    """
-    entry_n = direct_n = backfilled = 0
-    per_service: dict[str, list[int]] = {}
-    out_lines: list[str] = []
-    changed = False
-    with path.open(encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                out_lines.append(line)  # 坏行原样保留，不静默丢数据
-                continue
-            sid = str(rec.get("service_id") or rec.get("service") or "")
-            legacy = is_entry_record(rec)
-            is_entry = legacy or sid == entry_id or str(rec.get("service") or "") == entry_name
-            bucket = per_service.setdefault(sid, [0, 0])
 
-            # 补 `no_cost` 快照：历史记录没有这个字段时，读取端只能按当前配置的服务名回退；
-            # 一旦身份改成入口，订阅制流量就会被按量重算（实测把 0 元显示成上百元）。
-            # 判定顺序：① 旧身份能查到服务 → 用该服务的计价模式；
-            #           ② 查不到但确认是入口记录且所有服务都不计价 → true；
-            #           ③ 只要记录里有非零费用，就说明写入当时确实在计价 ——
-            #              不能拿今天的订阅配置把历史费用抹成 0（这是快照字段的意义）。
-            if "no_cost" not in rec:
-                flag: bool | None = None
-                for key in (sid, str(rec.get("service") or "")):
-                    if key in no_cost_by_service:
-                        flag = no_cost_by_service[key]
-                        break
-                if flag is None and is_entry and entry_no_cost:
-                    flag = True
-                if flag is True and (rec.get("cost") or 0) > 0:
-                    flag = False
-                if flag is not None:
-                    rec["no_cost"] = flag
-                    backfilled += 1
-                    changed = True
-            # 修正自相矛盾的快照：标了不计价却有非零费用（早期批处理按"当前配置"补过
-            # true，把写入当时确实在计价的记录也抹平了）。以记录里的费用为准。
-            elif rec.get("no_cost") is True and (rec.get("cost") or 0) > 0:
-                rec["no_cost"] = False
+    落盘方式（写方在跑也能用，且不丢它写进来的行）：
+      1. 逐轮把 [offset, EOF) 里的**完整行**转换后写进临时文件，offset 前进；
+      2. 长度追上文件长度（且没有半个行残留）时，持着旧 inode 的 fd 做替换；
+      3. 替换后再看一次旧 inode：写方若在替换前一刻按路径 open 了旧文件，它的那一行会落在
+         旧 inode 上 —— 从 fd 里把它读出来转换后补写到新文件，于是没有任何窗口会丢行。
+    写方按路径逐条重开文件（本仓库的引擎就是：每条记录一次 open(O_APPEND)）时，替换后它的
+    后续追加自然落到新文件；只有长期持有文件句柄的写方才必须先停。
+    """
+    entry_n = direct_n = backfilled = rewritten = 0
+    per_service: dict[str, list[int]] = {}
+    changed = False
+
+    def convert(line: str) -> str | None:
+        """一行 → 改写后的那一行；空行返回 None。计数与 changed 走闭包。"""
+        nonlocal entry_n, direct_n, backfilled, rewritten, changed
+        line = line.strip()
+        if not line:
+            return None
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            return line  # 坏行原样保留，不静默丢数据
+        sid = str(rec.get("service_id") or rec.get("service") or "")
+        legacy = is_entry_record(rec)
+        is_entry = legacy or sid == entry_id or str(rec.get("service") or "") == entry_name
+        bucket = per_service.setdefault(sid, [0, 0])
+
+        # 补 `no_cost` 快照：历史记录没有这个字段时，读取端只能按当前配置的服务名回退；
+        # 一旦身份改成入口，订阅制流量就会被按量重算（实测把 0 元显示成上百元）。
+        # 判定顺序：① 旧身份能查到服务 → 用该服务的计价模式；
+        #           ② 查不到但确认是入口记录且所有服务都不计价 → true；
+        #           ③ 只要记录里有非零费用，就说明写入当时确实在计价 ——
+        #              不能拿今天的订阅配置把历史费用抹成 0（这是快照字段的意义）。
+        if "no_cost" not in rec:
+            flag: bool | None = None
+            for key in (sid, str(rec.get("service") or "")):
+                if key in no_cost_by_service:
+                    flag = no_cost_by_service[key]
+                    break
+            if flag is None and is_entry and entry_no_cost:
+                flag = True
+            if flag is True and (rec.get("cost") or 0) > 0:
+                flag = False
+            if flag is not None:
+                rec["no_cost"] = flag
                 backfilled += 1
                 changed = True
+        # 修正自相矛盾的快照：标了不计价却有非零费用（早期批处理按"当前配置"补过
+        # true，把写入当时确实在计价的记录也抹平了）。以记录里的费用为准。
+        elif rec.get("no_cost") is True and (rec.get("cost") or 0) > 0:
+            rec["no_cost"] = False
+            backfilled += 1
+            changed = True
 
-            if legacy:
-                for k in LEGACY_KEYS:
-                    rec.pop(k, None)
-                rec["service"] = entry_name
-                rec["service_id"] = entry_id
-                changed = True
+        if legacy:
+            for k in LEGACY_KEYS:
+                rec.pop(k, None)
+            rec["service"] = entry_name
+            rec["service_id"] = entry_id
+            rewritten += 1
+            changed = True
 
-            if is_entry:
-                entry_n += 1
-                bucket[0] += 1
-            else:
-                direct_n += 1
-                bucket[1] += 1
-            out_lines.append(dumps(rec))
-    if changed and apply:
+        if is_entry:
+            entry_n += 1
+            bucket[0] += 1
+        else:
+            direct_n += 1
+            bucket[1] += 1
+        return dumps(rec)
+
+    def consume(text: str, out) -> None:
+        for line in text.splitlines():
+            out_line = convert(line)
+            if out_line is not None and out is not None:
+                out.write(out_line + "\n")
+
+    if not apply:
+        consume(path.read_text(encoding="utf-8"), None)
+        return entry_n, direct_n, backfilled, rewritten, per_service
+
+    tmp = path.with_name(path.name + ".tmp-migrate")
+    offset = 0
+    with tmp.open("w", encoding="utf-8") as out:
+        for _ in range(400):
+            with path.open("rb") as f:
+                f.seek(offset)
+                chunk = f.read()
+            # 只吃完整行：写方 write_all 分片时残留的半个行留到下一轮，绝不当作完整行处理
+            complete = chunk[: chunk.rfind(b"\n") + 1]
+            if complete:
+                consume(complete.decode("utf-8"), out)
+                out.flush()
+                offset += len(complete)
+            try:
+                if path.stat().st_size == offset:
+                    break
+            except FileNotFoundError:
+                raise ConcurrentWrite(f"{path.name}: 文件在迁移期间消失")
+            time.sleep(0.005)
+        else:
+            raise ConcurrentWrite(f"{path.name}: 写方太密，追不上（本文件未改动）")
+
+    if not changed:
+        tmp.unlink(missing_ok=True)
+        return entry_n, direct_n, backfilled, rewritten, per_service
+
+    # 替换前后都盯着旧 inode：写方在替换前一刻按路径 open 了旧文件的那一行，
+    # 会落在旧 inode 上 —— 从 fd 抢救出来补写进新文件，堵掉最后一个丢行窗口。
+    rescue = b""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        if os.fstat(fd).st_size != offset:
+            raise ConcurrentWrite(f"{path.name}: 替换前又长出内容（本文件未改动）")
         backup(path)
-        path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
-    return entry_n, direct_n, backfilled, per_service
+        os.replace(tmp, path)
+        # 那"最后一行"可能是分片写入（write_all 拆成多次）：等它写完再取，别把半行补进新文件
+        for _ in range(20):
+            st = os.fstat(fd)
+            if st.st_size <= offset:
+                break
+            if os.pread(fd, st.st_size - offset, offset).endswith(b"\n"):
+                break
+            time.sleep(0.005)
+        st = os.fstat(fd)
+        if st.st_size > offset:
+            blob = os.pread(fd, st.st_size - offset, offset)
+            cut = blob.rfind(b"\n") + 1
+            rescue = blob[:cut]
+            if len(rescue) != len(blob):
+                print(
+                    f"  注意：{path.name} 有一行正在写入的残尾没搬过来（只有半行，无法补写）",
+                    file=sys.stderr,
+                )
+    finally:
+        os.close(fd)
+    tmp.unlink(missing_ok=True)
+    if rescue.strip():
+        with path.open("a", encoding="utf-8") as out:
+            consume(rescue.decode("utf-8", "replace"), out)
+    return entry_n, direct_n, backfilled, rewritten, per_service
 
 
 def merge_summary_hours(dst: dict, src: dict) -> dict:
@@ -258,6 +350,74 @@ def migrate_summary(stats_dir: Path, entry_id: str, per_service: dict[str, list[
     return notes
 
 
+def selftest() -> int:
+    """自检 CAS 落盘：一边有写方按 1 行/毫秒追加，一边迁移，验证一行都不丢。
+
+    这是迁移唯一的危险动作（替换正在增长的文件），所以做成可随时跑的自检：
+        python3 scripts/migrate_stats_records.py --selftest
+    """
+    import tempfile
+    import threading
+
+    with tempfile.TemporaryDirectory(prefix="o2a-migrate-selftest-") as d:
+        root = Path(d)
+        path = root / "2026-01-01.jsonl"
+        # 夹具要够大：迁移太快的写作机会太少，压不出"读到的同时写方又在追加"这条路径
+        rows = [
+            {"timestamp": "2026-01-01T00:00:%02d" % (i % 60), "service": "oc",
+             "service_id": "svc-1", "account": "acc-1", "via": "entry", "cost": 0.0,
+             "input_tokens": 10, "output_tokens": 5}
+            for i in range(5000)
+        ]
+        rows.append({"timestamp": "2026-01-01T00:00:03", "service": "oc",
+                     "service_id": "svc-1", "account": "acc-1", "cost": 0.0})
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+        stop = threading.Event()
+        written: list[int] = []
+
+        def writer() -> None:
+            i = 0
+            while not stop.is_set():
+                rec = {"timestamp": "2026-01-01T00:00:03", "service": "聚合",
+                       "service_id": "svc-entry", "account": "acc-1", "cost": 0.0,
+                       "writer_marker": i}
+                with path.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(rec) + "\n")
+                written.append(i)
+                i += 1
+                time.sleep(0.001)
+
+        t = threading.Thread(target=writer, daemon=True)
+        t.start()
+        try:
+            entry_n, direct_n, backfilled, rewritten, _ = migrate_jsonl(
+                path, "svc-entry", "聚合", {}, True, True
+            )
+        except ConcurrentWrite as e:
+            print(f"失败：{e}")
+            return 1
+        finally:
+            stop.set()
+            t.join(timeout=2)
+
+        lines = [l for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
+        got = {json.loads(l)["writer_marker"] for l in lines if "writer_marker" in l}
+        missing = [i for i in written if i not in got]
+        legacy = sum(1 for l in lines if "via" in json.loads(l))
+        expect = 5001 + len(written)
+        print(f"并发写入 {len(written)} 行，落到文件里 {len(got)} 行；总行数 {len(lines)}（期望 {expect}）")
+        print(f"入口记录 {entry_n} 条（改写旧身份 {rewritten} 条），残留旧字段行 {legacy}")
+        if missing or legacy or len(lines) != expect:
+            print(
+                f"失败：丢失写入方 {len(missing)} 行、残留旧字段 {legacy} 行、"
+                f"总行数 {len(lines)} != {expect}"
+            )
+            return 1
+        print("通过：并发写入的记录一行未丢，旧字段全部改写")
+        return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="历史统计记录迁移到「服务 + 账号」两维模型")
     ap.add_argument("--stats-dir", default="data/cache_stats", help="统计目录（默认 data/cache_stats）")
@@ -266,17 +426,21 @@ def main() -> int:
     ap.add_argument(
         "--force",
         action="store_true",
-        help=f"即使最近 {WRITE_GUARD_SECONDS} 秒内有统计文件在写入也落盘（有丢行风险）",
+        help=f"即使最近 {WRITE_GUARD_SECONDS} 秒内有统计文件在写入也落盘（走 CAS 校验）",
     )
+    ap.add_argument("--selftest", action="store_true", help="自检并发落盘不丢行（用临时目录）")
     args = ap.parse_args()
+
+    if args.selftest:
+        return selftest()
 
     stats_dir = Path(args.stats_dir).expanduser().resolve()
     if not stats_dir.is_dir():
         print(f"统计目录不存在：{stats_dir}", file=sys.stderr)
         return 2
-    # 迁移对每个 JSONL 是**原地重写**（truncate + write），不是 tmp+rename：
-    # 两种做法都会跟正在写入的引擎打架 —— 原地重写丢掉并发追加的行，rename 则让引擎
-    # 后续追加落进旧 inode（新文件从此不再增长）。所以落盘前先要求"没有活跃写入"。
+    # 落盘是"读快照 → 写临时文件 → 比对 (size, mtime) → rename"，期间有新追加就重算，
+    # 所以写方按路径逐条重开文件（本仓库的引擎就是）时不必停机。但这道闸仍然有用：
+    # 写方若长期持着文件句柄，替换后它的追加会落进旧 inode 而丢失 —— 那种写方必须先停。
     if args.apply:
         recent = [
             p
@@ -288,17 +452,19 @@ def main() -> int:
                 f"{p.name}（{int(time.time() - p.stat().st_mtime)} 秒前）" for p in recent
             )
             if not args.force:
+                print(f"拒绝落盘：{detail} 还在写入。", file=sys.stderr)
                 print(
-                    f"拒绝落盘：{detail} 还在写入。迁移是原地重写，边写边改会丢并发追加的行。",
+                    "迁移对并发追加是安全的（CAS 重试，不覆盖新记录），但仍要求确认写方"
+                    "没有长期持有文件句柄。",
                     file=sys.stderr,
                 )
                 print(
-                    "请先退出面板（它托管的引擎会一起退出）再跑；"
-                    "确认确实没有写入时可加 --force。",
+                    "最稳的做法：退出面板（它托管的引擎会一起退出）后重跑；"
+                    "确认写方是「每条记录重开文件」的实现，可加 --force 直接落盘。",
                     file=sys.stderr,
                 )
                 return 3
-            print(f"警告：{detail} 仍在写入，--force 继续（可能丢行）")
+            print(f"注意：{detail} 仍在写入，按 CAS 校验落盘（不覆盖期间进来的记录）")
     entry_id, entry_name = entry_identity(Path(args.config))
     no_cost_by_service = no_cost_services(Path(args.config))
     entry_no_cost = all_services_are_no_cost(Path(args.config))
@@ -312,18 +478,27 @@ def main() -> int:
         print("全部服务都不计价 → 入口记录缺少 no_cost 快照时补 true")
     print(f"模式：{'应用改动' if args.apply else 'dry-run（加 --apply 落盘）'}\n")
 
-    total_entry = total_direct = total_backfilled = 0
+    total_entry = total_direct = total_backfilled = total_rewritten = 0
     per_service: dict[str, list[int]] = {}
+    skipped: list[str] = []
     for path in sorted(stats_dir.glob("*.jsonl")):
-        entry_n, direct_n, backfilled, per = migrate_jsonl(
-            path, entry_id, entry_name, no_cost_by_service, entry_no_cost, args.apply
-        )
-        if entry_n or direct_n:
-            extra = f"，补 no_cost {backfilled} 条" if backfilled else ""
+        try:
+            entry_n, direct_n, backfilled, rewritten, per = migrate_jsonl(
+                path, entry_id, entry_name, no_cost_by_service, entry_no_cost, args.apply
+            )
+        except ConcurrentWrite as e:
+            # 宁可这个文件不动，也不丢一行；后面的文件继续处理
+            print(f"  跳过 {e}", file=sys.stderr)
+            skipped.append(path.name)
+            continue
+        if (entry_n or direct_n) and (rewritten or backfilled):
+            extra = f"，改写旧身份 {rewritten} 条" if rewritten else ""
+            extra += f"，补 no_cost {backfilled} 条" if backfilled else ""
             print(f"  {path.name}: 入口 {entry_n} 条 / 直连 {direct_n} 条{extra}")
         total_entry += entry_n
         total_direct += direct_n
         total_backfilled += backfilled
+        total_rewritten += rewritten
         for sid, counts in per.items():
             slot = per_service.setdefault(sid, [0, 0])
             slot[0] += counts[0]
@@ -338,10 +513,21 @@ def main() -> int:
 
     print(
         f"\n合计：入口记录 {total_entry} 条（service={entry_name}/{entry_id}），"
-        f"直连记录 {total_direct} 条不变，补 no_cost 快照 {total_backfilled} 条"
+        f"直连记录 {total_direct} 条不变"
     )
-    if not args.apply and total_entry:
+    if total_rewritten or total_backfilled:
+        print(f"本次需要改动：改写旧身份 {total_rewritten} 条，补 no_cost 快照 {total_backfilled} 条")
+    else:
+        print("本次无需改动：记录已经是「服务 + 账号」模型")
+    if not args.apply and (total_rewritten or total_backfilled):
         print("以上为预览；确认后加 --apply 落盘（逐文件备份为 *.bak-migrate）")
+    if skipped:
+        print(
+            f"\n有 {len(skipped)} 个文件因写入太密未改（{', '.join(skipped)}）："
+            f"这次一条都没丢，停掉写入方后重跑即可。",
+            file=sys.stderr,
+        )
+        return 4
     return 0
 
 

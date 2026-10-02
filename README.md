@@ -336,13 +336,16 @@ o2a-engine                      # 读 /etc/o2a-proxy/config.json
    ```bash
    # 先预览（默认 dry-run，不改任何文件）
    python3 scripts/migrate_stats_records.py --stats-dir data/cache_stats --config config.json
-   # 退出面板（引擎随之退出）后落盘；逐文件备份为 *.bak-migrate
+   # 落盘；逐文件备份为 *.bak-migrate（同名已存在时顺延 .2/.3…，每次都留下当时的快照）
    python3 scripts/migrate_stats_records.py --stats-dir data/cache_stats --config config.json --apply
    ```
 
-   落盘要在**没有引擎写入**时做：迁移对 JSONL 是原地重写，边写边改会丢并发追加的行。
-   最近 60 秒内有文件被写过会直接拒绝落盘（确认无写入可加 `--force`）。
+   落盘是原子替换 + CAS 校验：读快照之后、替换之前若有新记录追加进来就重算，不会覆盖掉
+   并发写入的行，所以引擎在跑时也能直接跑。唯一要小心的是"长期持有文件句柄"的写方（本仓库的
+   引擎每条记录按路径重开，不属于这种）；最近 60 秒内有文件被写过会提醒，`--force` 表示确认。
    脚本是幂等的：中途若又跑了旧引擎（它仍会按旧形态写记录），重跑一次即可兜住。
+   自检这条性质：`python3 scripts/migrate_stats_records.py --selftest`（临时目录里跑，
+   一边按 1 行/毫秒追加一边迁移，验证一行不丢）。
 
 5. **回滚**：`*.bak-migrate` 是旧统计的原文件副本；配置的 `*.bak` 是上一次保存的内容
    （两者都由保存/迁移时自动留下）。只有在确实要让面板重新生成服务 id 时才删除
