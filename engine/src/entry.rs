@@ -2264,6 +2264,22 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Respons
             )
         }
     };
+    // 遗留的文本补全端点（`/v1/completions` 带 `prompt`）：入口不做 prompt→messages 转换，
+    // 此前会被当成 Chat 请求、原样把 `prompt` 打到上游的 /chat/completions（真上游多半 400，
+    // 有些还会回一个 Chat 形状的 200，客户端按 text_completion 解析就错了）。这里如实拒绝，
+    // 并告诉客户端该用哪个端点 —— 宁可报清楚，也不要静默转发错形状。
+    if payload.get("prompt").is_some() && payload.get("messages").is_none() {
+        tracing::warn!(
+            "[ENTRY] 遗留文本补全请求 POST '{path}'（body 带 prompt、无 messages）：不支持，返回 404"
+        );
+        return entry_error(err(
+            StatusCode::NOT_FOUND,
+            format!(
+                "legacy text completion on '{path}' is not supported by the unified entry; \
+use /v1/chat/completions (or /v1/messages)"
+            ),
+        ));
+    }
     let model = payload
         .get("model")
         .and_then(Value::as_str)

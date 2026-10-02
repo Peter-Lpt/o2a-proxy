@@ -1251,3 +1251,53 @@ fn account_pricing_mode_subscription_zeroes_cost_end_to_end() {
         "读侧重放也要尊重快照: {st}"
     );
 }
+
+/// 遗留的文本补全端点要如实拒绝，而不是静默换成 Chat 转发。
+///
+/// `/v1/completions` 带 `prompt`（无 `messages`）时，入口不做 prompt→messages 转换：
+/// 此前会被当成 Chat 请求、原样把 `prompt` 打到上游的 `/chat/completions`
+/// （真上游多半 400，有的还会回一个 Chat 形状的 200，客户端按 text_completion 解析就是错的）。
+#[test]
+fn legacy_text_completion_is_rejected_not_misforwarded() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mock = rt.block_on(spawn_mock(&["m1"]));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let port = free_port();
+    write_config(
+        &dir,
+        port,
+        vec![account(&mock.base, json!({}))],
+        vec![service("svc-1", free_port(), &["m1"])],
+        json!({}),
+    );
+    let engine = spawn_engine(&dir, port);
+
+    // 路径是遗留端点、body 是 prompt 式
+    let (code, body) = http_post(
+        &rt,
+        &format!("{}/v1/completions", engine.base()),
+        &engine.token,
+        &json!({"model": "m1", "prompt": "hi", "max_tokens": 8}),
+    );
+    assert_eq!(code, 404, "遗留文本补全应如实 404: {body}");
+    assert!(
+        body.to_string().contains("/v1/chat/completions"),
+        "错误信息要指出该用哪个端点: {body}"
+    );
+    assert_eq!(
+        mock.hits.lock().unwrap().len(),
+        0,
+        "不应把 prompt 转发给上游"
+    );
+
+    // 对照：同一路径但 body 是 chat 形状（messages）时照常服务（自定义路径按 body 形状兼容）
+    let (code, _) = http_post(
+        &rt,
+        &format!("{}/v1/completions", engine.base()),
+        &engine.token,
+        &json!({"model": "m1", "messages": [{"role": "user", "content": "hi"}]}),
+    );
+    assert_eq!(code, 200, "带 messages 的自定义路径仍按形状兼容转发");
+    assert_eq!(mock.hits.lock().unwrap().len(), 1);
+}
