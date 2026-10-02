@@ -336,10 +336,12 @@ o2a-engine                      # 读 /etc/o2a-proxy/config.json
    ```bash
    # 先预览（默认 dry-run，不改任何文件）
    python3 scripts/migrate_stats_records.py --stats-dir data/cache_stats --config config.json
-   # 确认条数无误后落盘；逐文件备份为 *.bak-migrate
+   # 退出面板（引擎随之退出）后落盘；逐文件备份为 *.bak-migrate
    python3 scripts/migrate_stats_records.py --stats-dir data/cache_stats --config config.json --apply
    ```
 
+   落盘要在**没有引擎写入**时做：迁移对 JSONL 是原地重写，边写边改会丢并发追加的行。
+   最近 60 秒内有文件被写过会直接拒绝落盘（确认无写入可加 `--force`）。
    脚本是幂等的：中途若又跑了旧引擎（它仍会按旧形态写记录），重跑一次即可兜住。
 
 5. **回滚**：`*.bak-migrate` 是旧统计的原文件副本；配置的 `*.bak` 是上一次保存的内容

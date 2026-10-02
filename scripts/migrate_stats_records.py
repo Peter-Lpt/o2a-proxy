@@ -16,9 +16,15 @@
 
 默认是 dry-run，只打印将要做的改动；加 `--apply` 才落盘（落盘前逐文件备份为 `.bak-migrate`）。
 
+落盘要在**没有引擎写入**的时候做：迁移对 JSONL 是原地重写，边写边改会丢掉并发追加的行。
+面板退出后引擎会跟着退出，此时跑最稳；最近 60 秒内有文件被写过会直接拒绝落盘，
+确认无写入（例如刚跑完 dry-run）可用 `--force` 跳过这道闸。
+
 用法
 ----
+    # 先预览（可随时跑，不改文件）
     python3 scripts/migrate_stats_records.py --stats-dir data/cache_stats --config config.json
+    # 退出面板后落盘
     python3 scripts/migrate_stats_records.py --stats-dir data/cache_stats --config config.json --apply
 """
 
@@ -29,7 +35,11 @@ import json
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
+
+# 落盘前视作"仍在写入"的窗口（秒）：迁移是原地重写，边写边改会丢并发追加的行
+WRITE_GUARD_SECONDS = 60
 
 # 旁挂的来源维度字段（新模型不再产生，读到即视为历史记录）
 LEGACY_KEYS = ("via", "entry", "entry_id", "member_kind", "requested_model")
@@ -253,12 +263,42 @@ def main() -> int:
     ap.add_argument("--stats-dir", default="data/cache_stats", help="统计目录（默认 data/cache_stats）")
     ap.add_argument("--config", default="config.json", help="用于解析入口身份的 config.json")
     ap.add_argument("--apply", action="store_true", help="真正落盘（默认只打印将要做的改动）")
+    ap.add_argument(
+        "--force",
+        action="store_true",
+        help=f"即使最近 {WRITE_GUARD_SECONDS} 秒内有统计文件在写入也落盘（有丢行风险）",
+    )
     args = ap.parse_args()
 
     stats_dir = Path(args.stats_dir).expanduser().resolve()
     if not stats_dir.is_dir():
         print(f"统计目录不存在：{stats_dir}", file=sys.stderr)
         return 2
+    # 迁移对每个 JSONL 是**原地重写**（truncate + write），不是 tmp+rename：
+    # 两种做法都会跟正在写入的引擎打架 —— 原地重写丢掉并发追加的行，rename 则让引擎
+    # 后续追加落进旧 inode（新文件从此不再增长）。所以落盘前先要求"没有活跃写入"。
+    if args.apply:
+        recent = [
+            p
+            for p in sorted(stats_dir.glob("*.jsonl"))
+            if time.time() - p.stat().st_mtime < WRITE_GUARD_SECONDS
+        ]
+        if recent:
+            detail = "、".join(
+                f"{p.name}（{int(time.time() - p.stat().st_mtime)} 秒前）" for p in recent
+            )
+            if not args.force:
+                print(
+                    f"拒绝落盘：{detail} 还在写入。迁移是原地重写，边写边改会丢并发追加的行。",
+                    file=sys.stderr,
+                )
+                print(
+                    "请先退出面板（它托管的引擎会一起退出）再跑；"
+                    "确认确实没有写入时可加 --force。",
+                    file=sys.stderr,
+                )
+                return 3
+            print(f"警告：{detail} 仍在写入，--force 继续（可能丢行）")
     entry_id, entry_name = entry_identity(Path(args.config))
     no_cost_by_service = no_cost_services(Path(args.config))
     entry_no_cost = all_services_are_no_cost(Path(args.config))
