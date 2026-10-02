@@ -6,24 +6,14 @@
 #   BIN=<引擎路径>（默认 target/debug/o2a-engine）；KEEP_TMP=1 保留临时目录。
 # 端口：19030（改前入口）/ 19031（改后入口）/ 19032（服务）。
 set -u
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-cd "$ROOT"
-BIN="${BIN:-target/debug/o2a-engine}"
-TMP=$(mktemp -d /tmp/o2a-entry-port.XXXXXX)
-
-KEEP_TMP="${KEEP_TMP:-0}"
-cleanup() {
-  jobs -p 2>/dev/null | while read -r p; do kill "$p" 2>/dev/null; done
-  [ "$KEEP_TMP" = "1" ] || rm -rf "$TMP"
-}
-trap cleanup EXIT
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+e2e_init entry-port
 
 OLD=19030
 NEW=19031
-echo "TMP=$TMP"
 
 mkcfg() { # $1 = entry port
-  cat > "$TMP/config.json" <<JSON
+  cat > "$E2E_TMP/config.json" <<JSON
 {
   "auth_token": "tok-port",
   "cache_stats_enabled": false,
@@ -37,23 +27,24 @@ mkcfg() { # $1 = entry port
   ]
 }
 JSON
-  echo '{}' > "$TMP/auth.json"
+  echo '{}' > "$E2E_TMP/auth.json"
 }
-wait_port() { for _ in $(seq 1 50); do nc -z 127.0.0.1 "$1" 2>/dev/null && return 0; sleep 0.2; done; return 1; }
+
 status_of() { curl -s -m 3 -H "Authorization: Bearer tok-port" "http://127.0.0.1:$1/status"; }
 
 mkcfg $OLD
-"$BIN" --service svc-entry --config "$TMP/config.json" --auth "$TMP/auth.json" > "$TMP/engine.log" 2>&1 &
+"$E2E_BIN" --service svc-entry --config "$E2E_TMP/config.json" --auth "$E2E_TMP/auth.json" > "$E2E_TMP/engine.log" 2>&1 &
 E=$!
-wait_port $OLD && echo "初始监听 $OLD ✔" || echo "初始监听 $OLD ✗"
+wait_port 127.0.0.1 $OLD && ok "初始监听 $OLD" || bad "初始监听 $OLD 未生效"
 echo "status($OLD): $(status_of $OLD)"
 
 echo "== 改配置端口 $OLD → $NEW 后 POST /_reload =="
 mkcfg $NEW
 echo "reload 响应: $(curl -s -m 20 -X POST -H 'Authorization: Bearer tok-port' http://127.0.0.1:$OLD/_reload)"
 sleep 1
-if nc -z 127.0.0.1 $NEW 2>/dev/null; then echo "新端口 $NEW 已监听 ✔"; else echo "新端口 $NEW 未监听 ✗"; fi
-if nc -z 127.0.0.1 $OLD 2>/dev/null; then echo "旧端口 $OLD 仍监听 ✗"; else echo "旧端口 $OLD 已释放 ✔"; fi
+if nc -z 127.0.0.1 $NEW 2>/dev/null; then ok "新端口 $NEW 已监听"; else bad "新端口 $NEW 未监听"; fi
+if nc -z 127.0.0.1 $OLD 2>/dev/null; then bad "旧端口 $OLD 仍监听"; else ok "旧端口 $OLD 已释放"; fi
 echo "status($NEW): $(status_of $NEW)"
 kill $E 2>/dev/null
-echo "TMP=$TMP"
+echo "TMP=${E2E_TMP}"
+e2e_finish

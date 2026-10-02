@@ -7,14 +7,17 @@
 #   REHEARSAL=1 bash scripts/e2e/run-all.sh         # 末尾再跑一次升级彩排（需要 release 引擎）
 #   BIN=target/release/o2a-engine bash scripts/e2e/run-all.sh
 #
-# 判定：脚本自身退出码 + 输出里是否出现「✗」。通过与否逐条汇总，末尾给出总账。
+# 判定（统一契约，不认识别的信号）：脚本退出码为 0 **且** 日志里有
+# `RESULT pass=N fail=M` 且 fail=0。脚本半路崩掉、没走到 e2e_finish 时缺 RESULT 行，算 FAIL。
+# 计数直接从 RESULT 行解析，不再 grep 输出里的 ✗（彩排汇总行过去恒含 ✗ 字符，正是旧判定的坑）。
 # 端口：各脚本固定使用 19xxx 段（19010/19011/19030-19032/19099/19120/19121/19140-19142），
 # 与常驻的 11010/11011 不冲突；这些端口被别的程序占着会误判。
 set -uo pipefail
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-cd "$ROOT"
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+cd "$E2E_ROOT"
 BIN="${BIN:-target/debug/o2a-engine}"
 LOG_DIR="${LOG_DIR:-$(mktemp -d /tmp/o2a-e2e.XXXXXX)}"
+mkdir -p "$LOG_DIR"
 
 if [ ! -x "$BIN" ]; then
   echo "找不到引擎可执行文件：$BIN"
@@ -24,14 +27,17 @@ if [ ! -x "$BIN" ]; then
 fi
 
 scripts=(
-  entry-service-smoke.sh
-  entry-record-shape.sh
-  entry-reload-port.sh
-  engine-signal.sh
-  unknown-path.sh
-  account-params.sh
-  engine-watchdog.sh
+  scripts/e2e/entry-service-smoke.sh
+  scripts/e2e/entry-record-shape.sh
+  scripts/e2e/entry-reload-port.sh
+  scripts/e2e/engine-signal.sh
+  scripts/e2e/unknown-path.sh
+  scripts/e2e/account-params.sh
+  scripts/e2e/engine-watchdog.sh
 )
+if [ "${REHEARSAL:-0}" = "1" ]; then
+  scripts+=(scripts/upgrade-rehearsal.sh)
+fi
 
 echo "引擎  : $BIN"
 echo "日志  : $LOG_DIR"
@@ -40,45 +46,31 @@ echo
 pass=0
 failed=()
 for s in "${scripts[@]}"; do
-  name="${s%.sh}"
+  name="${s##*/}"; name="${name%.sh}"
   printf '▶ %-22s ' "$name"
   start=$(date +%s)
-  BIN="$BIN" bash "scripts/e2e/$s" > "$LOG_DIR/$name.log" 2>&1
+  BIN="$BIN" bash "$s" > "$LOG_DIR/$name.log" 2>&1
   rc=$?
-  bad=$(grep -c '✗' "$LOG_DIR/$name.log" 2>/dev/null || true)
-  [ -n "$bad" ] || bad=0
   dur=$(( $(date +%s) - start ))
-  if [ "$rc" -eq 0 ] && [ "$bad" -eq 0 ]; then
-    printf 'PASS  (%ss)\n' "$dur"
-    pass=$((pass+1))
+  # 唯一判据：RESULT 行 + 退出码。缺 RESULT 行 = 没跑到 e2e_finish。
+  res="$(grep -m1 -E '^RESULT pass=[0-9]+ fail=[0-9]+$' "$LOG_DIR/$name.log" 2>/dev/null || true)"
+  n_pass=""; n_fail=""
+  if [ -n "$res" ]; then
+    n_pass="${res#RESULT pass=}"; n_pass="${n_pass%% fail=*}"
+    n_fail="${res##*fail=}"
+  fi
+  if [ "$rc" -eq 0 ] && [ -n "$res" ] && [ "$n_fail" = "0" ]; then
+    printf 'PASS  (%ss, %s/%s)\n' "$dur" "$n_pass" "$((n_pass + n_fail))"
+    pass=$((pass + 1))
   else
-    printf 'FAIL  (%ss, exit=%s, 异常标记 %s 处)\n       → %s\n' "$dur" "$rc" "$bad" "$LOG_DIR/$name.log"
+    if [ -z "$res" ]; then why="无 RESULT 行"; else why="fail=${n_fail}"; fi
+    printf 'FAIL  (%ss, exit=%s, %s)\n       → %s\n' "$dur" "$rc" "$why" "$LOG_DIR/$name.log"
     failed+=("$name")
   fi
 done
 
-if [ "${REHEARSAL:-0}" = "1" ]; then
-  printf '▶ %-22s ' "upgrade-rehearsal"
-  start=$(date +%s)
-  bash scripts/upgrade-rehearsal.sh > "$LOG_DIR/upgrade-rehearsal.log" 2>&1
-  rc=$?
-  dur=$(( $(date +%s) - start ))
-  if [ "$rc" -eq 0 ]; then
-    # 彩排的汇总行是「✔ N 项通过 / ✗ M 项失败」，数字与 `/` 之间隔着中文，
-    # 用 `[0-9]*/[0-9]*` 去匹配只会捞到那个孤立的 `/`。这里按中文标记各取一次。
-    ok_n="$(grep -o '✔ [0-9][0-9]* 项通过' "$LOG_DIR/upgrade-rehearsal.log" | tail -1 | grep -o '[0-9][0-9]*')"
-    bad_n="$(grep -o '✗ [0-9][0-9]* 项失败' "$LOG_DIR/upgrade-rehearsal.log" | tail -1 | grep -o '[0-9][0-9]*')"
-    printf 'PASS  (%ss, %s/%s)\n' "$dur" "${ok_n:-?}" "$(( ${ok_n:-0} + ${bad_n:-0} ))"
-    pass=$((pass+1))
-  else
-    printf 'FAIL  (%ss, exit=%s)\n       → %s\n' "$dur" "$rc" "$LOG_DIR/upgrade-rehearsal.log"
-    failed+=("upgrade-rehearsal")
-  fi
-fi
-
 echo
-total=$(( ${#scripts[@]} + (${REHEARSAL:-0} == 1 ? 1 : 0) ))
-echo "总账：通过 $pass / 共 $total"
+echo "总账：通过 $pass / 共 ${#scripts[@]}"
 if [ "${#failed[@]}" -gt 0 ]; then
   echo "未通过：${failed[*]}"
   echo "（日志目录：${LOG_DIR}；删掉它即可，不影响仓库）"

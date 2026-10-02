@@ -11,30 +11,21 @@
 #   BIN=<引擎路径>（默认 target/debug/o2a-engine）；KEEP_TMP=1 保留临时目录。
 # 端口：动态取空闲端口；两轮各约 10s。
 set -uo pipefail
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-cd "$ROOT"
-BIN="${BIN:-target/debug/o2a-engine}"
-ENGINE="${1:-$BIN}"
-TMP="$(mktemp -d /tmp/o2a-wd.XXXXXX)"
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+e2e_init wd
 
-KEEP_TMP="${KEEP_TMP:-0}"
-cleanup() {
-  jobs -p 2>/dev/null | while read -r p; do kill "$p" 2>/dev/null; done
-  [ "$KEEP_TMP" = "1" ] || rm -rf "$TMP"
-}
-trap cleanup EXIT
-
-PORT="$(python3 -c "import socket;s=socket.socket();s.bind(('127.0.0.1',0));print(s.getsockname()[1]);s.close()")"
-cat > "$TMP/config.json" <<JSON
+ENGINE="${1:-$E2E_BIN}"
+PORT="$(free_port)"
+cat > "$E2E_TMP/config.json" <<JSON
 {"auth_token":"t","cache_stats_enabled":false,
  "accounts":[{"id":"acc-1","name":"a1","api_key":"k","openai_url":"http://127.0.0.1:1/v1"}],
  "services":[{"id":"svc-1","comment":"s1","account":"acc-1","listen_address":$PORT,"model":"m1","enabled":true,"autostart":true}]}
 JSON
-echo '{}' > "$TMP/auth.json"
+echo '{}' > "$E2E_TMP/auth.json"
 
 # 扮演桌面端：自己是父进程，起引擎后一直活着（wait），直到被外部杀掉。
 #   $1 = pid/日志文件前缀   $2 = self（传 --parent <本进程 pid>）/ snapshot（不传）
-cat > "$TMP/wrapper.sh" <<'SH'
+cat > "$E2E_TMP/wrapper.sh" <<'SH'
 #!/bin/sh
 prefix="$1"; mode="$2"
 echo $$ > "$prefix.wrapper.pid"
@@ -58,40 +49,42 @@ alive() {
 
 run_case() { # $1=标签 $2=self|snapshot
   local tag="$1" mode="$2"
-  rm -f "$TMP/$tag.pid" "$TMP/$tag.wrapper.pid" "$TMP/$tag.log"
-  ENGINE="$ENGINE" CONFIG="$TMP/config.json" AUTH="$TMP/auth.json" \
-    sh "$TMP/wrapper.sh" "$TMP/$tag" "$mode" &
+  rm -f "$E2E_TMP/$tag.pid" "$E2E_TMP/$tag.wrapper.pid" "$E2E_TMP/$tag.log"
+  ENGINE="$ENGINE" CONFIG="$E2E_TMP/config.json" AUTH="$E2E_TMP/auth.json" \
+    sh "$E2E_TMP/wrapper.sh" "$E2E_TMP/$tag" "$mode" &
   local wpid=$!
-  for _ in $(seq 1 50); do [ -s "$TMP/$tag.pid" ] && break; sleep 0.2; done
-  local pid; pid="$(cat "$TMP/$tag.pid" 2>/dev/null)"
+  local _i
+  for _i in $(seq 1 50); do [ -s "$E2E_TMP/$tag.pid" ] && break; sleep 0.2; done
+  local pid; pid="$(cat "$E2E_TMP/$tag.pid" 2>/dev/null)"
   echo "  [$tag] 父进程(扮演桌面端) pid=${wpid}，引擎 pid=$pid"
 
   sleep 2.5
   if alive "$pid"; then
-    echo "    ✔ 父进程存活时引擎在跑"
+    ok "[$tag] 父进程存活时引擎在跑"
   else
-    echo "    ✗ 父进程还活着，引擎就没了（见 $TMP/$tag.log）"
+    bad "[$tag] 父进程还活着，引擎就没了（见 $E2E_TMP/$tag.log）"
   fi
 
   local t0; t0=$(date +%s)
   kill "$wpid" 2>/dev/null
   wait "$wpid" 2>/dev/null # 回收 wrapper，避免 bash 打印 "Terminated" 作业通知
   local gone=0
-  for _ in $(seq 1 60); do
+  for _i in $(seq 1 60); do
     alive "$pid" || { gone=1; break; }
     sleep 0.25
   done
   if [ "$gone" = 1 ]; then
-    echo "    ✔ 父进程退出后引擎跟随退出（${tag} 用时 $(($(date +%s) - t0))s）"
+    ok "[$tag] 父进程退出后引擎跟随退出（用时 $(($(date +%s) - t0))s）"
   else
-    echo "    ✗ 父进程已退出但引擎仍在（孤儿进程）"
+    bad "[$tag] 父进程已退出但引擎仍在（孤儿进程）"
     kill -9 "$pid" 2>/dev/null
   fi
-  grep -q "检测到父进程已退出" "$TMP/$tag.log" 2>/dev/null \
-    && echo "    ✔ 日志有跟随退出记录" \
-    || echo "    ✗ 日志缺跟随退出记录"
+  grep -q "检测到父进程已退出" "$E2E_TMP/$tag.log" 2>/dev/null \
+    && ok "[$tag] 日志有跟随退出记录" \
+    || bad "[$tag] 日志缺跟随退出记录"
 }
 
 run_case A self
 run_case B snapshot
-echo "（临时目录 ${TMP}）"
+echo "（临时目录 ${E2E_TMP}）"
+e2e_finish
