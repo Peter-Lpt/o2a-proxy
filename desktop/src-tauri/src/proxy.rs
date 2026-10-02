@@ -93,7 +93,9 @@ fn is_service_enabled(svc: &serde_json::Value) -> bool {
     o2a_config::parse_service_enabled(svc.get("enabled"))
 }
 
-fn is_alive(child: &mut std::process::Child) -> bool {
+/// 子进程是否还在跑：`try_wait` 顺带回收已退出的子进程，因此僵尸不会被当成"运行中"
+/// （只判 pid 存在会误报）。桌面端各处判定运行态都走这一处，别再内联 `try_wait`。
+pub(crate) fn is_alive(child: &mut std::process::Child) -> bool {
     child.try_wait().ok().flatten().is_none()
 }
 

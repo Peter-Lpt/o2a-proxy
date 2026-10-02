@@ -179,22 +179,14 @@ fn load_pricing(stats_dir: &Path) -> Value {
 }
 
 /// 读取 config.json 的 accounts，构建账号 id -> name 别名映射（用于定价按 name 匹配）。
+/// 解析交给 o2a-config（与引擎同一份规则，id/name 缺省回退也一致），这里只收敛成
+/// 「id → 显示名」；name 为空的账号不参与匹配。
 fn load_account_aliases(stats_dir: &Path) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    let p = find_up(stats_dir, "config.json");
-    if let Some(cfg) = read_json(&p) {
-        if let Some(accounts) = cfg.get("accounts").and_then(|a| a.as_array()) {
-            for a in accounts {
-                if let (Some(id), Some(name)) = (
-                    a.get("id").and_then(|v| v.as_str()),
-                    a.get("name").and_then(|v| v.as_str()),
-                ) {
-                    out.insert(id.to_string(), name.to_string());
-                }
-            }
-        }
-    }
-    out
+    o2a_config::load_accounts_at(&find_up(stats_dir, "config.json"))
+        .into_iter()
+        .filter(|a| !a.name.is_empty())
+        .map(|a| (a.id, a.name))
+        .collect()
 }
 
 /// 参考 pricing 模块：按当前 pricing.json 重算单次请求费用。
@@ -268,64 +260,75 @@ fn recalc_cost(
     )
 }
 
-/// 读取 config.json 的服务列表，返回（服务总数, 订阅制 pricing=none 服务名集合）。
-/// 用于：1) 统计读取时对订阅制服务重算 cost 为 0；2) 前端决定是否展示费用。
-fn load_services_pricing(stats_dir: &Path) -> (usize, BTreeSet<String>) {
-    let mut no_cost = BTreeSet::new();
-    let mut total = 0usize;
-    let p = find_up(stats_dir, "config.json");
-    if let Some(cfg) = read_json(&p) {
-        if let Some(services) = cfg.get("services").and_then(|s| s.as_array()) {
-            for svc in services {
-                total += 1;
-                // ：pricing 支持字符串 "none" 与对象 {"mode": "subscription"|"free"}
-                let no_cost_svc = match svc.get("pricing") {
-                    Some(Value::String(s)) => s == "none",
-                    Some(Value::Object(o)) => o
-                        .get("mode")
-                        .and_then(|v| v.as_str())
-                        .map(|m| m == "subscription" || m == "free")
-                        .unwrap_or(false),
-                    _ => false,
-                };
-                if no_cost_svc {
-                    if let Some(name) = svc.get("comment").and_then(|v| v.as_str()) {
-                        no_cost.insert(name.to_string());
-                    }
-                }
-            }
-        }
-    }
-    (total, no_cost)
+/// 服务侧计价口径：读取端重算 cost 与前端决定是否展示费用都用它。
+///
+/// 与 `id_names` 从**同一次** config.json 只读解析派生：逐日读取不再各读一遍配置
+/// （查一个月旧实现约 56 次），服务计价口径与 id 映射也不会读到互相撕裂的两份快照。
+/// （账号别名是另一份视图，见 `load_account_aliases`。）
+struct ServicePricing {
+    /// 配置里的服务条数（不含聚合入口 —— 它不是用户意义上的"服务"）
+    total: usize,
+    /// 其中不计价（订阅制 / free / none）的条数
+    no_cost_count: usize,
+    /// 不计价服务的显示名（与记录里的 `service` 同一口径 = Service::name）
+    no_cost_names: BTreeSet<String>,
+    /// 服务 id → 当前显示名（含聚合入口）：带 service_id 的历史记录在读取层按它归一化，
+    /// 服务改名后统计不丢。放在这里只为与计价口径共用一次解析。
+    id_names: BTreeMap<String, String>,
 }
 
-/// 服务 id → 当前显示名映射（ 服务身份 id 化）。
-/// 带 service_id 的历史记录在读取层归一化为当前名，改名后统计不丢。
-fn load_service_id_names(stats_dir: &Path) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    let p = find_up(stats_dir, "config.json");
-    if let Some(cfg) = read_json(&p) {
-        if let Some(services) = cfg.get("services").and_then(|s| s.as_array()) {
-            for svc in services {
-                let sid = svc.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                let name = svc.get("comment").and_then(|v| v.as_str()).unwrap_or("");
-                if !sid.is_empty() && !name.is_empty() {
-                    out.insert(sid.to_string(), name.to_string());
-                }
+impl ServicePricing {
+    /// 用只读加载器读配置：统计查询顺带改写用户的 config.json（service_ids 惰性写回）
+    /// 是不可接受的副作用，因此不能用 `load_config_at`。
+    fn load(stats_dir: &Path) -> Self {
+        let services = o2a_config::load_config_readonly_at(&find_up(stats_dir, "config.json"));
+        let mut total = 0usize;
+        let mut no_cost_count = 0usize;
+        let mut no_cost_names = BTreeSet::new();
+        let mut id_names = BTreeMap::new();
+        for s in &services {
+            if !s.id.is_empty() && !s.name.is_empty() {
+                id_names.insert(s.id.clone(), s.name.clone());
+            }
+            // 聚合入口不是用户意义上的"服务"：把它算进 total，纯订阅制配置就会被
+            // 误判成"存在按量服务"，前端冒出一排恒 ¥0.00（legacy 顶层 entry 块正是
+            // 这种配置）。入口也不参与 no-cost 计数，两侧必须同一批服务。
+            if s.is_entry() {
+                continue;
+            }
+            total += 1;
+            // 不计价 = 按量（token）以外的订阅制 / free；字符串 "none" 在加载期已归一到
+            // 订阅制，所以这里只看归一化后的 mode，不再自己解析 pricing 原值。
+            if s.pricing_mode != o2a_config::PricingMode::Token {
+                no_cost_count += 1;
+                no_cost_names.insert(s.name.clone());
             }
         }
+        Self {
+            total,
+            no_cost_count,
+            no_cost_names,
+            id_names,
+        }
     }
-    out
-}
 
-/// 当前所选服务集合是否展示费用：
-/// - 具体服务：非订阅制才展示；
-/// - 全部视图：无服务定义时默认展示，否则只要存在任一按量服务就展示。
-fn show_cost(total: usize, no_cost: &BTreeSet<String>, service: &str) -> bool {
-    if service.is_empty() {
-        total == 0 || total > no_cost.len()
-    } else {
-        !no_cost.contains(service)
+    /// 服务 id → 当前显示名（含聚合入口），供 `read_records` 归一化历史记录。
+    fn id_names(&self) -> &BTreeMap<String, String> {
+        &self.id_names
+    }
+
+    /// 记录层判定：这个名字的服务是否不计价
+    fn is_no_cost(&self, name: &str) -> bool {
+        self.no_cost_names.contains(name)
+    }
+
+    /// 前端「是否展示费用」：具体服务看它自身；全部视图看是否存在任一按量服务
+    fn show_cost(&self, service: &str) -> bool {
+        if service.is_empty() {
+            self.total == 0 || self.no_cost_count < self.total
+        } else {
+            !self.is_no_cost(service)
+        }
     }
 }
 
@@ -426,20 +429,22 @@ fn build_month_cum(dir: &Path, month_prefix: &str) -> MonthCum {
 /// 读取某天原始记录，并统一按当前定价重算 cost 字段。
 /// 记录层归一化：带 service_id 的记录把 service 改写为当前显示名（id → comment），
 /// 使 matches_service / no_cost / by_service 全部按当前名匹配，改名后历史统计不丢。
+/// id_names / service_pricing 都由调用方在循环外从同一份配置算好传入：本函数按天调用，
+/// 若在这里读配置，一次跨月查询会读几十遍（且每遍都是"上溯 + 整份解析"）。
 /// month_cum：当月累计（free_quota / 档位冲抵），当日的先后由本函数按行序累加。
 fn read_records(
     stats_dir: &Path,
     date_str: &str,
     pricing: &Value,
     aliases: &BTreeMap<String, String>,
-    no_cost_services: &BTreeSet<String>,
+    id_names: &BTreeMap<String, String>,
+    service_pricing: &ServicePricing,
     month_cum: Option<&MonthCum>,
 ) -> Vec<Value> {
     let p = stats_dir.join(format!("{date_str}.jsonl"));
     let Ok(s) = std::fs::read_to_string(&p) else {
         return Vec::new();
     };
-    let id_names = load_service_id_names(stats_dir);
     // 每账号的"截至当前行之前"的当月累计：初值 = 更早日期文件的种子，随后按行序累加
     let mut running: std::collections::HashMap<String, f64> = Default::default();
     s.lines()
@@ -479,7 +484,7 @@ fn read_records(
                 .unwrap_or_else(|| {
                     rec["service"]
                         .as_str()
-                        .map(|s| no_cost_services.contains(s))
+                        .map(|s| service_pricing.is_no_cost(s))
                         .unwrap_or(false)
                 });
             // 累计取"本条之前"的值：种子（更早日期）+ 当日已累加的部分；
@@ -582,44 +587,27 @@ fn matches_service(rec: &Value, service: &str, service_id: &str, primary: &str) 
     }
 }
 
-/// 入口（聚合）身份（id, 显示名）：`services[]` 里 `kind=entry` 的优先（用户可自定义 id），
-/// 否则用顶层 `entry` 块在加载期编译出的固定 id；没有入口配置时为 None。
+/// 入口（聚合）身份（id, 显示名）。
+///
+/// 形状识别与字段兜底都委托 `proxy::entry_service`：入口在桌面端其余地方（启动、热重载、
+/// 账号直达）读的是同一份实现，两处各写一遍必然漂移 —— 比如 `services[]` 里 `kind=entry`
+/// 优先、回退顶层 `entry` 块、id/comment 缺省值，这里不再重复判断。
+/// 没有入口配置时为 None。
 fn load_entry_identity(dir: &Path) -> Option<(String, String)> {
-    let p = find_up(dir, "config.json");
-    let cfg = read_json(&p)?;
-    let explicit = cfg
-        .get("services")
-        .and_then(|v| v.as_array())
-        .and_then(|list| {
-            list.iter()
-                .find(|s| s.get("kind").and_then(|k| k.as_str()) == Some("entry"))
-        });
-    if let Some(svc) = explicit {
-        let id = svc
-            .get("id")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(o2a_config::ENTRY_SERVICE_ID)
-            .to_string();
-        let name = svc
-            .get("comment")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("聚合")
-            .to_string();
-        return Some((id, name));
-    }
-    let entry = cfg.get("entry")?;
-    let name = entry
+    let cfg = read_json(&find_up(dir, "config.json"))?;
+    let svc = crate::proxy::entry_service(&cfg)?;
+    // entry_service 已把 id / comment 兜底成非空，这里的 unwrap_or 只是类型上的保险
+    let id = svc
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or(o2a_config::ENTRY_SERVICE_ID)
+        .to_string();
+    let name = svc
         .get("comment")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .and_then(Value::as_str)
         .unwrap_or("聚合")
         .to_string();
-    Some((o2a_config::ENTRY_SERVICE_ID.to_string(), name))
+    Some((id, name))
 }
 
 /// 查询目标是不是入口服务本身（显示名或稳定 id）。
@@ -962,7 +950,8 @@ fn get_stats_impl(
 ) -> Result<Value, String> {
     let pricing = load_pricing(dir);
     let aliases = load_account_aliases(dir);
-    let (svc_total, no_cost_services) = load_services_pricing(dir);
+    // 服务计价口径 + 服务 id→名映射：一次读盘，循环外算好，逐日读取只做传递
+    let service_pricing = ServicePricing::load(dir);
     // 当前查询目标是不是入口服务：决定费用卡按"入口聚合口径"还是"普通服务口径"判定
     let entry_scope = entry_selector_hit(dir, service, service_id);
     let now = chrono::Local::now();
@@ -1036,7 +1025,8 @@ fn get_stats_impl(
             &ds,
             &pricing,
             &aliases,
-            &no_cost_services,
+            service_pricing.id_names(),
+            &service_pricing,
             Some(month_cum),
         )
         .into_iter()
@@ -1162,7 +1152,7 @@ fn get_stats_impl(
                 .iter()
                 .any(|r| r.get("no_cost").and_then(|v| v.as_bool()) != Some(true))
         } else {
-            show_cost(svc_total, &no_cost_services, service)
+            service_pricing.show_cost(service)
         },
         "current": current,
         "today": today_obj,
@@ -1390,7 +1380,7 @@ fn get_live_impl(
 ) -> Result<Value, String> {
     let pricing = load_pricing(dir);
     let aliases = load_account_aliases(dir);
-    let (_svc_total, no_cost_services) = load_services_pricing(dir);
+    let service_pricing = ServicePricing::load(dir);
     let today_str = chrono::Local::now().format("%Y-%m-%d").to_string();
     let month_cum = build_month_cum(dir, &today_str[..7]);
     // 按完整时间戳降序取最近 80 条：时间戳是 0 填充 ISO 字符串，字典序即时间序，
@@ -1405,7 +1395,8 @@ fn get_live_impl(
         &today_str,
         &pricing,
         &aliases,
-        &no_cost_services,
+        service_pricing.id_names(),
+        &service_pricing,
         Some(&month_cum),
     )
     .into_iter()
@@ -1463,7 +1454,7 @@ pub fn get_daily(
     }
     let pricing = load_pricing(dir);
     let aliases = load_account_aliases(dir);
-    let (_svc_total, no_cost_services) = load_services_pricing(dir);
+    let service_pricing = ServicePricing::load(dir);
     let s = NaiveDate::parse_from_str(start, "%Y-%m-%d")
         .unwrap_or_else(|_| chrono::Local::now().date_naive());
     let e = NaiveDate::parse_from_str(end, "%Y-%m-%d").unwrap_or(s);
@@ -1481,7 +1472,8 @@ pub fn get_daily(
             &ds,
             &pricing,
             &aliases,
-            &no_cost_services,
+            service_pricing.id_names(),
+            &service_pricing,
             Some(month_cum),
         );
         let mut req = 0usize;
@@ -2029,6 +2021,82 @@ mod tests {
         .unwrap();
         assert_eq!(all_sub["showCost"], false);
         assert_eq!(all_sub["today"]["cost"], 0.0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 全部视图的 showCost 用"服务条数"比，而不是"去重后的 no-cost 名字集合大小"，
+    /// 且聚合入口不算服务。
+    ///
+    /// 旧口径拿 `services[]` 元素个数与去重名字集合比大小：两条同名 comment 的订阅制
+    /// 服务、一条没写 comment 的订阅制服务、`services[]` 里的聚合入口，任一条都会把纯
+    /// 订阅制配置误判成"存在按量服务"，前端冒出一排恒 ¥0.00。这里三种形状一次覆盖。
+    #[test]
+    fn show_cost_counts_services_not_deduped_names() {
+        let dir = std::env::temp_dir().join(format!("o2a_showcost_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("cache_stats")).unwrap();
+
+        // 纯订阅制：同名 comment 两条 + 不写 comment 一条 + services[] 里的聚合入口一条
+        fs::write(
+            dir.join("config.json"),
+            json!({
+                "cache_stats_dir": "cache_stats",
+                "services": [
+                    {"id": o2a_config::ENTRY_SERVICE_ID, "kind": "entry", "comment": "聚合",
+                     "listen_address": 11010},
+                    {"comment": "sub", "model": "m1", "pricing": "none"},
+                    {"comment": "sub", "model": "m1", "pricing": "none"},
+                    {"model": "m1", "pricing": "none"}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let all_sub = get_stats(
+            &dir.join("cache_stats"),
+            "",
+            "",
+            "",
+            "today",
+            None,
+            None,
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            all_sub["showCost"], false,
+            "全部订阅制（含同名/无名服务与聚合入口）时不应展示费用"
+        );
+
+        // 加一条按量服务：全部视图应显示费用
+        fs::write(
+            dir.join("config.json"),
+            json!({
+                "cache_stats_dir": "cache_stats",
+                "services": [
+                    {"id": o2a_config::ENTRY_SERVICE_ID, "kind": "entry", "comment": "聚合",
+                     "listen_address": 11010},
+                    {"comment": "sub", "model": "m1", "pricing": "none"},
+                    {"comment": "paid", "model": "m1"}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // 换 range 避开 get_stats 的短时缓存（缓存键含 range）
+        let mixed = get_stats(
+            &dir.join("cache_stats"),
+            "",
+            "",
+            "",
+            "month",
+            None,
+            None,
+            "",
+        )
+        .unwrap();
+        assert_eq!(mixed["showCost"], true, "存在按量服务时应展示费用");
 
         let _ = fs::remove_dir_all(&dir);
     }

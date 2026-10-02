@@ -899,9 +899,19 @@ fn is_port_open(host: String, port: u16) -> bool {
 /// 状态轮询每 3s 调一次 rebuild_tray_menu，签名未变即直接返回，避免持续的系统 shell 调用。
 static TRAY_SIG: Mutex<Option<String>> = Mutex::new(None);
 
+/// children 表里的子进程是否还在跑（缺键 = 从未启动过 → false）。
+fn child_running(
+    children: &mut std::collections::HashMap<String, std::process::Child>,
+    key: &str,
+) -> bool {
+    children
+        .get_mut(key)
+        .map(crate::proxy::is_alive)
+        .unwrap_or(false)
+}
+
 ///  托盘逐服务启停：按当前配置重建托盘菜单（含每服务 启动/停止 项）。
 /// 由 get_status 轮询调用（唯一调用点）—— 面板打开期间保持菜单与运行态同步。
-
 fn rebuild_tray_menu(app: &tauri::AppHandle) -> tauri::Result<()> {
     use tauri::menu::{MenuItem, PredefinedMenuItem, Submenu};
     let state = app.state::<AppState>();
@@ -923,19 +933,13 @@ fn rebuild_tray_menu(app: &tauri::AppHandle) -> tauri::Result<()> {
                 continue;
             }
             let name = s.get("comment").and_then(|v| v.as_str()).unwrap_or("");
-            let alive = children
-                .get_mut(sid)
-                .map(|c| c.try_wait().ok().flatten().is_none())
-                .unwrap_or(false);
+            let alive = child_running(&mut children, sid);
             parts.push(format!("{sid}\u{1}{name}\u{1}{alive}"));
         }
         // 聚合（统一入口）状态一并进签名：启停后托盘菜单即时重建
         if crate::proxy::entry_enabled(&state) {
             let port = crate::proxy::entry_port(&state);
-            let alive = children
-                .get_mut(crate::proxy::ENTRY_KEY)
-                .map(|c| c.try_wait().ok().flatten().is_none())
-                .unwrap_or(false);
+            let alive = child_running(&mut children, crate::proxy::ENTRY_KEY);
             parts.push(format!(
                 "{}\u{1}聚合 :{port}\u{1}{alive}",
                 crate::proxy::ENTRY_KEY
@@ -978,10 +982,7 @@ fn rebuild_tray_menu(app: &tauri::AppHandle) -> tauri::Result<()> {
         }
         let running = {
             let mut children = state.children.lock().unwrap();
-            children
-                .get_mut(&sid)
-                .map(|c| c.try_wait().ok().flatten().is_none())
-                .unwrap_or(false)
+            child_running(&mut children, &sid)
         };
         let label = if running {
             format!("● 停止 {}", if name.is_empty() { &sid } else { &name })
@@ -1227,8 +1228,7 @@ fn get_status_impl(state: &AppState) -> Result<serde_json::Value, String> {
                 None
             };
             let child_alive = child_key
-                .and_then(|k| children.get_mut(k))
-                .map(|c| c.try_wait().ok().flatten().is_none())
+                .map(|k| child_running(&mut children, k))
                 .unwrap_or(false);
             let mut token = s
                 .get("auth_token")
@@ -3122,10 +3122,7 @@ pub fn run() {
                             let state = app.state::<AppState>();
                             let running = {
                                 let mut children = state.children.lock().unwrap();
-                                children
-                                    .get_mut(&sid)
-                                    .map(|c| c.try_wait().ok().flatten().is_none())
-                                    .unwrap_or(false)
+                                child_running(&mut children, &sid)
                             };
                             let res = if running {
                                 crate::proxy::stop_service(&state, &sid)
