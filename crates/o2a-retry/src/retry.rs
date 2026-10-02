@@ -15,15 +15,15 @@ use serde_json::Value;
 
 /// 单次上游调用的响应体读取上限。
 ///
-/// 与引擎侧 `o2a_upstream::BODY_TIMEOUT` 同口径(都是 300s)：o2a-retry 是不依赖 engine
+/// 与引擎侧 `o2a_upstream::BODY_TIMEOUT` 同口径（都是 300s）：o2a-retry 是不依赖 engine
 /// 的独立 crate，所以这里另立一个同名常量，调整口径时两处需要同步。
 ///
-/// 上游「回了响应头但不再吐 body」(网关挂死、半开连接)时，没有这个上限 request 会永久
+/// 上游「回了响应头但不再吐 body」（网关挂死、半开连接）时，没有这个上限 request 会永久
 /// 挂住：既不返回、也不报错，日志与统计都不会留下任何记录。`RetryExhausted::from_response`
 /// 与 `retry_upstream` 是一次上游调用在 retry 侧最后两处读 body 的地方，都必须受此约束。
 pub const BODY_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// 给「读上游响应体」加总时长上限：超时与读取失败一律归一为 `None`(读不到 body)。
+/// 给「读上游响应体」加总时长上限：超时与读取失败一律归一为 `None`（读不到 body）。
 ///
 /// 调用方据此按现有语义处理：`from_response` 记空 body 且不算致命，`retry_upstream`
 /// 走既有的「读不到 body」分支返回空体的 `RetryExhausted`。二者都不新增 panic/unwrap。
@@ -33,7 +33,7 @@ where
 {
     match tokio::time::timeout(limit, read).await {
         Ok(Ok(v)) => Some(v),
-        // 超时(上游不再吐 body)与读取错误(连接中断、压缩流损坏等)都算「读不到 body」。
+        // 超时（上游不再吐 body）与读取错误（连接中断、压缩流损坏等）都算「读不到 body」。
         _ => None,
     }
 }
@@ -45,13 +45,13 @@ where
 /// 重试判定结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Retry {
-    /// 建议重试(自愈型限流/服务端瞬态),附限流类别供日志与指标使用。
+    /// 建议重试（自愈型限流/服务端瞬态），附限流类别供日志与指标使用。
     Retryable(Category),
-    /// 不建议重试(计费/资源/客户端类错误),附原因。
+    /// 不建议重试（计费/资源/客户端类错误），附原因。
     Permanent(&'static str),
 }
 
-/// 限流类别(厂商分类表可复用;`#[non_exhaustive]` 允许增量)。
+/// 限流类别（厂商分类表可复用；`#[non_exhaustive]` 允许增量）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Category {
@@ -65,7 +65,7 @@ pub enum Category {
     Concurrency,
     /// 其他自愈型配额/容量限流
     Quota,
-    /// 服务端瞬态(408 / 5xx)
+    /// 服务端瞬态（408 / 5xx）
     ServerError,
 }
 
@@ -75,7 +75,7 @@ impl Retry {
         matches!(self, Retry::Retryable(_))
     }
 
-    /// 类别描述(指标上报/日志用)。
+    /// 类别描述（指标上报/日志用）。
     #[allow(dead_code)]
     pub fn reason(&self) -> String {
         match self {
@@ -86,16 +86,16 @@ impl Retry {
 }
 
 // ---------------------------------------------------------------------------
-// 错误信息提取(兼容 DashScope / OpenAI / Anthropic 三种错误体形状)
+// 错误信息提取（兼容 DashScope / OpenAI / Anthropic 三种错误体形状）
 // ---------------------------------------------------------------------------
 
-/// 上游错误信息:HTTP 状态 + 提取出的 code / message。
+/// 上游错误信息：HTTP 状态 + 提取出的 code / message。
 #[derive(Debug, Clone)]
 pub struct ErrorInfo {
     pub status: StatusCode,
-    /// 错误码(如 API 的 `code`,或 OpenAI 风格的 `error.code` / `error.type`)。
+    /// 错误码（如 API 的 `code`，或 OpenAI 风格的 `error.code` / `error.type`）。
     pub code: Option<String>,
-    /// 错误消息(缺失时回退为原始 body 文本)。
+    /// 错误消息（缺失时回退为原始 body 文本）。
     pub message: String,
 }
 
@@ -110,7 +110,7 @@ impl ErrorInfo {
         }
     }
 
-    /// 用通用规则判定(HTTP 层面;无厂商错误码表)。
+    /// 用通用规则判定（HTTP 层面；无厂商错误码表）。
     #[allow(dead_code)] // 公开 API:厂商分类表未覆盖时调用方可直接使用
     pub fn classify(&self) -> Retry {
         classify(
@@ -120,7 +120,7 @@ impl ErrorInfo {
         )
     }
 
-    /// 用注入的厂商分类函数判定(如 `o2a_retry::qianwen::classify`)。
+    /// 用注入的厂商分类函数判定（如 `o2a_retry::qianwen::classify`）。
     pub fn classify_with(&self, classify: fn(StatusCode, &str, &str) -> Retry) -> Retry {
         classify(
             self.status,
@@ -130,7 +130,7 @@ impl ErrorInfo {
     }
 }
 
-/// 提取 code/message:
+/// 提取 code/message：
 /// - DashScope:`{"code": "...", "message": "..."}`
 /// - OpenAI:`{"error": {"code"|"type": "...", "message": "..."}}`
 /// - Anthropic:`{"type": "error", "error": {"type": "...", "message": "..."}}`
@@ -162,10 +162,10 @@ fn extract_code_message(body: &str) -> (Option<String>, Option<String>) {
 }
 
 // ---------------------------------------------------------------------------
-// 通用判定(HTTP 层面)
+// 通用判定（HTTP 层面）
 // ---------------------------------------------------------------------------
 
-/// HTTP 层通用规则:408/5xx 可重试,429 默认可重试,其余 4xx 不可重试。
+/// HTTP 层通用规则：408/5xx 可重试，429 默认可重试，其余 4xx 不可重试。
 pub fn classify(status: StatusCode, _code: &str, _message: &str) -> Retry {
     if status == StatusCode::REQUEST_TIMEOUT || status.is_server_error() {
         return Retry::Retryable(Category::ServerError);
@@ -183,15 +183,15 @@ pub fn classify(status: StatusCode, _code: &str, _message: &str) -> Retry {
 /// 指数退避 + 抖动策略。`Retry-After` 优先于本地退避。
 #[derive(Debug, Clone)]
 pub struct Backoff {
-    /// 最大重试次数;0 = 不限制。
+    /// 最大重试次数；0 = 不限制。
     pub max_attempts: usize,
     /// 指数退避基数。
     pub base: Duration,
     /// 单次等待上限。
     pub max: Duration,
-    /// 抖动比例(0.2 = 单次等待在 base*2^n 的 ±20% 内随机)。
+    /// 抖动比例（0.2 = 单次等待在 base*2^n 的 ±20% 内随机）。
     pub jitter_ratio: f64,
-    /// 抖动 PRNG 种子(内部用,测试注入固定值以保持确定性)。
+    /// 抖动 PRNG 种子（内部用，测试注入固定值以保持确定性）。
     pub seed: u64,
 }
 
@@ -202,7 +202,7 @@ impl Default for Backoff {
 }
 
 impl Backoff {
-    /// 由配置(`retry` 块)构造;抖动比与种子为内部常量。
+    /// 由配置（`retry` 块）构造；抖动比与种子为内部常量。
     pub fn from_settings(s: &RetrySettings) -> Self {
         Backoff {
             max_attempts: s.max_attempts,
@@ -220,7 +220,7 @@ impl Backoff {
             .unwrap_or(0x9E37_79B9_7F4A_7C15)
     }
 
-    /// 确定性策略(测试用)。
+    /// 确定性策略（测试用）。
     #[allow(dead_code)]
     pub fn sealed(
         max_attempts: usize,
@@ -238,16 +238,16 @@ impl Backoff {
         }
     }
 
-    /// 第 `attempt` 次(1-based)重试前应等待的时长。
+    /// 第 `attempt` 次（1-based）重试前应等待的时长。
     /// - 上游给了 `retry_after` → 直接采纳并封顶 `max`;
-    /// - 否则 `base * 2^(attempt-1)` + 抖动,封顶 `max`,最低 1ms。
+    /// - 否则 `base * 2^(attempt-1)` + 抖动，封顶 `max`，最低 1ms。
     pub fn delay(&self, attempt: usize, retry_after: Option<Duration>) -> Duration {
         if let Some(ra) = retry_after {
             return ra.min(self.max);
         }
         let max_ms = self.max.as_millis().max(1) as i64;
         let base_ms = self.base.as_millis().max(1) as i64;
-        // 指数增长带哨兵,防溢出
+        // 指数增长带哨兵，防溢出
         let factor = (attempt.saturating_sub(1)).min(20);
         let mut ms = base_ms.saturating_mul(1i64 << factor);
         if self.jitter_ratio > 0.0 {
@@ -258,14 +258,14 @@ impl Backoff {
         Duration::from_millis(ms.clamp(1, max_ms) as u64)
     }
 
-    /// 重试次数是否已耗尽(0 = 不限制)。
+    /// 重试次数是否已耗尽（0 = 不限制）。
     #[allow(dead_code)]
     pub fn exhausted(&self, attempt: usize) -> bool {
         self.max_attempts > 0 && attempt > self.max_attempts
     }
 }
 
-/// 确定性伪随机 [-1, 1)(xorshift64*,不引入 rand)。
+/// 确定性伪随机 [-1, 1)（xorshift64*，不引入 rand）。
 fn unit_random(seed: u64, attempt: u64) -> f64 {
     let mut x = seed ^ attempt.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     x ^= x >> 30;
@@ -277,20 +277,20 @@ fn unit_random(seed: u64, attempt: u64) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
-// Retry-After 解析(支持秒数与 HTTP-date,按相对偏移)
+// Retry-After 解析（支持秒数与 HTTP-date，按相对偏移）
 // ---------------------------------------------------------------------------
 
-/// 解析 `Retry-After` 头:秒数或 HTTP-date(相对偏移);失败返回 None(回退指数退避)。
+/// 解析 `Retry-After` 头：秒数或 HTTP-date（相对偏移）；失败返回 None（回退指数退避）。
 pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     let raw = headers.get(header::RETRY_AFTER)?.to_str().ok()?.trim();
     if raw.is_empty() {
         return None;
     }
-    // 秒数(最常见,如 "2" 或 " 5 ")
+    // 秒数（最常见，如 "2" 或 " 5 "）
     if let Ok(secs) = raw.parse::<u64>() {
         return Some(Duration::from_secs(secs));
     }
-    // HTTP-date → 未来时刻的等待秒数;过去的日期视为立即(0)。
+    // HTTP-date → 未来时刻的等待秒数；过去的日期视为立即（0）。
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -304,36 +304,36 @@ pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
 }
 
 // ---------------------------------------------------------------------------
-// 引擎侧重放循环(默认关闭,见 o2a_config::RetrySettings)
+// 引擎侧重放循环（默认关闭，见 o2a_config::RetrySettings）
 // ---------------------------------------------------------------------------
 
-/// 对已收到的失败响应做重试判定并(按需)重放上游,返回最终响应:
-/// - 未启用重试 / 上游成功 / 判定不可重试 / 预算耗尽 → 原样返回(调用方按现状透传);
-/// - 可重试且未耗尽 → 按退避(Retry-After 优先)重放 `send`,直到成功或耗尽。
+/// 对已收到的失败响应做重试判定并（按需）重放上游，返回最终响应：
+/// - 未启用重试 / 上游成功 / 判定不可重试 / 预算耗尽 → 原样返回（调用方按现状透传）；
+/// - 可重试且未耗尽 → 按退避（Retry-After 优先）重放 `send`，直到成功或耗尽。
 ///
-/// 仅允许在「尚未向客户端下发任何字节」时调用(流式场景首字节后绝不可重放)。
+/// 仅允许在「尚未向客户端下发任何字节」时调用（流式场景首字节后绝不可重放）。
 ///
-/// `classify` 为厂商分类函数:千问平台传 `crate::qianwen::classify`,通用上游传
+/// `classify` 为厂商分类函数：千问平台传 `crate::qianwen::classify`，通用上游传
 /// `crate::retry::classify`。
-/// 重试最终结果:无法通过重试恢复的上游错误(需按现状透传)。
+/// 重试最终结果：无法通过重试恢复的上游错误（需按现状透传）。
 #[derive(Debug)]
 pub struct RetryExhausted {
     /// 最后一帧 HTTP 状态。
     pub status: StatusCode,
-    /// 最后一帧错误体原文(透传时作为消息)。
+    /// 最后一帧错误体原文（透传时作为消息）。
     pub body: String,
 }
 
 impl RetryExhausted {
-    /// 未启用重试时的便捷路径:消费响应构造最终错误(不重放任何请求)。
+    /// 未启用重试时的便捷路径：消费响应构造最终错误（不重放任何请求）。
     ///
-    /// 响应体读取受 [`BODY_TIMEOUT`] 约束；读超时(上游只回了响应头)按「读不到 body」
+    /// 响应体读取受 [`BODY_TIMEOUT`] 约束；读超时（上游只回了响应头）按「读不到 body」
     /// 处理为空体，既不透传上游错误文案，也不视为致命。
     pub async fn from_response(resp: reqwest::Response) -> RetryExhausted {
         Self::from_response_with_timeout(resp, BODY_TIMEOUT).await
     }
 
-    /// [`RetryExhausted::from_response`] 的实现主体，超时时长可注入(测试用短时长验证有界)。
+    /// [`RetryExhausted::from_response`] 的实现主体，超时时长可注入（测试用短时长验证有界）。
     pub(crate) async fn from_response_with_timeout(
         resp: reqwest::Response,
         body_timeout: Duration,
@@ -346,9 +346,9 @@ impl RetryExhausted {
     }
 }
 
-/// 对失败响应做重试判定并重放上游:
-/// `Ok(Response)` = 成功/未启用(不重放);`Err(RetryExhausted)` = 不可重试、预算或网络
-/// 瞬态耗尽,携带最后一帧真实错误的 status+body 供透传。仅限流式首字节下发前调用。
+/// 对失败响应做重试判定并重放上游：
+/// `Ok(Response)` = 成功/未启用（不重放）；`Err(RetryExhausted)` = 不可重试、预算或网络
+/// 瞬态耗尽，携带最后一帧真实错误的 status+body 供透传。仅限流式首字节下发前调用。
 ///
 /// 失败帧的响应体读取受 [`BODY_TIMEOUT`] 约束；超时归入既有「读不到 body」分支。
 pub async fn retry_upstream<F, Fut>(
@@ -364,7 +364,7 @@ where
     retry_upstream_with_timeout(settings, classify, first, send, BODY_TIMEOUT).await
 }
 
-/// [`retry_upstream`] 的实现主体，响应体读取时长可注入(测试用短时长验证有界)。
+/// [`retry_upstream`] 的实现主体，响应体读取时长可注入（测试用短时长验证有界）。
 pub(crate) async fn retry_upstream_with_timeout<F, Fut>(
     settings: &RetrySettings,
     classify: fn(StatusCode, &str, &str) -> Retry,
@@ -391,7 +391,7 @@ where
         let headers = cur.headers().clone();
         let bytes = match read_body_bounded(body_timeout, cur.bytes()).await {
             Some(b) => b,
-            // 读不到 body(读写超时、连接中断等):视为无法判定/恢复,交调用方透传(空体)
+            // 读不到 body（读写超时、连接中断等）：视为无法判定/恢复，交调用方透传（空体）
             None => {
                 return Err(RetryExhausted {
                     status,
@@ -443,7 +443,7 @@ where
         tokio::time::sleep(wait).await;
         retries += 1;
 
-        // ---- 内层:重发直到拿到 HTTP 响应(网络瞬态在预算内继续) ----
+        // ---- 内层：重发直到拿到 HTTP 响应（网络瞬态在预算内继续） ----
         loop {
             match send().await {
                 Ok(resp) => {
@@ -471,10 +471,10 @@ where
 }
 
 // ---------------------------------------------------------------------------
-// 透传钩子:日志 + 标准 Retry-After 头(调用方按厂商分类函数注入)
+// 透传钩子：日志 + 标准 Retry-After 头（调用方按厂商分类函数注入）
 // ---------------------------------------------------------------------------
 
-/// 结构化记录透传错误的重试判定:可重试 → `warn`(含类别/码/建议退避),不可重试 → `debug`。
+/// 结构化记录透传错误的重试判定：可重试 → `warn`(含类别/码/建议退避)，不可重试 → `debug`。
 pub fn record_retry_decision(
     status: StatusCode,
     body: &str,
@@ -504,7 +504,7 @@ pub fn record_retry_decision(
     }
 }
 
-/// 透传补头:错误可重试且缺 `Retry-After` 时按默认退避补标准值(供下游 CLI 遵循)。
+/// 透传补头：错误可重试且缺 `Retry-After` 时按默认退避补标准值（供下游 CLI 遵循）。
 pub fn attach_retry_after_if_missing(
     status: StatusCode,
     body: &str,
@@ -550,7 +550,7 @@ mod tests {
                 "5xx should be retryable: {s}"
             );
         }
-        // 429 在通用层默认可重试(错误码细判由厂商分类表注入)
+        // 429 在通用层默认可重试（错误码细判由厂商分类表注入）
         assert!(classify(StatusCode::TOO_MANY_REQUESTS, "", "").retryable());
         for s in [
             StatusCode::BAD_REQUEST,
@@ -567,7 +567,7 @@ mod tests {
 
     #[test]
     fn error_info_parse_shapes() {
-        // DashScope 形状(解析层与厂商无关;判定由 qianwen::classify 负责)
+        // DashScope 形状（解析层与厂商无关；判定由 qianwen::classify 负责）
         let info = ErrorInfo::parse(
             StatusCode::TOO_MANY_REQUESTS,
             r#"{"code":"SomeProvider.Code","message":"limit"}"#,
@@ -582,7 +582,7 @@ mod tests {
         );
         assert_eq!(info.code.as_deref(), Some("rate_limit_error"));
 
-        // Anthropic 风格(无 code)
+        // Anthropic 风格（无 code）
         let info = ErrorInfo::parse(
             StatusCode::SERVICE_UNAVAILABLE,
             r#"{"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}"#,
@@ -599,7 +599,7 @@ mod tests {
 
     #[test]
     fn backoff_growth_and_cap() {
-        // 无抖动:严格指数
+        // 无抖动：严格指数
         let b = Backoff::sealed(
             5,
             Duration::from_millis(100),
@@ -639,7 +639,7 @@ mod tests {
         for attempt in 1..=20u64 {
             let d = b.delay(attempt as usize, None).as_millis() as f64;
             let raw = 1000.0 * 2f64.powi(attempt as i32 - 1);
-            // 抖动后要封顶到 max:上/下界按 clamp(x, 1, max) 计算
+            // 抖动后要封顶到 max：上/下界按 clamp(x, 1, max) 计算
             let lo = (raw * 0.8).clamp(1.0, max_ms);
             let hi = (raw * 1.2).clamp(1.0, max_ms);
             assert!(
@@ -701,7 +701,7 @@ mod tests {
                 "raw={raw:?}"
             );
         }
-        // HTTP-date(未来时刻)
+        // HTTP-date（未来时刻）
         let mut h = HeaderMap::new();
         h.insert(
             header::RETRY_AFTER,
@@ -712,7 +712,7 @@ mod tests {
 
     #[test]
     fn attach_header_only_when_retryable() {
-        // 429(通用默认可重试)→ 补头
+        // 429（通用默认可重试）→ 补头
         let mut h = HeaderMap::new();
         attach_retry_after_if_missing(
             StatusCode::TOO_MANY_REQUESTS,
@@ -747,21 +747,21 @@ mod tests {
     #[test]
     fn record_decision_uses_injected_classifier() {
         // 注入的厂商分类器 dict:qwen 表把 CommodityNotPurchased 判为不可重试
-        // (这里仅验证注入路径生效:用永久分类 fn 模拟)
+        // (这里仅验证注入路径生效：用永久分类 fn 模拟)
         fn permanent(_s: StatusCode, _c: &str, _m: &str) -> Retry {
             Retry::Permanent("test-permanent")
         }
-        // 不 panic 即为通过(日志 hook 接受任意分类函数)
+        // 不 panic 即为通过（日志 hook 接受任意分类函数）
         record_retry_decision(StatusCode::TOO_MANY_REQUESTS, "{}", permanent);
         record_retry_decision(StatusCode::SERVICE_UNAVAILABLE, "{}", classify);
     }
 
     // -----------------------------------------------------------------------
-    // 上游 body 读取有界性回归:桩服务只回响应头、不写 body(网关挂死/半开连接)
+    // 上游 body 读取有界性回归：桩服务只回响应头、不写 body（网关挂死/半开连接）
     // -----------------------------------------------------------------------
 
-    /// 起一个手写 HTTP 的 TCP 桩,返回 `http://127.0.0.1:PORT/`:
-    /// - `Some(body)`：正常回完响应头与响应体(对照组)；
+    /// 起一个手写 HTTP 的 TCP 桩，返回 `http://127.0.0.1:PORT/`：
+    /// - `Some(body)`：正常回完响应头与响应体（对照组）；
     /// - `None`：只回响应头并声明一个较大的 `Content-Length`，之后既不发送 body 也不
     ///   关闭连接，复现「上游回了响应头但不再吐 body」。
     async fn spawn_stub(status_line: &'static str, body: Option<&'static str>) -> String {
@@ -770,7 +770,7 @@ mod tests {
         tokio::spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
                 tokio::spawn(async move {
-                    // 先读掉请求头(读到空行),避免桩在客户端写完请求前就回包。
+                    // 先读掉请求头（读到空行），避免桩在客户端写完请求前就回包。
                     let mut req = Vec::new();
                     let mut buf = [0u8; 1024];
                     loop {
@@ -797,7 +797,7 @@ mod tests {
                             let _ = sock.write_all(b.as_bytes()).await;
                             let _ = sock.flush().await;
                         }
-                        // 不回 body 也不关连接:一直吊着,连接由测试结束时丢弃 runtime 回收。
+                        // 不回 body 也不关连接：一直吊着，连接由测试结束时丢弃 runtime 回收。
                         None => tokio::time::sleep(Duration::from_secs(30)).await,
                     }
                 });
@@ -806,7 +806,7 @@ mod tests {
         format!("http://{addr}/")
     }
 
-    /// 取回响应头即返回(不读 body),便于把 body 读取交给被测函数。
+    /// 取回响应头即返回（不读 body），便于把 body 读取交给被测函数。
     async fn head_only_get(url: &str) -> reqwest::Response {
         reqwest::Client::new().get(url).send().await.unwrap()
     }
@@ -822,7 +822,7 @@ mod tests {
 
     #[test]
     fn body_timeout_default_is_300s() {
-        // 默认口径必须与引擎侧 o2a_upstream::BODY_TIMEOUT 一致,调用方无需传参。
+        // 默认口径必须与引擎侧 o2a_upstream::BODY_TIMEOUT 一致，调用方无需传参。
         assert_eq!(BODY_TIMEOUT, Duration::from_secs(300));
     }
 
@@ -834,10 +834,10 @@ mod tests {
         let started = Instant::now();
         let out = RetryExhausted::from_response_with_timeout(resp, limit).await;
         let elapsed = started.elapsed();
-        // 超时按「读不到 body」处理:状态保留、body 为空、不算致命。
+        // 超时按「读不到 body」处理：状态保留、body 为空、不算致命。
         assert_eq!(out.status, StatusCode::TOO_MANY_REQUESTS);
         assert!(out.body.is_empty(), "超时应记空 body: {:?}", out.body);
-        // 有界:等到超时即返回(不是永久挂住),且不会早于超时返回。
+        // 有界：等到超时即返回（不是永久挂住），且不会早于超时返回。
         assert!(elapsed >= limit, "应至少等待到超时: {elapsed:?}");
         assert!(
             elapsed < Duration::from_secs(5),
@@ -847,7 +847,7 @@ mod tests {
 
     #[tokio::test]
     async fn from_response_reads_full_body_when_upstream_completes() {
-        // 对照组:上游正常回 body 时仍要完整读到。
+        // 对照组：上游正常回 body 时仍要完整读到。
         let body = r#"{"code":"Throttling","message":"slow down"}"#;
         let url = spawn_stub("429 Too Many Requests", Some(body)).await;
         let resp = head_only_get(&url).await;
@@ -878,7 +878,7 @@ mod tests {
         .await;
         let elapsed = started.elapsed();
         let err = out.expect_err("读不到 body 应返回 RetryExhausted");
-        // 归入既有「读不到 body」分支:状态保留、body 为空。
+        // 归入既有「读不到 body」分支：状态保留、body 为空。
         assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
         assert!(err.body.is_empty(), "超时应记空 body: {:?}", err.body);
         assert_eq!(sends.load(Ordering::SeqCst), 0, "读不到 body 不应重放上游");
@@ -891,7 +891,7 @@ mod tests {
 
     #[tokio::test]
     async fn retry_upstream_reads_full_body_for_classification() {
-        // 对照组:上游正常回 body 时,判定所需错误体要完整读到。
+        // 对照组：上游正常回 body 时，判定所需错误体要完整读到。
         fn permanent(_s: StatusCode, _c: &str, _m: &str) -> Retry {
             Retry::Permanent("test-permanent")
         }

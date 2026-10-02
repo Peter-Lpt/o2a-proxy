@@ -1,25 +1,25 @@
-//! 千问AI(公有云平台 / DashScope compatible-mode)上游错误的重试判定实现。
-//! 判据表依据平台错误文档 429 章节:Throttling.RateQuota / AllocationQuota / BurstRate /
-//! Concurrency 等自愈型限流值得退避重试;CommodityNotPurchased / *BillOverdue / 免费额度
-//! 耗尽等计费资源型重试必失败。以分类函数形式注入通用核心(`o2a_retry::retry_upstream`)。
+//! 千问AI（公有云平台 / DashScope compatible-mode）上游错误的重试判定实现。
+//! 判据表依据平台错误文档 429 章节：Throttling.RateQuota / AllocationQuota / BurstRate /
+//! Concurrency 等自愈型限流值得退避重试；CommodityNotPurchased / *BillOverdue / 免费额度
+//! 耗尽等计费资源型重试必失败。以分类函数形式注入通用核心（`o2a_retry::retry_upstream`）。
 
 use axum::http::StatusCode;
 
 use crate::retry::{Category, Retry};
 
 /// 千问 429 判据表 + 非 429 回退通用规则。
-/// 注意:计费/资源型关键词必须先于“可重试关键词”匹配(避免消息里 "retry" 误判)。
+/// 注意：计费/资源型关键词必须先于“可重试关键词”匹配（避免消息里 "retry" 误判）。
 pub fn classify(status: StatusCode, code: &str, message: &str) -> Retry {
     // 非 429 交给通用规则
     if status != StatusCode::TOO_MANY_REQUESTS {
         return crate::retry::classify(status, code, message);
     }
 
-    // code 去分隔符(limit_requests → limitrequests),message 原样小写
+    // code 去分隔符（limit_requests → limitrequests），message 原样小写
     let c = code.to_ascii_lowercase().replace(['_', '-'], "");
     let m = message.to_ascii_lowercase();
 
-    // --- 计费/资源型(先判,重试无意义) ---
+    // --- 计费/资源型（先判，重试无意义） ---
     for k in [
         "commoditynotpurchased",
         "prepaidbilloverdue",
@@ -72,12 +72,12 @@ pub fn classify(status: StatusCode, code: &str, message: &str) -> Retry {
         return Retry::Retryable(Category::Rps);
     }
 
-    // 兜底:429 且无任何识别特征 → 按限流常态处理
+    // 兜底：429 且无任何识别特征 → 按限流常态处理
     Retry::Retryable(Category::Rps)
 }
 
 // ---------------------------------------------------------------------------
-// 测试:429 章节判据表全表
+// 测试：429 章节判据表全表
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -170,7 +170,7 @@ mod tests {
 
     #[test]
     fn non_429_delegates_to_generic() {
-        // 5xx → 可重试(通用规则),即使带千问计费 code 也不影响
+        // 5xx → 可重试（通用规则），即使带千问计费 code 也不影响
         assert!(classify(StatusCode::SERVICE_UNAVAILABLE, "Throttling.RateQuota", "").retryable());
         // 4xx → 不可重试
         assert!(!classify(StatusCode::BAD_REQUEST, "", "").retryable());
@@ -186,7 +186,7 @@ mod tests {
         );
         assert!(info.classify_with(classify).retryable());
 
-        // OpenAI 风格 type 字段(经 generic 语义词命中)
+        // OpenAI 风格 type 字段（经 generic 语义词命中）
         let info = crate::retry::ErrorInfo::parse(
             StatusCode::TOO_MANY_REQUESTS,
             r#"{"error":{"type":"rate_limit_error","message":"slow down"}}"#,
