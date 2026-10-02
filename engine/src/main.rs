@@ -324,7 +324,12 @@ async fn serve_all(
             }
         }
     }
-    state.runners.write().unwrap().extend(started);
+    // 毒锁降级：持锁者 panic 不该让整个引擎跟着挂（单服务失败只回滚该服务）
+    state
+        .runners
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(started);
 
     // 父进程存活检测。优先用桌面端显式传入的 --parent（PID 在 spawn 前确定），
     // 不受引擎启动耗时影响：此前用启动时 getppid 快照，若父进程在引擎初始化

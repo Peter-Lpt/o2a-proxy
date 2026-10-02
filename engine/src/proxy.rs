@@ -1,7 +1,7 @@
 //! POST 代理分发主链路（对齐 Python engine.py `handle_request` 的 POST 段 +
-//! `_apply_model_policy` / `record_stats` 占位 / `build_target` / 上游请求头）。
-//! codex / direct 分支保持 501 占位（M4 填充），但分发顺序、JSON 解析错误风格、
-//! 模式解析与模型策略已完全对齐 Python。
+//! `_apply_model_policy` / `build_target` / 上游请求头）。
+//! 三条分发模式都在本模块下派发：`claude` → [`crate::claude`]、`codex` → [`crate::codex`]、
+//! `direct` → [`crate::direct`]；统计挂点是 [`StatsSink`]，上游失败模型见 [`crate::upstream`]。
 
 use std::sync::Arc;
 
@@ -583,7 +583,7 @@ pub async fn dispatch_request_as(
                 claude::handle_non_stream(st, &svc, &openai_req, query, req_start).await
             }
         }
-        // M4：codex / direct 分支（分发顺序与上游错误语义对齐 Python engine.py handle_request）
+        // codex / direct 分支（分发顺序与上游错误语义对齐 Python engine.py handle_request）
         DispatchMode::Codex => {
             if svc.account.openai_url.is_empty() {
                 return openai_error_response(

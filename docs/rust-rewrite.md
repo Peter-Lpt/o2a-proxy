@@ -313,7 +313,7 @@ cache_hit_rate(4位) cache_coverage(4位) cost(6位)
 
 ### 8.2 读取（get_summary）
 
-- period=day：按天重放 JSONL（status=error 跳过；服务匹配规则：service_id 命中 || service 名命中 || 两者皆空），费用按当前 pricing 目录**重算**（upstream_model 优先）；JSONL 缺失回退旧 summary JSON（清内部字段）
+- period=day：按天重放 JSONL（服务匹配规则：service_id 命中 || service 名命中 || 两者皆空），费用按当前 pricing 目录**重算**（upstream_model 优先）；JSONL 缺失回退旧 summary JSON（清内部字段）。**error 记录同样计入请求数与费用**：写入侧的 `update_hourly_summary` 逐条计数、桌面统计页也把它们算进 requests，且失败的请求同样占用过上游 tokens；跳过会让「JSONL 重放」与「summary 回退」两条路径对同一天给出不同数字
 - period=hour：day 结果中取当前小时
 - period=all：日期并集聚合 + total
 - 账号归并（get_account_summary）：该账号全部服务 get_summary 后合并 daily_total，hours 按 id 叠加（hit_rate/coverage 取平均——沿用 Python 的相加除二近似，注释标注口径）

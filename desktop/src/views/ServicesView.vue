@@ -198,9 +198,17 @@ const emit = defineEmits<{
 }>();
 
 // 监听地址 + 凭证的组合检查：非回环监听且无凭证 = 额度对局域网开放（引擎会拒绝启动）
+// 回环口径与 `engine/src/state.rs::is_loopback_host` 同口径，改动需同步：
+// 少认一种写法就会对引擎放行的配置误报「引擎会拒绝启动」（如展开式 IPv6 回环）。
 function isLoopbackHost(host: any): boolean {
-  const h = String(host ?? "").trim().replace(/^\[|\]$/g, "");
-  return h === "" || h === "::1" || h.toLowerCase() === "localhost" || h.startsWith("127.");
+  const h = String(host ?? "").trim().replace(/^\[|\]$/g, "").toLowerCase();
+  return (
+    h === "" ||
+    h === "localhost" ||
+    h === "::1" ||
+    h === "0:0:0:0:0:0:0:1" ||
+    h.startsWith("127.")
+  );
 }
 const exposedWithoutToken = computed(() => {
   const s: any = activeSvc.value;

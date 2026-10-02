@@ -119,7 +119,7 @@ pub async fn handle_stream(
             Err(ex) => {
                 let status = ex.status;
                 let err_body = ex.body;
-                tracing::error!("Upstream error {status}: {}", clip(&err_body, 500));
+                tracing::error!("[claude] upstream HTTP {status}: {}", clip(&err_body, 500));
                 o2a_retry::record_retry_decision(status, &err_body, o2a_retry::qianwen::classify);
                 let mut resp = error_response(
                     StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
@@ -397,7 +397,7 @@ pub async fn handle_non_stream(
             Err(ex) => {
                 let status = ex.status;
                 let err_body = ex.body;
-                tracing::error!("Upstream error {status}: {err_body}");
+                tracing::error!("[claude] upstream HTTP {status}: {}", clip(&err_body, 500));
                 tracing::error!(
                     "Sent request: {}",
                     crate::proxy::payload_summary(openai_req, body_len)

@@ -202,6 +202,7 @@ fn load_account_aliases(stats_dir: &Path) -> BTreeMap<String, String> {
 /// ：解析与求值委托 pricing 模块（v1 兼容映射在模块内，行为不变，
 /// 与 Python 双端跑同一份 golden fixtures）。
 /// no_cost（订阅制，如 opencode token/code plan）时直接返回 0，不按 token 计价。
+/// account_name 是记录自带的显示名快照（account 是 id）；两者都参与账号键序。
 fn recalc_cost(
     model: &str,
     input: i64,
@@ -210,6 +211,7 @@ fn recalc_cost(
     output: i64,
     pricing: &Value,
     account: &str,
+    account_name: &str,
     aliases: &BTreeMap<String, String>,
     no_cost: bool,
     ts: &str,
@@ -220,14 +222,19 @@ fn recalc_cost(
     if no_cost {
         return 0.0;
     }
-    // 账号键序：id 优先，name 兜底（v1 accounts 段语义）
+    // 账号键序：id 优先，显示名兜底（v1 accounts 段两种键都合法）。
+    // 显示名必须先取记录里的快照：配置里的名字是"当前名"，账号改名或删号后
+    // 就对不上按显示名配的覆盖价，桌面统计会与引擎 /stats 算出不同金额。
     let mut keys: Vec<String> = Vec::new();
     if !account.is_empty() {
         keys.push(account.to_string());
-        if let Some(name) = aliases.get(account) {
-            if !name.is_empty() {
-                keys.push(name.clone());
-            }
+        let name = if !account_name.is_empty() {
+            account_name
+        } else {
+            aliases.get(account).map(String::as_str).unwrap_or("")
+        };
+        if !name.is_empty() {
+            keys.push(name.to_string());
         }
     }
     // 历史正确性：schedule 判定用记录自身的 timestamp，改价不改写历史口径；
@@ -456,6 +463,13 @@ fn read_records(
             let write = rec["cache_write_tokens"].as_i64().unwrap_or(0);
             let output = rec["output_tokens"].as_i64().unwrap_or(0);
             let account = rec["account"].as_str().unwrap_or("").to_string();
+            // 记录自带的账号显示名快照：配置里的名字可能已经被改名/删除，
+            // 快照不会变，价目表按显示名配的覆盖价据此命中（与引擎写侧同口径）。
+            let account_name = rec
+                .get("account_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             let ts = rec["timestamp"].as_str().unwrap_or("").to_string();
             // 计价口径：记录里的快照优先（账号直达等合成单元不在 services[] 里，
             // 只按服务名判定会把订阅制账号的费用按量重算），缺失时回退旧口径。
@@ -496,6 +510,7 @@ fn read_records(
                 output,
                 pricing,
                 &account,
+                &account_name,
                 aliases,
                 no_cost,
                 &ts,
@@ -690,7 +705,8 @@ fn sum_by_service(records: &[Value], service: &str, service_id: &str, primary: &
 
 /// 按账号聚合（「聚合」视图下展示各账号用量/错误；聚合单位 = 账号，
 /// 同一账号下的多个成员服务合并为一行）。记录自带 account id，
-/// 展示名经 config.json 的 accounts 映射解析；缺失 account 的历史/直连记录
+/// 展示名优先取 config.json 的 accounts 映射，映射里没有（账号已删除）则回退
+/// 记录自带的 account_name 快照，最后才是裸 id；缺失 account 的历史/直连记录
 /// 回退到服务名，避免整行被丢掉但看不出归属。
 fn sum_by_account(
     records: &[Value],
@@ -698,6 +714,8 @@ fn sum_by_account(
     primary: &str,
 ) -> Vec<Value> {
     let mut map: BTreeMap<String, Agg> = BTreeMap::new();
+    // 账号 → 记录里的显示名快照（每个账号取第一条非空值；同一账号的记录快照一致）
+    let mut snapshots: BTreeMap<String, String> = BTreeMap::new();
     for rec in records {
         let acc = rec.get("account").and_then(|v| v.as_str()).unwrap_or("");
         let svc = rec.get("service").and_then(|v| v.as_str()).unwrap_or("");
@@ -708,6 +726,16 @@ fn sum_by_account(
         } else {
             primary.to_string()
         };
+        let name = rec
+            .get("account_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if !name.is_empty() {
+            snapshots
+                .entry(key.clone())
+                .or_insert_with(|| name.to_string());
+        }
         map.entry(key).or_default().add_record(rec);
     }
     let mut out: Vec<Value> = map
@@ -715,7 +743,13 @@ fn sum_by_account(
         .map(|(id, agg)| {
             let mut v = agg.to_json();
             v["account"] = json!(id);
-            v["accountName"] = json!(aliases.get(&id).cloned().unwrap_or_else(|| id.clone()));
+            v["accountName"] = json!(aliases
+                .get(&id)
+                .map(String::as_str)
+                .filter(|n| !n.trim().is_empty())
+                .map(str::to_string)
+                .or_else(|| snapshots.get(&id).cloned())
+                .unwrap_or_else(|| id.clone()));
             v
         })
         .collect();
@@ -2169,6 +2203,92 @@ mod tests {
             .map(|r| r["requests"].as_i64().unwrap_or(0))
             .sum();
         assert_eq!(sum_accounts, out["rangeAgg"]["requests"].as_i64().unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 账号改名/删号后，按显示名配置的账号级覆盖价仍要命中：账号键序必须优先用
+    /// 记录自带的 account_name 快照，而不是 config.json 里的当前名 —— 否则桌面统计
+    /// 与引擎 /stats 会对同一批记录算出不同金额。附带覆盖账号已删除时
+    /// byAccount 的 accountName 回退记录快照，而不是退化成裸 id。
+    #[test]
+    fn account_override_price_matches_record_name_snapshot_after_rename() {
+        let dir = std::env::temp_dir().join(format!("o2a_stats_acc_rename_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("cache_stats")).unwrap();
+        // 全局价 1 元/百万 tokens；账号级覆盖价 10 元/百万 tokens，键用的是**旧显示名**
+        fs::write(
+            dir.join("pricing.json"),
+            json!({
+                "deepseek": {"models": {"m-ren": {"tiers": [{"input": 1, "output": 0}]}}},
+                "accounts": {"老名字": {"models": {"m-ren": {"tiers": [{"input": 10, "output": 0}]}}}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let now = chrono::Local::now();
+        let date = now.format("%Y-%m-%d").to_string();
+        let hour = now.format("%H").to_string();
+        let rec = |acc: &str, name: &str, minute: &str| {
+            json!({
+                "timestamp": format!("{date}T{hour}:{minute}:00"),
+                "service": "svc1",
+                "account": acc,
+                "account_name": name,
+                "model": "m-ren",
+                "upstream_model": "m-ren",
+                "input_tokens": 1_000_000,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": 0,
+                "cost": 0.0
+            })
+        };
+        fs::write(
+            dir.join("cache_stats").join(format!("{date}.jsonl")),
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&rec("acc-1", "老名字", "10")).unwrap(),
+                serde_json::to_string(&rec("acc-2", "已删除账号", "11")).unwrap()
+            ),
+        )
+        .unwrap();
+        // 配置里 acc-1 已改名为"新名字"，acc-2 已被删除
+        fs::write(
+            dir.join("config.json"),
+            json!({
+                "cache_stats_dir": "cache_stats",
+                "accounts": [{"id": "acc-1", "name": "新名字"}],
+                "services": [{"id": "svc-1", "comment": "svc1", "model": "m-ren"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let out = get_stats(
+            &dir.join("cache_stats"),
+            "svc1",
+            "",
+            "svc1",
+            "today",
+            None,
+            None,
+            "",
+        )
+        .unwrap();
+        let rows = out["byAccount"].as_array().unwrap();
+        let row1 = rows.iter().find(|r| r["account"] == "acc-1").unwrap();
+        assert!(
+            (row1["cost"].as_f64().unwrap() - 10.0).abs() < 1e-9,
+            "改名后仍应按记录快照命中覆盖价 10 元，实际 {}",
+            row1["cost"]
+        );
+        assert_eq!(row1["accountName"], "新名字", "配置里有映射时展示当前名");
+        let row2 = rows.iter().find(|r| r["account"] == "acc-2").unwrap();
+        assert_eq!(
+            row2["accountName"], "已删除账号",
+            "账号已删除时展示名回退记录快照，而不是裸 id"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

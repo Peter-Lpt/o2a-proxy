@@ -8,7 +8,6 @@
 import { computed, reactive, ref, watch } from "vue";
 import { cfg, status, selected, selectedSvc, page, isSvcEnabled, ALL } from "./config";
 import {
-  ENTRY_SERVICE_ID_FALLBACK,
   ensureEntryMirror,
   entryDisplayNameOf,
   entryServiceIdOf,
@@ -309,7 +308,6 @@ export const entryPortLive = computed(() => Number(status.entry?.port) || Number
 
 /** 入口服务的稳定 id：services[] 里显式声明的入口优先，否则为加载期编译出的固定 id。
  *  统计、实时、日历按它查询入口实体，与普通服务同一套取数路径。 */
-export { ENTRY_SERVICE_ID_FALLBACK };
 export const entryServiceId = computed(() =>
   entryServiceIdOf(cfg.services as any[], cfg.entry)
 );

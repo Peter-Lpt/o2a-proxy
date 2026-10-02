@@ -1,6 +1,6 @@
 //! M2 引擎骨架契约测试：随机端口起 axum 测试服务器，覆盖
 //! /health 豁免、鉴权、/models 矩阵、/status、503 reloading、/_reload swap、
-//! POST 501 占位、--service 过滤、--parent 解析、diff_services。
+//! /stats 无注册表时 501、--service 过滤、--parent 解析、diff_services。
 
 use std::sync::Arc;
 

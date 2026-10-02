@@ -10,16 +10,16 @@ import { activeSvc, entryParticipantAccounts, entryServiceId } from "./services"
 import { isNonTokenPricing, quotaAccountIds } from "./quotaScope";
 
 export const stats = reactive<any>({});
-// 统计查询用显示名（comment）而不是内存里的 id：
-// config 被外部修正/恢复 id 后，面板内存可能还持有旧 id（如 svc-0783f757），
-// 直接传 id 会导致后端按 id 查不到数据；comment 能命中 JSONL 的 service 字段，
-// 后端读取层还会按当前 config 把 service_id 归一化为 comment，改名也不丢。
 /** 「全部」或「聚合」都属于"跨服务"作用域（选中具体服务时才收窄）。 */
 export const isAllScope = (s: string) => s === ALL || s === "__entry__";
 
-/// 聚合（统一入口）按入口服务实体查询：经入口的流量就记在入口服务名下
-/// （service=聚合 / service_id=svc-entry），所以聚合与普通服务共用同一条取数路径 ——
-/// 传入口服务 id，后端按 id 或显示名命中那一行；「全部」视图才查全量。
+/**
+ * 统计查询的取数口径：普通服务传显示名（comment），后端按 JSONL 的 `service` 名匹配 ——
+ * config 被外部修正/恢复 id 后，面板内存可能还持有旧 id（如 svc-0783f757），传 id 会查不到数据；
+ * 聚合传稳定 id（`svc-entry` 不在配置的服务名表里），后端按 id 命中入口服务那一行
+ * （service=聚合 / service_id=svc-entry）；「全部」传空串查全量。
+ * 两者共用同一条取数路径，只有这里取值不同。
+ */
 export const statsService = computed(() => {
   if (selected.value === "__entry__") return entryServiceId.value;
   if (isAllScope(selected.value)) return "";

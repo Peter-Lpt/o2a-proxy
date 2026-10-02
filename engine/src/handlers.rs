@@ -1,6 +1,6 @@
 //! 路由与 GET 端点（对齐 Python engine.py `handle_request` 前半段 + `handle_get` +
 //! `_model_entries` / `_model_entry`）。
-//! POST 代理分发（claude/codex/direct）为 501 占位，M3/M4 填充。
+//! POST 转发统一交给 [`crate::proxy::handle_proxy`] 按分发模式派发。
 
 use std::sync::Arc;
 
@@ -134,7 +134,7 @@ async fn handle_any(State(st): State<Arc<ServiceState>>, req: Request) -> Respon
         }
         return handle_get(&st, &path, req.uri().query());
     }
-    // 7) POST 代理分发（claude 全量；codex/direct M4）
+    // 7) POST 代理分发（按分发模式分派到 claude / codex / direct 三条转发路径）
     crate::proxy::handle_proxy(st, req).await
 }
 
@@ -146,7 +146,6 @@ fn client_str(c: o2a_config::ClientKind) -> &'static str {
     }
 }
 
-///
 /// GET 端点分发。
 /// /quota 与 /pricing-meta 属 M5；未知 GET 路径回退根摘要（对齐 Python）。
 fn handle_get(st: &ServiceState, path: &str, query: Option<&str>) -> Response {

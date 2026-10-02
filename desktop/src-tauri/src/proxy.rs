@@ -32,23 +32,6 @@ fn emit_proxy_event(kind: &str, name: &str, message: &str) {
     }
 }
 
-/// 测试夹具：递归复制目录。
-#[cfg(test)]
-fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let e = entry?;
-        let from = e.path();
-        let to = dst.join(e.file_name());
-        if e.file_type()?.is_dir() {
-            copy_dir_recursive(&from, &to)?;
-        } else {
-            std::fs::copy(&from, &to)?;
-        }
-    }
-    Ok(())
-}
-
 /// 测试夹具：确保 engine 二进制存在并拷贝到目标目录（root/o2a-engine）。
 /// 二进制来源：workspace target/debug（cargo test 不构建 workspace crate，
 /// 缺失时临时 cargo build -p o2a-engine 产出）。

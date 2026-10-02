@@ -363,7 +363,7 @@ pub async fn direct_non_stream(
             Err(ex) => {
                 let status = ex.status;
                 let err = ex.body;
-                tracing::error!("[direct] upstream error {status}: {err}");
+                tracing::error!("[direct] upstream HTTP {status}: {}", clip(&err, 500));
                 o2a_retry::record_retry_decision(status, &err, o2a_retry::classify);
                 let mut resp = error_response(
                     StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),

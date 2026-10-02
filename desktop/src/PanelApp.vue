@@ -720,9 +720,6 @@ async function loadConfig() {
     configLoadError.value = String(e);
     showToast("读取配置失败: " + e, "error");
   }
-  if (!configLoadError.value) {
-    configLoadError.value = "";
-  }
   snapCfg();
   restartOnlySnapshot = restartOnlySignature();
 }
@@ -940,7 +937,6 @@ function validateConfig(): string | null {
   }
   // 聚合（统一入口）按服务形状校验：它与普通服务共用端口、账号与名字空间
   const entry = entryAsService();
-  void entry;
   if (entry) {
     const comment = String(entry.comment || "聚合").trim() || "聚合";
     if (seen.has(comment)) {
@@ -1163,8 +1159,8 @@ function normalizeConfig() {
 function computeRemovedServices(oldList: any[], newList: any[]): string[] {
   //  id 化：删除判定按 id 差集 —— 改名（id 不变）不再被误判为删除；
   // 旧状态列表无 id（旧版本）时回退按 comment，改名按端口启发式兜底。
-  // 聚合是构造出来的服务（伪行 isEntry），永远不在 cfg.services 里：必须排除，
-  // 否则每次保存都会把它当成"被删除的服务"停掉。
+  // 聚合行是运行态伪行（isEntry）：status.services 里有，而 cfg.services 里可能也有一条
+  // kind=entry 的真服务；必须按 isEntry 排除，否则每次保存都会把它当成"被删除的服务"停掉。
   const newIds = new Set(newList.map((x: any) => x.id).filter(Boolean));
   const newNames = new Set(newList.map((x: any) => x.comment));
   return oldList

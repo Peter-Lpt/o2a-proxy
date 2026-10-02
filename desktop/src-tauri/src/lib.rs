@@ -780,6 +780,17 @@ fn commit_atomic(path: &Path, tmp: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// settings.json 落盘（不依赖 tauri，便于单测）。
+/// 与 config/auth 走同一套原子替换：同目录临时文件 → sync → 备份 → rename。
+/// 为什么不沿用截断式 `fs::write`：这份文件决定「所有配置文件在哪」，
+/// 一旦写到一半失败或序列化失败被写成空文件，位置设置会静默丢失、回落到默认目录。
+fn save_settings_file(path: &Path, v: &serde_json::Value) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(v)
+        .map_err(|e| format!("{} 序列化失败: {e}", path.display()))?;
+    let tmp = stage_atomic(path, &text)?;
+    commit_atomic(path, &tmp)
+}
+
 /// 保存前的磁盘现状校验：目标文件不存在（首次保存）视为通过；
 /// 存在但读失败或内容不是合法 JSON 时返回可直接照着处理的错误。
 /// 必要性：读取端把「读失败/解析失败」静默降级为空对象，若不先校验就覆盖写，
@@ -1401,10 +1412,15 @@ fn get_status_impl(state: &AppState) -> Result<serde_json::Value, String> {
     }))
 }
 
-/// 入口接入凭证：entry.auth_token 优先，缺省回退顶层 auth_token（与引擎 token_set 同源）。
+/// 入口接入凭证：从派生出的入口服务对象取（`services[]` 里的 `kind:"entry"` 优先，
+/// 回退顶层 `entry` 块），为空才回退顶层 auth_token —— 与引擎 token_set 同源：
+/// 入口服务自己的 auth_token 非空时它是唯一凭证。
+/// 不能直接读 `cfg["entry"]`：保存会把顶层块折进 `services[]` 并删除，
+/// 那样保存过一次后就永远只认顶层 token，给聚合页填过独立 token 的用户探活全部 401。
 fn entry_token_or_top(cfg: &serde_json::Value, top_token: &str) -> String {
-    cfg.get("entry")
-        .and_then(|e| e.get("auth_token"))
+    crate::proxy::entry_service(cfg)
+        .as_ref()
+        .and_then(|s| s.get("auth_token"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|t| !t.is_empty())
@@ -1518,7 +1534,7 @@ async fn toggle_service(app: tauri::AppHandle, name: String) -> Result<(), Strin
     Ok(())
 }
 
-#[tauri::command]
+/// 启动全部代理。仅供托盘菜单内部调用，不开放 IPC（前端走逐服务 start_service）。
 async fn start_all(app: tauri::AppHandle) -> Result<(), String> {
     let app2 = app.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
@@ -1560,7 +1576,7 @@ async fn stop_entry(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
+/// 停止全部代理。仅供托盘菜单内部调用，不开放 IPC。
 async fn stop_all(app: tauri::AppHandle) -> Result<(), String> {
     let app2 = app.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
@@ -2536,13 +2552,84 @@ mod tests {
         assert!(err.contains("保存已被拒绝"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// 入口接入凭证必须取自派生出的入口服务，而不是已被保存折叠删除的顶层 `entry` 块：
+    /// `services[]` 形状（保存后的唯一形状）与顶层块两种都认，都为空才回退顶层 token。
+    /// 这条用例专门锁场景：保存过一次后磁盘上没有 `cfg["entry"]`。
+    #[test]
+    fn entry_token_follows_derived_entry_service_not_top_level() {
+        // 保存过一次后的形状：顶层 entry 块已被折进 services[] 并删除
+        let folded = serde_json::json!({
+            "auth_token": "top",
+            "services": [{"id": o2a_config::ENTRY_SERVICE_ID, "kind": "entry",
+                          "auth_token": "entry-own"}]
+        });
+        assert_eq!(entry_token_or_top(&folded, "top"), "entry-own");
+        // 旧形状：还没有保存过，只有顶层 entry 块
+        let block = serde_json::json!({
+            "auth_token": "top",
+            "entry": {"auth_token": "entry-own"}
+        });
+        assert_eq!(entry_token_or_top(&block, "top"), "entry-own");
+        // 入口服务没有独立凭证（空/空白）→ 回退顶层 token
+        let blank = serde_json::json!({
+            "auth_token": "top",
+            "services": [{"id": o2a_config::ENTRY_SERVICE_ID, "kind": "entry",
+                          "auth_token": "  "}]
+        });
+        assert_eq!(entry_token_or_top(&blank, "top"), "top");
+        let no_entry = serde_json::json!({"auth_token": "top"});
+        assert_eq!(entry_token_or_top(&no_entry, "top"), "top");
+    }
+
+    /// settings.json 走与 config/auth 同一套原子替换：写入后内容完整可解析、
+    /// 覆盖写把旧内容留进 `.bak`、不残留临时文件；落盘失败返回错误，
+    /// 而不是像截断写那样留下空文件让位置设置静默丢失。
+    #[test]
+    fn settings_file_write_is_atomic_and_parsable() {
+        let dir = temp_test_dir("settings-atomic");
+        let p = dir.join("settings.json");
+        let v1 = serde_json::json!({"root": "/tmp/a"});
+        save_settings_file(&p, &v1).unwrap();
+        assert_eq!(read_json(&p), v1, "首次写入内容可解析");
+        assert!(
+            !dir.join("settings.json.bak").exists(),
+            "首次写入原文件不存在，不产生备份"
+        );
+
+        let v2 = serde_json::json!({"root": "/tmp/b"});
+        save_settings_file(&p, &v2).unwrap();
+        assert_eq!(read_json(&p), v2, "覆盖写后内容可解析");
+        assert_eq!(
+            read_json(&dir.join("settings.json.bak")),
+            v1,
+            "旧内容进备份"
+        );
+
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "不应残留临时文件: {leftovers:?}");
+
+        // 父目录不存在 → 明确报错，且不产生（空的）目标文件
+        let bad = dir.join("missing").join("settings.json");
+        assert!(save_settings_file(&bad, &v2).is_err());
+        assert!(!bad.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[tauri::command]
 fn open_config_file(state: State<'_, AppState>) -> Result<(), String> {
     let p = config_path(&state);
     if !p.exists() {
-        std::fs::write(&p, "{}\n").map_err(|e| e.to_string())?;
+        // 首次创建也走原子替换：用户可能正好同时点开外部编辑器，
+        // 截断写会让它读到半截内容（内容虽小，口径统一更重要）。
+        let tmp = stage_atomic(&p, "{}\n")?;
+        commit_atomic(&p, &tmp)?;
     }
     open_path(&p)
 }
@@ -2668,11 +2755,7 @@ fn set_config_location(
     if let Some(parent) = state.settings_file.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    std::fs::write(
-        &state.settings_file,
-        serde_json::to_string_pretty(&v).unwrap_or_default(),
-    )
-    .map_err(|e| e.to_string())?;
+    save_settings_file(&state.settings_file, &v)?;
 
     Ok(location_info(&state))
 }
@@ -2760,7 +2843,7 @@ fn toggle_float_shared(app: &tauri::AppHandle, service: &str) -> Result<bool, St
 
 // macOS/Linux 旧实现（每服务独立窗口）已移除：需求统一为单共享悬浮窗，
 // 全平台都走 toggle_float_shared。
-#[tauri::command]
+// 仅供托盘菜单与全局快捷键内部调用，不开放 IPC（前端切悬浮窗走 toggle_float_for）。
 fn toggle_float(app: tauri::AppHandle) -> Result<bool, String> {
     // 全部视图（托盘入口）
     toggle_float_shared(&app, "")

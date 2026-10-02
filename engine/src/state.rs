@@ -364,7 +364,7 @@ impl EngineState {
         let runners: Vec<RunnerHandle> = self
             .runners
             .write()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .drain()
             .map(|(_, v)| v)
             .collect();

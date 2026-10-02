@@ -1137,9 +1137,12 @@ impl CacheStats {
         let mut emitted = 0usize;
         for rec in &all {
             // 本条费用用"累加之前"的累计值；本条自己尚未计入。
-            if rec.get("status").and_then(|v| v.as_str()) != Some("error")
-                && self.matches_record(rec)
-            {
+            //
+            // error 记录同样计入请求数与费用：写入侧的 update_hourly_summary 逐条计数、
+            // 桌面统计页也把它们算进 requests（另用 errors 单列错误数），而且失败的请求
+            // 同样占用过上游 tokens。曾经在这里跳过 error，会让「JSONL 重放」与
+            // 「summary 回退」两条路径对同一天给出不同数字。
+            if self.matches_record(rec) {
                 let ts = rec.get("timestamp").and_then(|v| v.as_str()).unwrap_or("");
                 let hour = if ts.len() >= 13 { &ts[11..13] } else { "" };
                 let hour_cost = self.replay_record_cost(rec, running);

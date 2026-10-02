@@ -1257,11 +1257,7 @@ pub async fn build_entry_app(
     engine: &Arc<EngineState>,
     entry_svc: &Service,
 ) -> anyhow::Result<Arc<EntryApp>> {
-    let mut cfg = EntrySettings::from_service(entry_svc);
-    // 启动参数 `--entry-accounts` 仅在配置未指定参与账号时作为兜底。
-    if cfg.accounts.is_empty() && !engine.entry_cli_members.is_empty() {
-        cfg.accounts = engine.entry_cli_members.clone();
-    }
+    let cfg = entry_settings_for(engine, Some(entry_svc), &engine.entry_cli_members);
     let port = cfg.port;
     let es = assemble_entry_state(engine, &cfg).await?;
     // 热重载兜底只保留启动参数：配置里的参与账号留空 = 全部账号的动态全集，
@@ -1273,6 +1269,33 @@ pub async fn build_entry_app(
         port,
         (entry_svc.id.clone(), entry_svc.name.clone()),
     ))
+}
+
+/// 解析本次生效的入口设置（启动与热重载共用，避免两条路径各写一遍而走样）。
+///
+/// 顺序即契约：入口服务的字段优先；拿不到入口服务（配置里既没有 `kind = entry`
+/// 的服务、顶层 `entry` 块也没编译出服务）时回退解析顶层 `entry` 块；
+/// `accounts_fallback` 只在配置未指定参与账号时兜底（启动传 `--entry-accounts`，
+/// 热重载传构建时那份，二者同源）。
+fn entry_settings_for(
+    engine: &Arc<EngineState>,
+    entry_svc: Option<&Service>,
+    accounts_fallback: &[String],
+) -> EntrySettings {
+    let mut cfg = match entry_svc {
+        Some(svc) => EntrySettings::from_service(svc),
+        None => {
+            let raw: Value = std::fs::read_to_string(&engine.config_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(|| json!({}));
+            o2a_config::resolve_entry_settings(&raw)
+        }
+    };
+    if cfg.accounts.is_empty() && !accounts_fallback.is_empty() {
+        cfg.accounts = accounts_fallback.to_vec();
+    }
+    cfg
 }
 
 // ---------------------------------------------------------------------------
@@ -1877,7 +1900,8 @@ impl EntryApp {
         self.inner.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// 真实监听端口（绑定后由装配方写入；0 = 未指定，按缺省端口）。
+    /// 入口监听端口：构造时由入口服务声明（0 = 未指定，按缺省端口取 DEFAULT_ENTRY_PORT），
+    /// 与 `state::start_service` 实际绑定的端口同源（绑定后不再回写）。
     pub fn port(&self) -> u16 {
         self.port
     }
@@ -1912,25 +1936,11 @@ impl EntryApp {
         let Some(ctx) = &self.reload else {
             anyhow::bail!("该入口实例不支持热重载");
         };
-        let cfg_raw: Value = std::fs::read_to_string(&ctx.engine.config_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| json!({}));
         // 重载基准 = 磁盘上那条入口服务（顶层 `entry` 块已在加载期编译成服务）。
         let entry_svc = o2a_config::load_config_at(&ctx.engine.config_path)
             .into_iter()
             .find(|s| s.is_entry());
-        let mut entry_cfg = match &entry_svc {
-            Some(svc) => EntrySettings::from_service(svc),
-            None => o2a_config::resolve_entry_settings(&cfg_raw),
-        };
-        if entry_cfg.accounts.is_empty() && !ctx.accounts.is_empty() {
-            entry_cfg.accounts = ctx.accounts.clone();
-        }
-        if let Some(svc) = &entry_svc {
-            *self.identity.write().unwrap_or_else(|e| e.into_inner()) =
-                (svc.id.clone(), svc.name.clone());
-        }
+        let entry_cfg = entry_settings_for(&ctx.engine, entry_svc.as_ref(), &ctx.accounts);
         if entry_cfg.port != self.port {
             tracing::warn!(
                 "[ENTRY] 端口 {} → {}：端口变更需换端口重启（本次仍监听 {}）",
@@ -1942,6 +1952,12 @@ impl EntryApp {
         let es = assemble_entry_state(&ctx.engine, &entry_cfg).await?;
         let n = es.states.len();
         let names = es.candidates.len();
+        // 提交：装配成功之后才写名字表与身份。此前先写 identity 再装配，装配失败会留下
+        // 「名字表是旧的、身份已是新的」半提交态（/status、/health 与记账身份都会短暂混合）。
+        if let Some(svc) = &entry_svc {
+            *self.identity.write().unwrap_or_else(|e| e.into_inner()) =
+                (svc.id.clone(), svc.name.clone());
+        }
         *self.inner.write().unwrap_or_else(|e| e.into_inner()) = es;
         tracing::info!("[ENTRY] 热重载完成：{n} 个转发单元 / {names} 个对外名");
         Ok(n)
@@ -2040,10 +2056,19 @@ fn discovery_response(es: &EntryState, app: &EntryApp) -> Response {
 /// （account 留空 → 读取端不按账号过滤）即可一次拿到全账号口径；
 /// 定价目录、保留期、统计目录都取任一成员单元（同一进程、同一统计目录、同一份配置）。
 fn stats_response(es: &EntryState, app: &EntryApp, query: Option<&str>) -> Response {
-    let period = query_value(query, "period")
-        .filter(|p| p == "hour" || p == "day" || p == "all")
-        .unwrap_or_else(|| "day".to_string());
-    let account = query_value(query, "account").filter(|a| !a.is_empty());
+    // 与普通服务端口的 `/stats`、`/quota` 共用同一套查询串解析（含 %XX 与 '+' 反转义）
+    let q = crate::handlers::query_params(query);
+    let period = match q.get("period").map(String::as_str) {
+        Some("hour") => "hour",
+        Some("day") => "day",
+        Some("all") => "all",
+        _ => "day",
+    }
+    .to_string();
+    let account = q
+        .get("account")
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty());
     let Some(st) = es.states.first() else {
         return json_response(&json!({"error": "no service in entry"}), StatusCode::OK);
     };
@@ -2073,18 +2098,6 @@ fn stats_response(es: &EntryState, app: &EntryApp, query: Option<&str>) -> Respo
         obj.insert("scope".into(), json!("entry"));
     }
     json_response(&out, StatusCode::OK)
-}
-
-/// 取查询串里的某个参数（`?a=1&b=2`；不做百分号解码，口径与普通服务端口的 query 解析一致）。
-fn query_value(query: Option<&str>, key: &str) -> Option<String> {
-    query
-        .and_then(|q| {
-            q.split('&')
-                .filter_map(|kv| kv.split_once('='))
-                .find(|(k, _)| *k == key)
-                .map(|(_, v)| v.to_string())
-        })
-        .filter(|v| !v.is_empty())
 }
 
 /// 聚合级任务快照：任一参与服务有在途流即 active（悬浮窗/状态条驱动）。

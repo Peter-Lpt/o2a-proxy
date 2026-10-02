@@ -57,7 +57,7 @@ async fn reload_services(state: &Arc<EngineState>) -> anyhow::Result<()> {
     let old: HashMap<String, o2a_config::Service> = state
         .runners
         .read()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .map(|(k, r)| {
             (

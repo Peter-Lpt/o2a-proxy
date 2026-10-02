@@ -363,8 +363,12 @@ fn month_cumulative_counts_error_and_other_service_records() {
     .unwrap();
     let stats = CacheStats::new(cfg(&dir, "svc-1", "svc-1", "acc-1"));
 
-    // 读取侧重放：15 号那天本实例没有任何"成功且属于本服务"的记录 → 不参与汇总
-    assert!(stats.load_day_summary(&d15).is_none());
+    // 15 号那天本实例只有一条记录，而且它是失败记录：现在失败记录同样出一天汇总
+    // （请求数与费用都计入，与写入侧 summary 及桌面统计页一致）。
+    let d15_sum = stats
+        .load_day_summary(&d15)
+        .expect("失败记录也要出一天汇总");
+    assert_eq!(d15_sum["daily_total"]["requests"], 1);
     // 16 号那条重算出来的费用必须承认 15 号占的位：ratio 0.25 → 0.00001。
     // 若失败记录或跨服务记录被漏掉（底数只剩 25），ratio 会封顶为 1 → 0.00004。
     let day = stats.load_day_summary(&d16).expect("16 号应有一天汇总");
@@ -374,6 +378,55 @@ fn month_cumulative_counts_error_and_other_service_records() {
         (cost - 0.00001).abs() < 1e-9,
         "失败记录与跨服务记录必须占位：got={cost} want=0.00001 {day}"
     );
+}
+
+/// 失败记录参与日/小时汇总：请求数与 tokens 都计入，且重放路径与写入侧一致。
+///
+/// 写入侧 `update_hourly_summary` 逐条累加（不区分 status），桌面统计页也把 error
+/// 算进 requests 并另用 errors 单列错误数；失败的请求同样占用过上游 tokens。
+/// 读取侧曾经跳过 error，会让「JSONL 重放」与「summary 回退」对同一天给出不同数字。
+#[test]
+fn day_summary_counts_error_records_like_write_side() {
+    let dir = tmp_dir("day-error");
+    fs::write(
+        dir.join("pricing.json"),
+        json!({"prov": {"models": {"m-err": {"tiers": [{"input": 1.0, "output": 2.0}]}}}})
+            .to_string(),
+    )
+    .unwrap();
+    let stats = CacheStats::new(cfg(&dir, "svc-e", "svc-e", "acc-1"));
+    // 成功一条 + 失败一条（失败记录带部分 usage：上游已计费但流中断是真实场景）
+    stats.record("m-err", &usage(1000, 0, 0, 500), None, None, None, false);
+    stats.record(
+        "m-err",
+        &usage(300, 0, 0, 100),
+        Some("upstream HTTP 500"),
+        None,
+        None,
+        false,
+    );
+
+    let day = stats.get_summary("day");
+    let dt = &day["daily_total"];
+    assert_eq!(dt["requests"], 2, "失败记录也要计入请求数：{day}");
+    assert_eq!(dt["total_input_tokens"], 1300);
+    assert_eq!(dt["total_output_tokens"], 600);
+    // 费用按当前价目表重算，失败那条同样计费：(1000+300)/1e6 × 1.0 + (500+100)/1e6 × 2.0
+    let cost = dt["total_cost"].as_f64().unwrap();
+    assert!(
+        (cost - (1300e-6 + 1200e-6)).abs() < 1e-9,
+        "失败记录的费用也要计入：got={cost} {day}"
+    );
+    assert_eq!(stats.get_summary("hour")["requests"], 2);
+
+    // 同一天的写入侧 summary 也是 2 条 —— 两条路径必须一致，否则一致性自检会误报
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    let report = stats
+        .check_day_consistency(&today)
+        .expect("当天有记录，应给出一致性报告");
+    assert_eq!(report.jsonl_records, 2);
+    assert_eq!(report.summary_requests, 2);
+    assert!(report.is_consistent(), "{report:?}");
 }
 
 /// 构造"夹具记录与紧随其后的 record 落在同一秒"的场景，返回新写入的那条记录。
