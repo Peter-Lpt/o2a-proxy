@@ -340,7 +340,8 @@ mod tests {
 
     use crate::handlers::build_router;
     use crate::state::ServiceState;
-    use o2a_config::{ClientKind, ModelPolicy, ModelsMap, ServiceKind};
+    use crate::testutil::service_fixture;
+    use o2a_config::ClientKind;
 
     /// mock 上游：记录每个到达的请求（"方法 路径"），用于断言方法门禁没有转发。
     struct MockUpstream {
@@ -393,59 +394,11 @@ mod tests {
 
     /// anthropic 客户端 + OpenAI 上游 → claude 模式（与 proxy_tests 同一构造口径）。
     fn service(id: &str, openai_url: String) -> o2a_config::Service {
-        o2a_config::Service {
-            id: id.to_string(),
-            name: id.to_string(),
-            account: o2a_config::Account {
-                id: "acc-1".to_string(),
-                name: "账号A".to_string(),
-                api_key: "sk-test".to_string(),
-                openai_url,
-                anthropic_url: String::new(),
-                api: String::new(),
-                quota_source: "auto".to_string(),
-                quota: None,
-                defaults: Default::default(),
-            },
-            client: ClientKind::Anthropic,
-            host: "127.0.0.1".to_string(),
-            port: 0,
-            model: "m-main".to_string(),
-            override_model: true,
-            max_tokens: 4096,
-            api: None,
-            upstream_api: o2a_config::UpstreamApi::OpenaiCompletions,
-            thinking_mode: o2a_config::ThinkingMode::Auto,
-            pricing_mode: o2a_config::PricingMode::Token,
-            pricing_extra: None,
-            pricing_raw: serde_json::Value::String(String::new()),
-            auth_token: String::new(),
-            enabled: true,
-            autostart: false,
-            models: Vec::new(),
-            models_map: ModelsMap::default(),
-            model_policy: ModelPolicy::Clamp,
-            mode_override: None,
-            extra_upstream_headers: Vec::new(),
-            kind: ServiceKind::Upstream,
-            members: Vec::new(),
-            providers: Vec::new(),
-        }
+        service_fixture(id, ClientKind::Anthropic, None, openai_url, String::new())
     }
 
-    async fn spawn_service(mut svc: o2a_config::Service) -> u16 {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .unwrap();
-        let port = listener.local_addr().unwrap().port();
-        svc.host = "127.0.0.1".into();
-        svc.port = port as i64;
-        let st = Arc::new(ServiceState::new(svc, None));
-        let router = build_router(st.clone());
-        tokio::spawn(async move {
-            axum::serve(listener, router).await.unwrap();
-        });
-        port
+    async fn spawn_service(svc: o2a_config::Service) -> u16 {
+        crate::testutil::spawn_service(svc).await.0
     }
 
     async fn call(

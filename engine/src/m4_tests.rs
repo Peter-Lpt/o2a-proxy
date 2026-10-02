@@ -8,89 +8,19 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use axum::response::Response;
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
 
 use crate::handlers::build_router;
 use crate::proxy::StatsMeta;
 use crate::state::ServiceState;
-use o2a_config::{ClientKind, ModelsMap, OpenaiApi, PricingMode, ServiceKind, UpstreamApi};
+use crate::testutil::{
+    data_line, parse_sse, service_fixture, spawn_mock, spawn_service, spawn_service_with_sink,
+    CapturingSink,
+};
+use o2a_config::{ClientKind, ModelsMap, OpenaiApi, PricingMode, UpstreamApi};
 
 // ---------------------------------------------------------------------------
 // 夹具：mock 上游（chat / responses / anthropic 三路由）+ 测试服务
 // ---------------------------------------------------------------------------
-
-struct MockUpstream {
-    addr: String,
-    captured: Arc<Mutex<Vec<(String, Value)>>>, // (uri, body)
-}
-
-async fn spawn_mock(
-    status: u16,
-    lines: Vec<String>,
-    raw_body: Option<Vec<u8>>,
-    delay: Duration,
-) -> MockUpstream {
-    let captured: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
-    let captured_h = captured.clone();
-
-    let handler = move |req: axum::extract::Request| async move {
-        let uri = req.uri().to_string();
-        let body = axum::body::to_bytes(req.into_body(), 1 << 20)
-            .await
-            .unwrap_or_default();
-        let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        captured_h.lock().unwrap().push((uri, payload));
-
-        if let Some(raw) = &raw_body {
-            return Response::builder()
-                .status(StatusCode::from_u16(status).unwrap())
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from(raw.clone()))
-                .unwrap();
-        }
-        if status != 200 {
-            return Response::builder()
-                .status(StatusCode::from_u16(status).unwrap())
-                .body(axum::body::Body::from("boom"))
-                .unwrap();
-        }
-        let (tx, rx) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
-        tokio::spawn(async move {
-            for line in lines {
-                if tx.send(Ok(line.into_bytes())).await.is_err() {
-                    return;
-                }
-                tokio::time::sleep(delay).await;
-            }
-        });
-        Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "text/event-stream")
-            .body(axum::body::Body::from_stream(
-                tokio_stream::wrappers::ReceiverStream::new(rx),
-            ))
-            .unwrap()
-    };
-
-    let app = axum::Router::new()
-        .route("/v1/chat/completions", axum::routing::post(handler.clone()))
-        .route("/v1/responses", axum::routing::post(handler.clone()))
-        .route("/v1/messages", axum::routing::post(handler.clone()))
-        .route("/v1/messages/count_tokens", axum::routing::post(handler))
-        .with_state(());
-
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    MockUpstream {
-        addr: format!("http://{addr}"),
-        captured,
-    }
-}
 
 fn service(
     id: &str,
@@ -99,124 +29,7 @@ fn service(
     openai_url: String,
     anthropic_url: String,
 ) -> o2a_config::Service {
-    o2a_config::Service {
-        id: id.to_string(),
-        name: id.to_string(),
-        account: o2a_config::Account {
-            id: "acc-1".to_string(),
-            name: "账号A".to_string(),
-            api_key: "sk-test".to_string(),
-            openai_url,
-            anthropic_url,
-            api: String::new(),
-            quota_source: "auto".to_string(),
-            quota: None,
-            defaults: Default::default(),
-        },
-        client,
-        host: "127.0.0.1".into(),
-        port: 0,
-        model: "m-main".to_string(),
-        override_model: true,
-        max_tokens: 4096,
-        api,
-        upstream_api: UpstreamApi::OpenaiCompletions,
-        thinking_mode: o2a_config::ThinkingMode::Auto,
-        pricing_mode: PricingMode::Token,
-        pricing_extra: None,
-        pricing_raw: serde_json::Value::String(String::new()),
-        auth_token: String::new(),
-        enabled: true,
-        autostart: false,
-        models: Vec::new(),
-        models_map: ModelsMap::default(),
-        model_policy: o2a_config::ModelPolicy::Clamp,
-        mode_override: None,
-        extra_upstream_headers: Vec::new(),
-        kind: ServiceKind::Upstream,
-        members: Vec::new(),
-        providers: Vec::new(),
-    }
-}
-
-async fn spawn_service(mut svc: o2a_config::Service) -> (u16, Arc<ServiceState>) {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    let port = listener.local_addr().unwrap().port();
-    svc.host = "127.0.0.1".into();
-    svc.port = port as i64;
-    let st = Arc::new(ServiceState::new(svc, None));
-    let router = build_router(st.clone());
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    (port, st)
-}
-
-fn data_line(v: &Value) -> String {
-    format!("data: {v}\n\n")
-}
-
-/// 捕获型统计 sink（验证 record_stats 接线语义）。
-/// (model, upstream_model 占位, usage, error)
-type CapturedRecord = (String, String, Value, Option<String>);
-
-struct CapturingSink(Mutex<Vec<CapturedRecord>>);
-
-impl crate::proxy::StatsSink for CapturingSink {
-    fn record(
-        &self,
-        _svc: &o2a_config::Service,
-        model: &str,
-        usage: &Value,
-        error: Option<&str>,
-        _meta: StatsMeta,
-    ) {
-        self.0.lock().unwrap().push((
-            model.to_string(),
-            String::new(), // upstream_model 由 sink 内部处理；此处验证 model 实参
-            usage.clone(),
-            error.map(String::from),
-        ));
-    }
-}
-
-async fn spawn_service_with_sink(
-    mut svc: o2a_config::Service,
-    sink: Arc<dyn crate::proxy::StatsSink>,
-) -> (u16, Arc<ServiceState>) {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    let port = listener.local_addr().unwrap().port();
-    svc.host = "127.0.0.1".into();
-    svc.port = port as i64;
-    let st = Arc::new(ServiceState::with_sink(svc, None, sink));
-    let router = build_router(st.clone());
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    (port, st)
-}
-
-fn parse_sse(text: &str) -> Vec<(String, Value)> {
-    let mut out = Vec::new();
-    let mut cur_type: Option<String> = None;
-    for line in text.lines() {
-        if let Some(t) = line.strip_prefix("event: ") {
-            cur_type = Some(t.to_string());
-        } else if let Some(d) = line.strip_prefix("data: ") {
-            let v: Value = serde_json::from_str(d.trim()).unwrap_or(Value::Null);
-            let ty = cur_type
-                .clone()
-                .or_else(|| v.get("type").and_then(|t| t.as_str()).map(String::from))
-                .unwrap_or_default();
-            out.push((ty, v));
-            cur_type = None;
-        }
-    }
-    out
+    service_fixture(id, client, api, openai_url, anthropic_url)
 }
 
 // ---------------------------------------------------------------------------
@@ -525,7 +338,7 @@ async fn direct_stream_passthrough_and_usage_capture() {
     tokio::time::sleep(Duration::from_millis(80)).await;
     let recs = sink.0.lock().unwrap();
     assert_eq!(recs.len(), 1, "direct 流式应记一次统计");
-    let (model, _, usage, err) = &recs[0];
+    let (model, usage, err) = &recs[0];
     assert_eq!(model, "m-main"); // direct 用 service.model 记账
     assert!(err.is_none());
     assert_eq!(usage["input_tokens"], 100);
@@ -576,7 +389,7 @@ async fn stats_sink_alias_and_upstream_model() {
 
     let recs = sink.0.lock().unwrap();
     assert_eq!(recs.len(), 1);
-    let (model, _, usage, _) = &recs[0];
+    let (model, usage, _) = &recs[0];
     // sink 收到的是原始模型名（别名反查在 O2aStatsSink 内部做；NoopSink 透传）
     assert_eq!(model, "m-main");
     assert_eq!(usage["input_tokens"], 7);

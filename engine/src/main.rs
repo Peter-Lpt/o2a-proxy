@@ -14,6 +14,7 @@ mod direct;
 mod entry;
 #[cfg(test)]
 mod entry_tests;
+mod forward;
 mod handlers;
 #[cfg(test)]
 mod m4_tests;
@@ -27,6 +28,8 @@ mod state;
 mod stats_sink;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod testutil;
 mod upstream;
 
 use std::process::ExitCode;

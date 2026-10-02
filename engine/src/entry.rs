@@ -578,18 +578,8 @@ impl EntryState {
                 }
             }
             // 账号归并键与展示名（两者都空时回退服务名，避免所有空账号堆进一个桶）
-            let id = svc.account.id.trim();
-            let name = svc.account.name.trim();
-            let mut key = if id.is_empty() {
-                name.to_string()
-            } else {
-                id.to_string()
-            };
-            let mut display = if name.is_empty() {
-                id.to_string()
-            } else {
-                name.to_string()
-            };
+            let mut key = account_key(&svc.account.id, &svc.account.name);
+            let mut display = account_display(&svc.account.id, &svc.account.name);
             if key.is_empty() {
                 key = svc.name.clone();
                 display = svc.name.clone();
@@ -2032,22 +2022,30 @@ pub const ENTRY_ENDPOINTS: [&str; 9] = [
     "/status",
 ];
 
+/// 入口运行事实：发现响应、`/status`、`/health` 共用的那 6 个字段。
+///
+/// 收在一处是因为它们必须逐字一致——新增一个运行事实（比如本批加的 `upstream_*`）如果
+/// 只改了其中一两处，就会出现"`/health` 与 `/status` 对不上"。各响应在此基础上 `insert`
+/// 自己的增量字段。
+fn entry_facts(app: &EntryApp, es: &EntryState) -> serde_json::Map<String, Value> {
+    let (id, name) = app.identity();
+    let mut out = serde_json::Map::new();
+    out.insert("mode".into(), json!("entry"));
+    // 运行事实：真实监听端口（桌面端据此显示与对账，不再用配置里的端口猜）
+    out.insert("port".into(), json!(app.port()));
+    out.insert("entry_id".into(), json!(id));
+    out.insert("entry_name".into(), json!(name));
+    out.insert("services".into(), json!(es.states.len()));
+    out.insert("names".into(), json!(es.candidates.len()));
+    out
+}
+
 /// 根路径的发现响应：列出可用端点与当前装载计数。
 fn discovery_response(es: &EntryState, app: &EntryApp) -> Response {
-    let (id, name) = app.identity();
-    json_response(
-        &json!({
-            "status": "ok",
-            "mode": "entry",
-            "port": app.port(),
-            "entry_id": id,
-            "entry_name": name,
-            "services": es.states.len(),
-            "names": es.candidates.len(),
-            "endpoints": ENTRY_ENDPOINTS,
-        }),
-        StatusCode::OK,
-    )
+    let mut out = entry_facts(app, es);
+    out.insert("status".into(), json!("ok"));
+    out.insert("endpoints".into(), json!(ENTRY_ENDPOINTS));
+    json_response(&Value::Object(out), StatusCode::OK)
 }
 
 /// 入口的 `/stats`：该入口名下**全部账号**的汇总（聚合视图同口径）。
@@ -2109,28 +2107,16 @@ fn status_response(app: &EntryApp, es: &EntryState) -> Response {
         active |= t.active;
         streams += t.active_streams;
     }
-    let (id, name) = app.identity();
-    json_response(
-        &json!({
-            "active": active,
-            "active_streams": streams,
-            // 运行事实：真实监听端口与装载计数（桌面端据此显示与对账，
-            // 不再用配置里的端口猜）
-            "mode": "entry",
-            "port": app.port(),
-            "entry_id": id,
-            "entry_name": name,
-            "services": es.states.len(),
-            "names": es.candidates.len(),
-            "selectable": true,
-            // 上游模型列表拉取的可见性（桌面端与用户据此判断名字表是否完整）：
-            // 失败账号缺席会让裸名静默退化，所以失败清单必须看得见。
-            "upstream_total": es.upstream_total,
-            "upstream_failed": es.upstream_failed,
-            "upstream_names": es.upstream_names,
-        }),
-        StatusCode::OK,
-    )
+    let mut out = entry_facts(app, es);
+    out.insert("active".into(), json!(active));
+    out.insert("active_streams".into(), json!(streams));
+    out.insert("selectable".into(), json!(true));
+    // 上游模型列表拉取的可见性（桌面端与用户据此判断名字表是否完整）：
+    // 失败账号缺席会让裸名静默退化，所以失败清单必须看得见。
+    out.insert("upstream_total".into(), json!(es.upstream_total));
+    out.insert("upstream_failed".into(), json!(es.upstream_failed));
+    out.insert("upstream_names".into(), json!(es.upstream_names));
+    json_response(&Value::Object(out), StatusCode::OK)
 }
 
 // ---------------------------------------------------------------------------
@@ -2153,19 +2139,9 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Respons
     let headers = req.headers().clone();
 
     if path == "/health" {
-        let (id, name) = app.identity();
-        return json_response(
-            &json!({
-                "status": "ok",
-                "mode": "entry",
-                "port": app.port(),
-                "entry_id": id,
-                "entry_name": name,
-                "services": es.states.len(),
-                "names": es.candidates.len(),
-            }),
-            StatusCode::OK,
-        );
+        let mut out = entry_facts(&app, &es);
+        out.insert("status".into(), json!("ok"));
+        return json_response(&Value::Object(out), StatusCode::OK);
     }
     // 一份凭证：匹配任一服务 auth_token 即放行（管理端点同样在鉴权之后）。
     // 逐 token 常量时间比较，不用 Vec::contains（短路比较会泄露 token 前缀）。

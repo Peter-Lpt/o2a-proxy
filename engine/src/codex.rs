@@ -18,13 +18,14 @@ use tokio::sync::mpsc;
 use o2a_config::Service;
 use o2a_convert::{chat_to_responses_json, convert_usage, ResponsesStreamTranslator};
 
+use crate::forward::{forward_with_retry, ErrorShape, Forward, Forwarded};
 use crate::handlers::openai_error_response;
 use crate::proxy::{build_target, stats_meta, upstream_headers};
 use crate::sse_pump::{
     raw_line, send_openai_stream_error, split_line, sse_response, sse_send, PumpOutcome, SseTx,
 };
 use crate::state::{classify, py_truthy, ServiceState, STREAM_TIMEOUT};
-use crate::upstream::{clip, next_chunk_bounded, read_body_timed, send_timed};
+use crate::upstream::{clip, next_chunk_bounded, read_body_timed};
 
 /// codex 请求的统计模型名（对齐 Python：override ? svc.model : req.model or svc.model）。
 fn stats_model(svc: &Service, req: &Value) -> String {
@@ -112,72 +113,30 @@ pub async fn passthrough(
         body.len()
     );
 
-    let rb = st
-        .client
-        .post(&target)
-        .headers(upstream_headers(svc))
-        .body(body.clone());
-    let up = match send_timed(rb).await {
-        Ok(r) => r,
-        Err(fail) => {
-            let msg = fail.message();
-            tracing::error!("[codex] {msg}");
-            st.stats.record(
-                svc,
-                &model,
-                &json!({}),
-                Some(&msg),
-                stats_meta(req_start, None, 0),
-            );
-            return openai_error_response(fail.status(), &format!("upstream error: {msg}"));
-        }
+    // 请求重放必须重建：reqwest::RequestBuilder 不是 Clone
+    let rebuild = || {
+        st.client
+            .post(&target)
+            .headers(upstream_headers(svc))
+            .body(body.clone())
     };
-    // 引擎侧自动重试（st.retry.enabled 时）：可重试错误按退避重放；成功则继续正常处理，失败走透传
-    let up = if up.status() == StatusCode::OK {
-        up
-    } else {
-        let settings = st.retry.clone();
-        let outcome = if settings.enabled {
-            o2a_retry::retry_upstream(&settings, o2a_retry::qianwen::classify, up, || {
-                let rb = st
-                    .client
-                    .post(&target)
-                    .headers(upstream_headers(svc))
-                    .body(body.clone());
-                async move { send_timed(rb).await.map_err(|e| e.message()) }
-            })
-            .await
-        } else {
-            Err(o2a_retry::RetryExhausted::from_response(up).await)
-        };
-        match outcome {
-            Ok(ok) => ok,
-            Err(ex) => {
-                // 原样透传上游错误体，避免丢失 type/code/param（如 429 Retry-After）
-                let status = ex.status;
-                let err = ex.body;
-                tracing::error!("[codex] upstream HTTP {status}: {}", clip(&err, 500));
-                o2a_retry::record_retry_decision(status, &err, o2a_retry::qianwen::classify);
-                let mut resp = openai_error_response(
-                    StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
-                    &format!("upstream error: {err}"),
-                );
-                o2a_retry::attach_retry_after_if_missing(
-                    status,
-                    &err,
-                    resp.headers_mut(),
-                    o2a_retry::qianwen::classify,
-                );
-                st.stats.record(
-                    svc,
-                    &model,
-                    &json!({}),
-                    Some(&format!("upstream HTTP {status}")),
-                    stats_meta(req_start, None, 0),
-                );
-                return resp;
-            }
-        }
+    let up = match forward_with_retry(
+        &st,
+        svc,
+        Forward {
+            tag: "[codex]",
+            shape: ErrorShape::Openai,
+            classify: o2a_retry::qianwen::classify,
+            model: &model,
+            req_start,
+            extra_log: None,
+            rebuild: &rebuild,
+        },
+    )
+    .await
+    {
+        Forwarded::Upstream(up) => up,
+        Forwarded::Failed(resp) => return resp,
     };
 
     if !stream {
@@ -511,72 +470,30 @@ pub async fn openai_stream(
     let is_responses = req.get("input").map(py_truthy).unwrap_or(false);
     let model = stats_model(svc, req);
 
-    let rb = st
-        .client
-        .post(&target)
-        .headers(upstream_headers(svc))
-        .body(chat_body.clone());
-    let up = match send_timed(rb).await {
-        Ok(r) => r,
-        Err(fail) => {
-            let msg = fail.message();
-            tracing::error!("[codex] {msg}");
-            st.stats.record(
-                svc,
-                &model,
-                &json!({}),
-                Some(&msg),
-                stats_meta(req_start, None, 0),
-            );
-            return openai_error_response(fail.status(), &format!("upstream error: {msg}"));
-        }
+    // 请求重放必须重建：reqwest::RequestBuilder 不是 Clone
+    let rebuild = || {
+        st.client
+            .post(&target)
+            .headers(upstream_headers(svc))
+            .body(chat_body.clone())
     };
-    // 引擎侧自动重试（st.retry.enabled 时）：可重试错误按退避重放；成功则继续正常处理，失败走透传
-    let up = if up.status() == StatusCode::OK {
-        up
-    } else {
-        let settings = st.retry.clone();
-        let outcome = if settings.enabled {
-            o2a_retry::retry_upstream(&settings, o2a_retry::qianwen::classify, up, || {
-                let rb = st
-                    .client
-                    .post(&target)
-                    .headers(upstream_headers(svc))
-                    .body(chat_body.clone());
-                async move { send_timed(rb).await.map_err(|e| e.message()) }
-            })
-            .await
-        } else {
-            Err(o2a_retry::RetryExhausted::from_response(up).await)
-        };
-        match outcome {
-            Ok(ok) => ok,
-            Err(ex) => {
-                // 原样透传上游错误体，避免丢失 type/code/param（如 429 Retry-After）
-                let status = ex.status;
-                let err = ex.body;
-                tracing::error!("[codex] upstream HTTP {status}: {}", clip(&err, 500));
-                o2a_retry::record_retry_decision(status, &err, o2a_retry::qianwen::classify);
-                let mut resp = openai_error_response(
-                    StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
-                    &format!("upstream error: {err}"),
-                );
-                o2a_retry::attach_retry_after_if_missing(
-                    status,
-                    &err,
-                    resp.headers_mut(),
-                    o2a_retry::qianwen::classify,
-                );
-                st.stats.record(
-                    svc,
-                    &model,
-                    &json!({}),
-                    Some(&format!("upstream HTTP {status}")),
-                    stats_meta(req_start, None, 0),
-                );
-                return resp;
-            }
-        }
+    let up = match forward_with_retry(
+        &st,
+        svc,
+        Forward {
+            tag: "[codex]",
+            shape: ErrorShape::Openai,
+            classify: o2a_retry::qianwen::classify,
+            model: &model,
+            req_start,
+            extra_log: None,
+            rebuild: &rebuild,
+        },
+    )
+    .await
+    {
+        Forwarded::Upstream(up) => up,
+        Forwarded::Failed(resp) => return resp,
     };
 
     let (tx, rx) = mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(32);
@@ -817,72 +734,30 @@ pub async fn openai_non_stream(
         chat_body.len()
     );
 
-    let rb = st
-        .client
-        .post(&target)
-        .headers(upstream_headers(svc))
-        .body(chat_body.clone());
-    let up = match send_timed(rb).await {
-        Ok(r) => r,
-        Err(fail) => {
-            let msg = fail.message();
-            tracing::error!("[codex] {msg}");
-            st.stats.record(
-                svc,
-                &model,
-                &json!({}),
-                Some(&msg),
-                stats_meta(req_start, None, 0),
-            );
-            return openai_error_response(fail.status(), &format!("upstream error: {msg}"));
-        }
+    // 请求重放必须重建：reqwest::RequestBuilder 不是 Clone
+    let rebuild = || {
+        st.client
+            .post(&target)
+            .headers(upstream_headers(svc))
+            .body(chat_body.clone())
     };
-    // 引擎侧自动重试（st.retry.enabled 时）：可重试错误按退避重放；成功则继续正常处理，失败走透传
-    let up = if up.status() == StatusCode::OK {
-        up
-    } else {
-        let settings = st.retry.clone();
-        let outcome = if settings.enabled {
-            o2a_retry::retry_upstream(&settings, o2a_retry::qianwen::classify, up, || {
-                let rb = st
-                    .client
-                    .post(&target)
-                    .headers(upstream_headers(svc))
-                    .body(chat_body.clone());
-                async move { send_timed(rb).await.map_err(|e| e.message()) }
-            })
-            .await
-        } else {
-            Err(o2a_retry::RetryExhausted::from_response(up).await)
-        };
-        match outcome {
-            Ok(ok) => ok,
-            Err(ex) => {
-                // 原样透传上游错误体，避免丢失 type/code/param（如 429 Retry-After）
-                let status = ex.status;
-                let err = ex.body;
-                tracing::error!("[codex] upstream HTTP {status}: {}", clip(&err, 500));
-                o2a_retry::record_retry_decision(status, &err, o2a_retry::qianwen::classify);
-                let mut resp = openai_error_response(
-                    StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
-                    &format!("upstream error: {err}"),
-                );
-                o2a_retry::attach_retry_after_if_missing(
-                    status,
-                    &err,
-                    resp.headers_mut(),
-                    o2a_retry::qianwen::classify,
-                );
-                st.stats.record(
-                    svc,
-                    &model,
-                    &json!({}),
-                    Some(&format!("upstream HTTP {status}")),
-                    stats_meta(req_start, None, 0),
-                );
-                return resp;
-            }
-        }
+    let up = match forward_with_retry(
+        &st,
+        svc,
+        Forward {
+            tag: "[codex]",
+            shape: ErrorShape::Openai,
+            classify: o2a_retry::qianwen::classify,
+            model: &model,
+            req_start,
+            extra_log: None,
+            rebuild: &rebuild,
+        },
+    )
+    .await
+    {
+        Forwarded::Upstream(up) => up,
+        Forwarded::Failed(resp) => return resp,
     };
     // 状态码先取出：`up` 随后按值交给 read_body_timed，非 JSON 日志要报真实上游状态码
     let up_status = up.status();
@@ -1020,35 +895,17 @@ mod tests {
     use axum::response::Response;
     use serde_json::{json, Value};
 
-    use o2a_config::{ClientKind, ModelsMap, OpenaiApi, PricingMode, ServiceKind, UpstreamApi};
+    use o2a_config::{ClientKind, OpenaiApi, UpstreamApi};
 
     use crate::handlers::build_router;
     use crate::proxy::{StatsMeta, StatsSink};
     use crate::state::ServiceState;
+    use crate::testutil::{
+        parse_sse, serve_router, service_fixture, spawn_raw_upstream, spawn_sse_upstream, Captured,
+        CapturingSink,
+    };
 
     use super::has_usage_tokens;
-
-    /// 捕获型统计 sink：(model, usage, error)。
-    type Captured = (String, Value, Option<String>);
-
-    struct CapturingSink(Mutex<Vec<Captured>>);
-
-    impl crate::proxy::StatsSink for CapturingSink {
-        fn record(
-            &self,
-            _svc: &o2a_config::Service,
-            model: &str,
-            usage: &Value,
-            error: Option<&str>,
-            _meta: StatsMeta,
-        ) {
-            self.0.lock().unwrap().push((
-                model.to_string(),
-                usage.clone(),
-                error.map(String::from),
-            ));
-        }
-    }
 
     /// mock 上游：任意路径都回固定的 JSON 体（非流式分支只读整包 body）。
     async fn spawn_json_upstream(body: Value) -> String {
@@ -1063,58 +920,22 @@ mod tests {
                     .unwrap()
             }
         };
-        let app = axum::Router::new()
-            .route("/{*tail}", axum::routing::post(handler))
-            .with_state(());
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        format!("http://{addr}")
+        serve_router(
+            axum::Router::new()
+                .route("/{*tail}", axum::routing::post(handler))
+                .with_state(()),
+        )
+        .await
     }
 
     fn service(api: OpenaiApi) -> o2a_config::Service {
-        o2a_config::Service {
-            id: "svc-cx-t".into(),
-            name: "svc-cx-t".into(),
-            kind: ServiceKind::Upstream,
-            members: Vec::new(),
-            providers: Vec::new(),
-            account: o2a_config::Account {
-                id: "acc-1".into(),
-                name: "账号A".into(),
-                api_key: "sk-test".into(),
-                openai_url: String::new(),
-                anthropic_url: String::new(),
-                api: String::new(),
-                quota_source: "auto".into(),
-                quota: None,
-                defaults: Default::default(),
-            },
-            client: ClientKind::Openai,
-            host: "127.0.0.1".into(),
-            port: 0,
-            model: "m-main".into(),
-            override_model: true,
-            max_tokens: 4096,
-            api: Some(api),
-            upstream_api: UpstreamApi::OpenaiCompletions,
-            thinking_mode: o2a_config::ThinkingMode::Auto,
-            pricing_mode: PricingMode::Token,
-            pricing_extra: None,
-            pricing_raw: Value::String(String::new()),
-            auth_token: String::new(),
-            enabled: true,
-            autostart: false,
-            models: Vec::new(),
-            models_map: ModelsMap::default(),
-            model_policy: o2a_config::ModelPolicy::Clamp,
-            mode_override: None,
-            extra_upstream_headers: Vec::new(),
-        }
+        service_fixture(
+            "svc-cx-t",
+            ClientKind::Openai,
+            Some(api),
+            String::new(),
+            String::new(),
+        )
     }
 
     /// 起服务并打一次请求，返回 (状态码, 响应体字节, 落到的统计记录)。
@@ -1160,69 +981,6 @@ mod tests {
         let (status, _body, recs) = post_full(svc, upstream_base, inbound_path, inbound_body).await;
         assert_eq!(status, 200);
         recs
-    }
-
-    /// 通用 mock 上游：注册好的 router 绑定随机端口。
-    async fn serve_router(router: axum::Router) -> String {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, router).await.unwrap();
-        });
-        format!("http://{addr}")
-    }
-
-    /// mock 上游：任何路径都回固定的原始字节（用于 200 + 非 JSON 场景）。
-    async fn spawn_raw_upstream(content_type: &'static str, body: Vec<u8>) -> String {
-        let handler = move |_req: axum::extract::Request| {
-            let body = body.clone();
-            async move {
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header("content-type", content_type)
-                    .body(axum::body::Body::from(body))
-                    .unwrap()
-            }
-        };
-        serve_router(
-            axum::Router::new()
-                .route("/{*tail}", axum::routing::post(handler))
-                .with_state(()),
-        )
-        .await
-    }
-
-    /// mock 上游：按行下发 SSE（每行间隔 delay），发完即关闭连接。
-    async fn spawn_sse_upstream(lines: Vec<String>, delay: Duration) -> String {
-        let handler = move |_req: axum::extract::Request| {
-            let lines = lines.clone();
-            async move {
-                let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
-                tokio::spawn(async move {
-                    for line in lines {
-                        if tx.send(Ok(line.into_bytes())).await.is_err() {
-                            return;
-                        }
-                        tokio::time::sleep(delay).await;
-                    }
-                });
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header("content-type", "text/event-stream")
-                    .body(axum::body::Body::from_stream(
-                        tokio_stream::wrappers::ReceiverStream::new(rx),
-                    ))
-                    .unwrap()
-            }
-        };
-        serve_router(
-            axum::Router::new()
-                .route("/{*tail}", axum::routing::post(handler))
-                .with_state(()),
-        )
-        .await
     }
 
     /// Chat 整包透传的非流式分支（api=openai-completions）。
@@ -1278,27 +1036,6 @@ mod tests {
                 .with_state(()),
         )
         .await
-    }
-
-    /// 解析客户端收到的 SSE 文本为 (事件类型, JSON)：
-    /// 类型优先取 `event:` 行，退化为帧体 `type` 字段（整包透传的上游帧只有 data 行）。
-    fn parse_sse(text: &str) -> Vec<(String, Value)> {
-        let mut out = Vec::new();
-        let mut cur_type: Option<String> = None;
-        for line in text.lines() {
-            if let Some(t) = line.strip_prefix("event: ") {
-                cur_type = Some(t.to_string());
-            } else if let Some(d) = line.strip_prefix("data: ") {
-                let v: Value = serde_json::from_str(d.trim()).unwrap_or(Value::Null);
-                let ty = cur_type
-                    .clone()
-                    .or_else(|| v.get("type").and_then(|t| t.as_str()).map(String::from))
-                    .unwrap_or_default();
-                out.push((ty, v));
-                cur_type = None;
-            }
-        }
-        out
     }
 
     /// Responses→Chat 转换后的非流式分支（api=openai-responses + upstream=completions）。

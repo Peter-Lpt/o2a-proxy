@@ -2,152 +2,32 @@
 //! 客户端收到的事件序列 / usage 尾块时序 / 错误响应 / 客户端断连取消上游。
 //! 行为基准：Python engine.py handle_claude_stream / handle_claude_non_stream。
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use axum::response::Response;
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
 
-use crate::handlers::build_router;
-use crate::state::ServiceState;
-use o2a_config::{ClientKind, ModelPolicy, ModelsMap, ServiceKind};
+use crate::testutil::{data_line, parse_sse, service_fixture, spawn_service, MockUpstream};
+use o2a_config::{ClientKind, ModelPolicy, ModelsMap};
 
 // ---------------------------------------------------------------------------
 // 夹具：mock 上游 + 测试服务
 // ---------------------------------------------------------------------------
 
-struct MockUpstream {
-    base: String, // 以 /v1/chat/completions 结尾的完整 openai_url
-    cancelled: Arc<AtomicBool>,
-    captured: Arc<Mutex<Vec<(String, Value)>>>, // (uri, body)
-}
-
-/// 起 mock 上游：POST /v1/chat/completions。
-/// status=200 时按 `lines`（完整 SSE 行，如 "data: {...}\n\n"）逐行下发，
-/// 每行间隔 `delay`；客户端断连（body 流被 drop）时置位 cancelled。
+/// 可编程 SSE mock 的三参适配：不带上游原始体（非流式用 `spawn_mock_raw`）。
 async fn spawn_mock(status: u16, lines: Vec<String>, delay: Duration) -> MockUpstream {
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let captured: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
-    let cancelled_h = cancelled.clone();
-    let captured_h = captured.clone();
-
-    let app = axum::Router::new()
-        .route(
-            "/v1/chat/completions",
-            axum::routing::post(move |req: axum::extract::Request| async move {
-                let uri = req.uri().to_string();
-                let body = axum::body::to_bytes(req.into_body(), 1 << 20)
-                    .await
-                    .unwrap_or_default();
-                let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                captured_h.lock().unwrap().push((uri, payload));
-
-                if status != 200 {
-                    return Response::builder()
-                        .status(StatusCode::from_u16(status).unwrap())
-                        .body(axum::body::Body::from("boom"))
-                        .unwrap();
-                }
-                let (tx, rx) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
-                let cancelled_t = cancelled_h.clone();
-                tokio::spawn(async move {
-                    for line in lines {
-                        if tx.send(Ok(line.into_bytes())).await.is_err() {
-                            // 接收端被 drop：客户端断连，上游被取消
-                            cancelled_t.store(true, Ordering::SeqCst);
-                            return;
-                        }
-                        tokio::time::sleep(delay).await;
-                    }
-                    // 正常结束不置位 cancelled
-                });
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header("content-type", "text/event-stream")
-                    .body(axum::body::Body::from_stream(
-                        tokio_stream::wrappers::ReceiverStream::new(rx),
-                    ))
-                    .unwrap()
-            }),
-        )
-        .with_state(());
-
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    MockUpstream {
-        base: format!("http://{addr}/v1/chat/completions"),
-        cancelled,
-        captured,
-    }
+    crate::testutil::spawn_mock(status, lines, None, delay).await
 }
 
 fn claude_service(id: &str, openai_url: String) -> o2a_config::Service {
-    o2a_config::Service {
-        id: id.to_string(),
-        name: id.to_string(),
-        account: o2a_config::Account {
-            id: "acc-1".to_string(),
-            name: "账号A".to_string(),
-            api_key: "sk-test".to_string(),
-            openai_url,
-            anthropic_url: String::new(),
-            api: String::new(),
-            quota_source: "auto".to_string(),
-            quota: None,
-            defaults: Default::default(),
-        },
-        client: ClientKind::Anthropic, // anthropic 客户端 + openai 端点 → claude 模式
-        host: "127.0.0.1".to_string(),
-        port: 0,
-        model: "m-main".to_string(),
-        override_model: true,
-        max_tokens: 4096,
-        api: None,
-        upstream_api: o2a_config::UpstreamApi::OpenaiCompletions,
-        thinking_mode: o2a_config::ThinkingMode::Auto,
-        pricing_mode: o2a_config::PricingMode::Token,
-        pricing_extra: None,
-        pricing_raw: serde_json::Value::String(String::new()),
-        auth_token: String::new(),
-        enabled: true,
-        autostart: false,
-        models: Vec::new(),
-        models_map: ModelsMap::default(),
-        model_policy: ModelPolicy::Clamp,
-        mode_override: None,
-        extra_upstream_headers: Vec::new(),
-        kind: ServiceKind::Upstream,
-        members: Vec::new(),
-        providers: Vec::new(),
-    }
-}
-
-/// 起被测引擎服务（随机端口）。
-async fn spawn_service(mut svc: o2a_config::Service) -> (u16, Arc<ServiceState>) {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    let port = listener.local_addr().unwrap().port();
-    svc.host = "127.0.0.1".into();
-    svc.port = port as i64;
-    let st = Arc::new(ServiceState::new(svc, None));
-    let router = build_router(st.clone());
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    (port, st)
-}
-
-fn data_line(v: &Value) -> String {
-    format!("data: {v}\n\n")
+    service_fixture(
+        id,
+        ClientKind::Anthropic, // anthropic 客户端 + openai 端点 → claude 模式
+        None,
+        openai_url,
+        String::new(),
+    )
 }
 
 /// POST /v1/messages（Anthropic Messages 载荷）。
@@ -167,26 +47,6 @@ fn anthropic_request(stream: bool) -> Value {
         "stream": stream,
         "messages": [{"role": "user", "content": "hi"}],
     })
-}
-
-/// 解析 SSE 文本为 (event_type, json payload) 列表（event 行缺省时取 data.type）。
-fn parse_sse(text: &str) -> Vec<(String, Value)> {
-    let mut out = Vec::new();
-    let mut cur_type: Option<String> = None;
-    for line in text.lines() {
-        if let Some(t) = line.strip_prefix("event: ") {
-            cur_type = Some(t.to_string());
-        } else if let Some(d) = line.strip_prefix("data: ") {
-            let v: Value = serde_json::from_str(d.trim()).unwrap_or(Value::Null);
-            let ty = cur_type
-                .clone()
-                .or_else(|| v.get("type").and_then(|t| t.as_str()).map(String::from))
-                .unwrap_or_default();
-            out.push((ty, v));
-            cur_type = None;
-        }
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -643,39 +503,9 @@ async fn invalid_json_error_style_by_mode() {
 // 非 SSE 的 mock（非流式用：返回完整 JSON）
 // ---------------------------------------------------------------------------
 
+/// 非流式 mock 适配：固定状态码 + 原始 body（content-type=application/json）。
 async fn spawn_mock_raw(status: u16, body: Vec<u8>) -> MockUpstream {
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let captured: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
-    let captured_h = captured.clone();
-
-    let app = axum::Router::new().route(
-        "/v1/chat/completions",
-        axum::routing::post(move |req: axum::extract::Request| async move {
-            let uri = req.uri().to_string();
-            let b = axum::body::to_bytes(req.into_body(), 1 << 20)
-                .await
-                .unwrap_or_default();
-            captured_h
-                .lock()
-                .unwrap()
-                .push((uri, serde_json::from_slice(&b).unwrap_or(Value::Null)));
-            Response::builder()
-                .status(StatusCode::from_u16(status).unwrap())
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from(body))
-                .unwrap()
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    MockUpstream {
-        base: format!("http://{addr}/v1/chat/completions"),
-        cancelled,
-        captured,
-    }
+    crate::testutil::spawn_mock(status, Vec::new(), Some(body), Duration::ZERO).await
 }
 
 // ---------------------------------------------------------------------------
