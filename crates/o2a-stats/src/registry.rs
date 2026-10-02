@@ -80,13 +80,9 @@ impl StatsRegistry {
             {
                 inst.clone()
             }
-            Some(_) => {
-                // 身份变了：换新实例（定价/月累计缓存随之重建，代价可忽略）
-                let fresh = build();
-                map.insert(key, fresh.clone());
-                fresh
-            }
-            None => {
+            // 首次取用与"身份变了"同路：都换一个新实例（定价/月累计缓存随之重建，
+            // 代价可忽略）。
+            _ => {
                 let fresh = build();
                 map.insert(key, fresh.clone());
                 fresh

@@ -334,7 +334,9 @@ impl Service {
 }
 
 /// 真值判断：None/False/0/空串/空容器 → false。
-pub(crate) fn truthy(v: &Value) -> bool {
+///
+/// 各 crate 都按 Python 风格的 truthiness 判定配置值，实现只保留这一份。
+pub fn truthy(v: &Value) -> bool {
     match v {
         Value::Null => false,
         Value::Bool(b) => *b,
@@ -345,8 +347,8 @@ pub(crate) fn truthy(v: &Value) -> bool {
     }
 }
 
-/// best-effort int 强转。
-pub(crate) fn coerce_int(v: &Value, default: i64) -> i64 {
+/// best-effort int 强转（数字取整、布尔 0/1、字符串按整数解析，失败回退）。
+pub fn coerce_int(v: &Value, default: i64) -> i64 {
     match v {
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {

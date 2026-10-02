@@ -4,7 +4,8 @@
 //! （其中 `fq-*` 三条由新写的公式计算）。
 //! 它保证的是"不再漂移"，不能用来证明口径正确。
 //!
-//! 测试逻辑与 desktop/src-tauri/src/pricing.rs 的 golden_fixtures_parity 一致。
+//! 这份是 golden 的**唯一**执行点：桌面端只 re-export 本 crate（`desktop/src-tauri/src/pricing.rs`），
+//! 不再复制一份同样的用例——复制出来的副本必须手工同步，那正是漂移本身。
 
 use serde_json::Value;
 

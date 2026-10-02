@@ -943,17 +943,9 @@ impl CacheStats {
         }
         let date_str = &hour_str[..10];
         let hour = &hour_str[11..13];
-        let mut summary: Option<Value> = None;
-        for d in self.summary_read_dirs() {
-            let p = d.join(format!("{date_str}.json"));
-            if let Ok(raw) = fs::read_to_string(&p) {
-                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                    summary = Some(v);
-                    break;
-                }
-            }
-        }
-        let Some(summary) = summary else { return };
+        let Some(summary) = self.read_summary_file(date_str) else {
+            return;
+        };
         let Some(h) = summary.get("hours").and_then(|hs| hs.get(hour)) else {
             return;
         };
@@ -1210,17 +1202,7 @@ impl CacheStats {
 
     /// 回退：读取旧 summary JSON（id 目录优先，名字目录兜底），清内部字段。
     fn load_day_summary_file(&self, date_str: &str) -> Option<Value> {
-        let mut summary: Option<Value> = None;
-        for d in self.summary_read_dirs() {
-            let summary_path = d.join(format!("{date_str}.json"));
-            if let Ok(raw) = fs::read_to_string(&summary_path) {
-                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                    summary = Some(v);
-                    break;
-                }
-            }
-        }
-        let summary = summary?;
+        let summary = self.read_summary_file(date_str)?;
 
         let mut hours_list: Vec<Value> = Vec::new();
         let mut daily = [0f64; 6]; // req, in, read, write, out, cost

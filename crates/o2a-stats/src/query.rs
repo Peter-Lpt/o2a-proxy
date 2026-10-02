@@ -134,14 +134,7 @@ pub fn get_account_summary(
             let cur = hours.get(&hid).cloned();
             match cur {
                 Some(mut c) => {
-                    for k in [
-                        "requests",
-                        "total_input_tokens",
-                        "total_cache_read_tokens",
-                        "total_cache_write_tokens",
-                        "total_output_tokens",
-                        "total_cost",
-                    ] {
+                    for k in AGG_KEYS {
                         c[k] = sum_vals(&c[k], &h[k]);
                     }
                     // 近似口径：重复小时的命中率取两者相加除二（不做 token 加权）

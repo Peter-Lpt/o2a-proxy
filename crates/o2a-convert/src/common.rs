@@ -3,37 +3,9 @@
 use o2a_config::{AccountKind, ClientKind, DispatchMode, Service, ThinkingMode};
 use serde_json::{Map, Value};
 
-/// truthy 语义：None/False/0/空串/空容器 → false。
-pub(crate) fn truthy(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64().map(|f| f != 0.0).unwrap_or(false),
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(o) => !o.is_empty(),
-    }
-}
-
-/// best-effort int 强转。
-/// 字符串只接受整数字面量（`"12.5"` 这类非整数形式按失败处理）。
-pub(crate) fn coerce_int(v: &Value, default: i64) -> i64 {
-    match v {
-        Value::Number(n) => n
-            .as_i64()
-            .or_else(|| n.as_f64().map(|f| f.trunc() as i64))
-            .unwrap_or(default),
-        Value::Bool(b) => {
-            if *b {
-                1
-            } else {
-                0
-            }
-        }
-        Value::String(s) => s.trim().parse::<i64>().unwrap_or(default),
-        _ => default,
-    }
-}
+// 两个通用原语的实现只在 o2a-config 里保留一份；这里再导出，保持本 crate 内部
+// `crate::common::{truthy, coerce_int}` 的引用方式不变。
+pub(crate) use o2a_config::{coerce_int, truthy};
 
 /// 键存在语义：键存在（含 null）返回 Some；缺失 None。
 pub(crate) fn key<'a>(m: &'a Map<String, Value>, k: &str) -> Option<&'a Value> {

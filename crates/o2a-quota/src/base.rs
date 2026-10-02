@@ -70,17 +70,8 @@ impl QuotaContext {
     }
 }
 
-/// truthy 判定（o2a-config 的 `truthy` 未导出，此处独立实现）。
-pub(crate) fn truthy(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64().map(|f| f != 0.0).unwrap_or(false),
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(o) => !o.is_empty(),
-    }
-}
+/// truthy 判定：实现只在 o2a-config 里保留一份，这里再导出给各适配器用。
+pub(crate) use o2a_config::truthy;
 
 /// half-even 舍入到 1 位小数（与 o2a-stats::pyround 同款思路；
 /// Rust `{:.1}` 格式化同为 round-half-to-even）。

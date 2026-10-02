@@ -18,7 +18,7 @@ fn v1_context_tier(tiers: &[Value]) -> Vec<Value> {
         let Some(range) = t.get("range").and_then(|v| v.as_str()) else {
             continue;
         };
-        let Some(parsed) = parse_range_py(range) else {
+        let Some(parsed) = crate::entry::parse_range(range) else {
             continue;
         };
         let mut spec = Map::new();
@@ -97,44 +97,6 @@ fn format_g(v: f64) -> String {
             format!("{}e-{:02}", m, -exp_val)
         }
     }
-}
-
-/// 解析 v1 range："0-256K" / "unlimited"
-/// → (low, upto)；upto=None 表示无上限；解析失败返回 None。
-pub fn parse_range_py(text: &str) -> Option<(i64, Option<i64>)> {
-    let t = text.trim().to_lowercase();
-    if t == "unlimited" || t == "∞" || t == "*" {
-        return Some((0, None));
-    }
-    if !t.contains('-') {
-        return None;
-    }
-    let num = |part: &str| -> Option<i64> {
-        let p = part.trim();
-        if p.is_empty() {
-            return None;
-        }
-        let last = p.chars().last()?;
-        let mult: i64 = match last {
-            'k' | 'K' => 1024,
-            'm' | 'M' => 1024 * 1024,
-            'g' | 'G' => 1024 * 1024 * 1024,
-            _ => 1,
-        };
-        let head = if mult > 1 && p.len() > 1 {
-            &p[..p.len() - 1]
-        } else {
-            p
-        };
-        head.trim()
-            .parse::<f64>()
-            .ok()
-            .map(|v| (v * mult as f64) as i64)
-    };
-    let (low_s, high_s) = t.split_once('-')?;
-    let low = num(low_s).unwrap_or(0);
-    let high = num(high_s)?;
-    Some((low, Some(high)))
 }
 
 /// v1 tier → v2 components（烘焙缺省缓存比例，保持结果一致）。

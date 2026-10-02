@@ -700,14 +700,30 @@ fn parse_thinking_mode(v: Option<&Value>, svc_name: &str) -> ThinkingMode {
 /// - config.json 不存在/解析失败 → 空服务列表；仅配 DASHSCOPE_API_KEY 时回退单服务
 /// - 旧结构（services 内嵌 openai_base_url/key）与账号引用缺失 → 自动迁移生成账号
 /// - 字段非法一律警告 + 回退默认；services[].mode 非法 → 该服务整体跳过
+/// - 有写盘副作用：缺失的服务 id 会被补全并写回 config.json / service_ids.json
 pub fn load_config_at(config_path: &Path) -> Vec<Service> {
+    load_config_at_inner(config_path, true)
+}
+
+/// 只读版本：解析规则与 [`load_config_at`] 完全一致，但**不触发 service_ids 惰性写回**。
+///
+/// 读取端不得有写盘副作用——桌面端每次统计查询都会读一遍配置，用 [`load_config_at`]
+/// 会让一次"看统计"顺带改写用户的 config.json。写回只发生在引擎启动与桌面端保存配置
+/// 这两条显式路径上。
+pub fn load_config_readonly_at(config_path: &Path) -> Vec<Service> {
+    load_config_at_inner(config_path, false)
+}
+
+fn load_config_at_inner(config_path: &Path, writeback: bool) -> Vec<Service> {
     let mut services: Vec<Service> = Vec::new();
 
     let raw = fs::read_to_string(config_path).unwrap_or_default();
     let mut config: Value = serde_json::from_str(&raw).unwrap_or(Value::Object(Map::new()));
 
     if config.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
-        ensure_service_ids(config_path, &mut config);
+        if writeback {
+            ensure_service_ids(config_path, &mut config);
+        }
 
         let services_raw = config
             .get("services")
