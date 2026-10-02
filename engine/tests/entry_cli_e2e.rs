@@ -1836,6 +1836,7 @@ fn client_protocol_matrix_with_responses_upstream() {
     );
 
     // ---- 上游侧：只有两次 Responses 透传打到 /v1/responses，且请求体是 Responses 形状
+    //      （3×3 矩阵至此完整：Chat / Anthropic 两种入站在 Responses 上游上都是 400 且不转发）
     let hits = mock.hits.lock().unwrap().clone();
     assert_eq!(hits.len(), 2, "被拒绝的两种入站不该转发: {hits:?}");
     for (path, payload) in &hits {
