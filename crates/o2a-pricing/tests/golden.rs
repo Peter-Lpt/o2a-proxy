@@ -9,7 +9,7 @@
 
 use serde_json::Value;
 
-use o2a_pricing::resolve_cost;
+use o2a_pricing::{resolve_cost, TokenUsage};
 
 fn golden_path() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -111,19 +111,16 @@ fn golden_fixtures_parity() {
             .get("service_id")
             .and_then(|v| v.as_str())
             .unwrap_or("");
+        let num = |k: &str| usage.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
         let total = resolve_cost(
             &pricing,
             model,
-            usage.get("input").and_then(|v| v.as_i64()).unwrap_or(0),
-            usage
-                .get("cache_read")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0),
-            usage
-                .get("cache_write")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0),
-            usage.get("output").and_then(|v| v.as_i64()).unwrap_or(0),
+            TokenUsage {
+                input: num("input"),
+                cache_read: num("cache_read"),
+                cache_write: num("cache_write"),
+                output: num("output"),
+            },
             &keys,
             sid,
             ctx.as_ref(),

@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{NaiveDate, NaiveTime};
 use o2a_config::Account;
 use o2a_quota::adapters::{
     codex::OpenAICodexAdapter,
@@ -726,7 +726,3 @@ fn token_from_file_three_shapes() {
         let _ = expect_access;
     }
 }
-
-// NaiveDateTime 保留引用（部分测试夹具可能需要）
-#[allow(dead_code)]
-fn _t(_n: NaiveDateTime) {}

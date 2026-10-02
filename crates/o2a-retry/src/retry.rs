@@ -76,7 +76,6 @@ impl Retry {
     }
 
     /// 类别描述（指标上报/日志用）。
-    #[allow(dead_code)]
     pub fn reason(&self) -> String {
         match self {
             Retry::Retryable(cat) => format!("retryable({cat:?})"),
@@ -111,7 +110,7 @@ impl ErrorInfo {
     }
 
     /// 用通用规则判定（HTTP 层面；无厂商错误码表）。
-    #[allow(dead_code)] // 公开 API:厂商分类表未覆盖时调用方可直接使用
+    #[allow(dead_code, reason = "公开 API：厂商分类表未覆盖时调用方直接用它判定")]
     pub fn classify(&self) -> Retry {
         classify(
             self.status,
@@ -220,8 +219,8 @@ impl Backoff {
             .unwrap_or(0x9E37_79B9_7F4A_7C15)
     }
 
-    /// 确定性策略（测试用）。
-    #[allow(dead_code)]
+    /// 确定性策略（测试用：固定抖动比与种子，让退避可断言）。
+    #[cfg(test)]
     pub fn sealed(
         max_attempts: usize,
         base: Duration,
@@ -259,7 +258,6 @@ impl Backoff {
     }
 
     /// 重试次数是否已耗尽（0 = 不限制）。
-    #[allow(dead_code)]
     pub fn exhausted(&self, attempt: usize) -> bool {
         self.max_attempts > 0 && attempt > self.max_attempts
     }

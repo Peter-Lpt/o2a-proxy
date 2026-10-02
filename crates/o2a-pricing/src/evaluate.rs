@@ -272,21 +272,34 @@ fn window_matches(w: &Value, wd: &str, hhmm: &str) -> bool {
     }
 }
 
+/// 一次请求的四类 token 用量。
+///
+/// 收成结构体是因为 `input/cache_read/cache_write/output` 四个 `i64` 按位置传时，
+/// 把 read 与 write 传反编译器不会报错，只会静默算错钱；调用点自带字段名后不会再看错。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub input: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub output: i64,
+}
+
 /// 一步到位：resolve + evaluate。未命中返回 0.0。
 /// ctx 携带 timestamp（记录本地时间）与 meta，供 schedule / batch 判定。
-// 参数保持扁平、不合并为结构体，与既有调用侧签名对齐。
-#[allow(clippy::too_many_arguments)]
 pub fn resolve_cost(
     pricing: &Value,
     model: &str,
-    input: i64,
-    read: i64,
-    write: i64,
-    output: i64,
+    usage: TokenUsage,
     account_keys: &[String],
     service_id: &str,
     ctx: Option<&Value>,
 ) -> f64 {
+    let TokenUsage {
+        input,
+        cache_read: read,
+        cache_write: write,
+        output,
+    } = usage;
     let ts = ctx
         .and_then(|c| c.get("timestamp"))
         .and_then(|v| v.as_str());

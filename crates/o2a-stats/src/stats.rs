@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local, Timelike};
 use serde_json::{json, Map, Value};
 
-use o2a_pricing::resolve_cost;
+use o2a_pricing::{resolve_cost, TokenUsage};
 
 use crate::pyround::{py_round, thousands};
 use crate::replay::{record_account, record_tokens};
@@ -603,10 +603,12 @@ impl CacheStats {
         resolve_cost(
             &pricing,
             model,
-            usage.input_tokens,
-            usage.cache_read_input_tokens,
-            usage.cache_creation_input_tokens,
-            usage.output_tokens,
+            TokenUsage {
+                input: usage.input_tokens,
+                cache_read: usage.cache_read_input_tokens,
+                cache_write: usage.cache_creation_input_tokens,
+                output: usage.output_tokens,
+            },
             &keys,
             &self.cfg.service_id,
             Some(&Value::Object(ctx)),

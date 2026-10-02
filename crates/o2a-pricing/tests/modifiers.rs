@@ -11,17 +11,19 @@
 
 use serde_json::{json, Value};
 
-use o2a_pricing::resolve_cost;
+use o2a_pricing::{resolve_cost, TokenUsage};
 
 /// 一笔请求：输入 1M、输出 0.5M、缓存读 0.2M、缓存写 0.1M。
 fn cost(pricing: &Value, model: &str) -> f64 {
     resolve_cost(
         pricing,
         model,
-        1_000_000,
-        200_000,
-        100_000,
-        500_000,
+        TokenUsage {
+            input: 1_000_000,
+            cache_read: 200_000,
+            cache_write: 100_000,
+            output: 500_000,
+        },
         &[],
         "",
         None,

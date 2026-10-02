@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use o2a_pricing::resolve_cost;
+use o2a_pricing::{resolve_cost, TokenUsage};
 use serde_json::{json, Map, Value};
 
 /// 重算一条记录费用所需的差异项（两侧只有这几项不同）。
@@ -107,10 +107,12 @@ pub fn replay_cost(rec: &Value, ctx: &ReplayCtx<'_>) -> f64 {
     resolve_cost(
         ctx.pricing,
         model,
-        input,
-        read,
-        write,
-        output,
+        TokenUsage {
+            input,
+            cache_read: read,
+            cache_write: write,
+            output,
+        },
         &keys,
         service_id,
         Some(&Value::Object(c)),

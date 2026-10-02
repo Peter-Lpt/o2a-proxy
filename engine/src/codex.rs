@@ -60,7 +60,10 @@ fn has_usage_tokens(converted: &Value) -> bool {
 // 整包透传（Chat / Responses 共用）
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "转发入口的参数是并列的分支旋钮；收进结构体属于后续结构整改（见 docs 审查报告）"
+)]
 pub async fn passthrough(
     st: Arc<ServiceState>,
     svc: &Service,
@@ -555,7 +558,10 @@ pub async fn openai_stream(
 
 /// openai_stream 泵：Responses 入走翻译器 / Chat 入逐行透传。
 /// 结束语义在调用方 finally 统一处理（三路都记统计），仅 ClientGone 需感知。
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "5 个出参目前逐个传引用；收进 PumpState 属于后续结构整改（见 docs 审查报告）"
+)]
 async fn pump_openai(
     mut up: reqwest::Response,
     tx: &SseTx,

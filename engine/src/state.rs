@@ -156,7 +156,7 @@ impl ServiceState {
     }
 
     /// 用指定重试设置构造（测试注入用；生产路径由 EngineState 解析后赋值）。
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn with_retry(
         service: Service,
         engine: Option<Weak<EngineState>>,
