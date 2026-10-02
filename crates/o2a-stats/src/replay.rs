@@ -5,6 +5,10 @@
 //! 这套 ctx 组装曾经在两侧各写一遍，并因此真的分叉过一次 —— 桌面端漏了记录里的账号显示名
 //! 快照，账号改名后两端对同一批记录算出不同金额。所以收在这里，两侧只负责填下面这些差异项。
 
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
 use o2a_pricing::resolve_cost;
 use serde_json::{json, Map, Value};
 
@@ -111,4 +115,83 @@ pub fn replay_cost(rec: &Value, ctx: &ReplayCtx<'_>) -> f64 {
         service_id,
         Some(&Value::Object(c)),
     )
+}
+
+/// 一条记录的 tokens 总量（输入 + 缓存读 + 缓存写 + 输出）。
+///
+/// 月累计、日汇总、桌面端逐日累加都用这一个口径；读端自己拼加和迟早会漏掉某一项。
+pub fn record_tokens(rec: &Value) -> i64 {
+    let get = |k: &str| rec.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
+    get("input_tokens")
+        + get("cache_read_tokens")
+        + get("cache_write_tokens")
+        + get("output_tokens")
+}
+
+/// 记录所属账号（缺失 = 空串）。
+pub fn record_account(rec: &Value) -> &str {
+    rec.get("account").and_then(|v| v.as_str()).unwrap_or("")
+}
+
+/// 某月「账号 → 日期 → tokens」合计（日期取自文件名 `YYYY-MM-DD.jsonl`，
+/// **文件名字典序即追加顺序**，也是月累计的口径）。
+///
+/// 不建目录、不清文件、不按账号过滤，因此读取端可以直接用；它只回答"这个月每个账号
+/// 每天用了多少 tokens"。算 `free_quota` / `cumulative_tier` 的"本条之前"累计时，
+/// 先用 [`month_seed_before`] 取更早日期的种子，当日再按行序累加。
+pub fn month_tokens_by_account(
+    stats_dir: &Path,
+    month: &str,
+) -> BTreeMap<String, BTreeMap<String, i64>> {
+    let mut out: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
+    let prefix = format!("{month}-");
+    let Ok(entries) = fs::read_dir(stats_dir) else {
+        return out;
+    };
+    let mut files: Vec<(String, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !(name.starts_with(&prefix) && name.ends_with(".jsonl")) {
+                return None;
+            }
+            Some((name.trim_end_matches(".jsonl").to_string(), e.path()))
+        })
+        .collect();
+    files.sort();
+    for (date, path) in files {
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in content.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(rec) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            *out.entry(record_account(&rec).to_string())
+                .or_default()
+                .entry(date.clone())
+                .or_insert(0) += record_tokens(&rec);
+        }
+    }
+    out
+}
+
+/// 某账号在 `date` **之前**（不含当日）的当月 tokens 合计，即月累计的种子。
+pub fn month_seed_before(
+    view: &BTreeMap<String, BTreeMap<String, i64>>,
+    account: &str,
+    date: &str,
+) -> i64 {
+    view.get(account)
+        .map(|days| {
+            days.iter()
+                .take_while(|(d, _)| d.as_str() < date)
+                .map(|(_, t)| *t)
+                .sum()
+        })
+        .unwrap_or(0)
 }

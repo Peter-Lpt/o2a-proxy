@@ -300,87 +300,24 @@ impl ServicePricing {
 /// 因此缓存键只需月份，与具体日期无关。
 pub struct MonthCum {
     month: String,
-    /// account → [(日期, 该日 tokens)]（日期升序）
-    per_day: std::collections::HashMap<String, Vec<(String, f64)>>,
+    /// 账号 → 日期 → 该日 tokens（日期升序 = 追加顺序）。实现见
+    /// `o2a_stats::month_tokens_by_account`：扫盘与求和的口径都在 crate 里，
+    /// 读取端不再自己遍历 JSONL。
+    per_day: BTreeMap<String, BTreeMap<String, i64>>,
 }
 
 impl MonthCum {
-    /// 该账号在 `date` 之前（不含当日）的当月 tokens 合计。
-    pub fn seed_before(&self, account: &str, date: &str) -> f64 {
-        match self.per_day.get(account) {
-            Some(days) => days
-                .iter()
-                .take_while(|(d, _)| d.as_str() < date)
-                .map(|(_, t)| *t)
-                .sum(),
-            None => 0.0,
+    /// 扫当月 JSONL 建视图（按月份缓存由调用方负责）。
+    fn load(dir: &Path, month: &str) -> Self {
+        Self {
+            month: month.to_string(),
+            per_day: o2a_stats::month_tokens_by_account(dir, month),
         }
     }
-}
 
-/// 从当月 jsonl 构建 MonthCum：按 (账号, 文件日期) 汇总当日 tokens，
-/// 供读取方取"更早日期"的种子（当日内部按行序累加）。
-fn build_month_cum(dir: &Path, month_prefix: &str) -> MonthCum {
-    let mut per_acc: std::collections::HashMap<String, Vec<(String, f64)>> = Default::default();
-    for entry in std::fs::read_dir(dir).into_iter().flatten() {
-        let Ok(entry) = entry else { continue };
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !(name.starts_with(&format!("{month_prefix}-")) && name.ends_with(".jsonl")) {
-            continue;
-        }
-        let Ok(s) = std::fs::read_to_string(entry.path()) else {
-            continue;
-        };
-        // 日期取自文件名（YYYY-MM-DD.jsonl）：追加顺序就是文件名字典序
-        let date = name.trim_end_matches(".jsonl").to_string();
-        for line in s.lines() {
-            let Ok(rec) = serde_json::from_str::<Value>(line.trim()) else {
-                continue;
-            };
-            let acc = rec
-                .get("account")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let tokens = (rec
-                .get("input_tokens")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0)
-                + rec
-                    .get("cache_read_tokens")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0)
-                + rec
-                    .get("cache_write_tokens")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0)
-                + rec
-                    .get("output_tokens")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0)) as f64;
-            per_acc.entry(acc).or_default().push((date.clone(), tokens));
-        }
-    }
-    // 按 (账号, 日期) 聚合：读取方用 seed_before(账号, 当日) 拿"更早日期"的种子，
-    // 当日内部再按行序累加。
-    let mut per_day: std::collections::HashMap<String, std::collections::BTreeMap<String, f64>> =
-        Default::default();
-    for (acc, list) in per_acc {
-        for (date, tokens) in list {
-            *per_day
-                .entry(acc.clone())
-                .or_default()
-                .entry(date)
-                .or_insert(0.0) += tokens;
-        }
-    }
-    let per_day = per_day
-        .into_iter()
-        .map(|(acc, days)| (acc, days.into_iter().collect::<Vec<_>>()))
-        .collect();
-    MonthCum {
-        month: month_prefix.to_string(),
-        per_day,
+    /// 该账号在 `date` 之前（不含当日）的当月 tokens 合计。
+    fn seed_before(&self, account: &str, date: &str) -> f64 {
+        o2a_stats::month_seed_before(&self.per_day, account, date) as f64
     }
 }
 
@@ -413,11 +350,7 @@ fn read_records(
                     rec["service"] = json!(name);
                 }
             }
-            //  别名：计价用上游名（记录层携带 upstream_model），展示用对外名
-            let input = rec["input_tokens"].as_i64().unwrap_or(0);
-            let read = rec["cache_read_tokens"].as_i64().unwrap_or(0);
-            let write = rec["cache_write_tokens"].as_i64().unwrap_or(0);
-            let output = rec["output_tokens"].as_i64().unwrap_or(0);
+            // 计价用上游名、tokens 四项都从记录里取，两类口径都在 o2a-stats
             let account = rec["account"].as_str().unwrap_or("").to_string();
             // 计价口径：记录里的快照优先（账号直达等合成单元不在 services[] 里，
             // 只按服务名判定会把订阅制账号的费用按量重算），缺失时回退旧口径。
@@ -444,7 +377,7 @@ fn read_records(
             } else {
                 0.0
             };
-            let rec_tokens = (input + read + write + output) as f64;
+            let rec_tokens = o2a_stats::record_tokens(&rec) as f64;
             if in_month {
                 *running.entry(account.clone()).or_default() += rec_tokens;
             }
@@ -946,7 +879,7 @@ fn get_stats_impl(
         // 日期串恒为 YYYY-MM-DD，前 7 位即月份键
         let month_cum = cum_by_month
             .entry(ds[..7].to_string())
-            .or_insert_with(|| build_month_cum(dir, &ds[..7]));
+            .or_insert_with(|| MonthCum::load(dir, &ds[..7]));
         let mut recs = Vec::new();
         for r in read_records(
             dir,
@@ -1310,7 +1243,7 @@ fn get_live_impl(
     let aliases = load_account_aliases(dir);
     let service_pricing = ServicePricing::load(dir);
     let today_str = chrono::Local::now().format("%Y-%m-%d").to_string();
-    let month_cum = build_month_cum(dir, &today_str[..7]);
+    let month_cum = MonthCum::load(dir, &today_str[..7]);
     // 按完整时间戳降序取最近 80 条：时间戳是 0 填充 ISO 字符串，字典序即时间序，
     // 不依赖 jsonl 行顺序（写进程时钟抖动/交错时依然严格按时间排序）；
     // 再按 timestamp 的日期段过滤：当天文件里可能残留跨天写入的旧时间戳记录
@@ -1394,7 +1327,7 @@ pub fn get_daily(
         let ds = d.format("%Y-%m-%d").to_string();
         let month_cum = cum_by_month
             .entry(ds[..7].to_string())
-            .or_insert_with(|| build_month_cum(dir, &ds[..7]));
+            .or_insert_with(|| MonthCum::load(dir, &ds[..7]));
         let recs = read_records(
             dir,
             &ds,

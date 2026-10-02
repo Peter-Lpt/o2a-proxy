@@ -11,5 +11,8 @@ pub mod stats;
 pub use pyround::{py_round, thousands};
 pub use query::{get_account_summary, ServiceSummaryRef, StatsEnv};
 pub use registry::{is_cache_stats_enabled, StatsRegistry};
-pub use replay::{replay_cost, ReplayCtx};
+pub use replay::{
+    month_seed_before, month_tokens_by_account, record_account, record_tokens, replay_cost,
+    ReplayCtx,
+};
 pub use stats::{CacheStats, CacheStatsConfig, ConsistencyReport, Usage};

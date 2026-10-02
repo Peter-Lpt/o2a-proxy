@@ -191,6 +191,59 @@ fn summary_query_day_hour() {
     assert_eq!(all["total"]["requests"], 3);
 }
 
+/// 月份视图：只扫本月的 `YYYY-MM-DD.jsonl`，按（账号, 日期）汇总四类 tokens，
+/// **不按实例账号过滤**（读取端要拿全部账号的种子）；`month_seed_before` 只算更早日期。
+#[test]
+fn month_view_by_account_and_seed() {
+    let dir = tmp_dir("month-view");
+    let month = Local::now().format("%Y-%m").to_string();
+    let d10 = format!("{month}-10");
+    let d11 = format!("{month}-11");
+    // 10 号：acc-1 两条（1+2=3、3+4=7 → 当日 10）、acc-2 一条（100）
+    fs::write(
+        dir.join(format!("{d10}.jsonl")),
+        format!(
+            "{}\n{}\n{}\n",
+            json!({"timestamp": format!("{d10}T01:00:00"), "account": "acc-1", "service": "s",
+                   "input_tokens": 1, "output_tokens": 2}),
+            json!({"timestamp": format!("{d10}T02:00:00"), "account": "acc-1", "service": "s",
+                   "input_tokens": 3, "output_tokens": 4}),
+            json!({"timestamp": format!("{d10}T03:00:00"), "account": "acc-2", "service": "s",
+                   "input_tokens": 100}),
+        ),
+    )
+    .unwrap();
+    // 11 号：acc-1 一条（50）
+    fs::write(
+        dir.join(format!("{d11}.jsonl")),
+        format!(
+            "{}\n",
+            json!({"timestamp": format!("{d11}T01:00:00"), "account": "acc-1", "service": "s",
+                   "input_tokens": 50})
+        ),
+    )
+    .unwrap();
+    // 别的月份、以及非 .jsonl 的文件都不该被算进来
+    fs::write(
+        dir.join("2000-01-01.jsonl"),
+        format!("{}\n", json!({"account": "acc-1", "input_tokens": 9999})),
+    )
+    .unwrap();
+    fs::write(dir.join(format!("{d10}.json")), "{}").unwrap();
+
+    let view = o2a_stats::month_tokens_by_account(&dir, &month);
+    assert_eq!(view["acc-1"][&d10], 10, "同日多条按账号累加：{view:?}");
+    assert_eq!(view["acc-2"][&d10], 100);
+    assert_eq!(view["acc-1"][&d11], 50);
+    assert!(!view["acc-1"].contains_key("2000-01-01"), "别的月份不计入");
+
+    // 种子只算"更早日期"，与具体日期无关地复用同一份视图
+    assert_eq!(o2a_stats::month_seed_before(&view, "acc-1", &d11), 10);
+    assert_eq!(o2a_stats::month_seed_before(&view, "acc-1", &d10), 0);
+    assert_eq!(o2a_stats::month_seed_before(&view, "acc-2", &d11), 100);
+    assert_eq!(o2a_stats::month_seed_before(&view, "acc-9", &d11), 0);
+}
+
 /// 无数据时的 day/hour 形状。
 #[test]
 fn empty_summary_shapes() {

@@ -16,6 +16,7 @@ use serde_json::{json, Map, Value};
 use o2a_pricing::resolve_cost;
 
 use crate::pyround::{py_round, thousands};
+use crate::replay::{record_account, record_tokens};
 
 /// 单次请求 usage 输入（Anthropic 语义字段，缺省 0）。
 #[derive(Debug, Clone, Copy, Default)]
@@ -90,19 +91,7 @@ struct MonthCumCache {
 }
 
 /// 记录的账号（缺失按空串，与写入侧的过滤口径一致）。
-fn record_account(rec: &Value) -> &str {
-    rec.get("account").and_then(|v| v.as_str()).unwrap_or("")
-}
-
 /// 一条记录的 4 类 token 之和（额度冲抵 / 累计口径：input + cache_read + cache_write + output）。
-fn record_tokens(rec: &Value) -> i64 {
-    let get = |k: &str| rec.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
-    get("input_tokens")
-        + get("cache_read_tokens")
-        + get("cache_write_tokens")
-        + get("output_tokens")
-}
-
 /// 时间戳 → 自然月（`YYYY-MM`）。时间戳只用来定月份，不参与先后判定；
 /// 格式不足 7 位时回退当前月（老调用方可能传空串）。
 fn month_of_ts(ts: &str) -> String {
