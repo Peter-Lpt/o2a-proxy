@@ -45,21 +45,116 @@ export function entryDisplayNameOf(
   );
 }
 
-/** 从入口服务派生配置页镜像：字段与 `entry` 块一一对应（缺省值在 ensureEntryMirror 里补）。 */
+// ---------- 镜像 ↔ 服务的字段映射（唯一出处） ----------
+// 以前"服务 → 镜像"有两份等价实现（entryMirrorFromService 派生、PanelApp.syncEntryFromExplicitService
+// 原地同步），"镜像 → 服务"还有一份（PanelApp.syncExplicitEntryService）：改字段要改三处、极易漏。
+// 现在三个方向都只读这张表，字段名与类型判据不可能再分叉（尤其是显示名 comment）。
+
+/** 字段类型：决定同步时"源值算不算有效"与"目标现有值能不能被覆盖"。 */
+export type MirrorFieldKind = "boolean" | "number" | "string" | "array" | "object";
+
+/** 镜像字段 ↔ 服务字段；`kind` 决定同步时是否要求类型匹配。 */
+export const MIRROR_FIELDS: Array<
+  [mirror: string, service: string, kind: MirrorFieldKind]
+> = [
+  ["enabled", "enabled", "boolean"],
+  // 服务形状里"随应用自动监听"叫 autostart；配置页沿用 listen 的说法
+  ["listen", "autostart", "boolean"],
+  ["port", "listen_address", "number"],
+  ["auth_token", "auth_token", "string"],
+  ["accounts", "members", "array"],
+  ["models", "models", "array"],
+  ["model", "model", "string"],
+  ["override_model", "override_model", "boolean"],
+  ["providers", "providers", "object"],
+  // 显示名：必须双向同步，否则统计页/标签栏（entryDisplayNameOf）与校验文案（entryAsService）
+  // 会对同一个聚合给出两个名字，重名检查可能"撞了却不提示"。
+  ["comment", "comment", "string"],
+];
+
+/** `mirrorFromService` 派生时，服务侧缺失或类型不符时用的缺省值（缺省语义只在这里）。 */
+const MIRROR_DEFAULTS: Record<string, any> = {
+  enabled: false,
+  listen: true, // 缺省 = 启用即自动监听
+  port: DEFAULT_ENTRY_PORT,
+  auth_token: "",
+  accounts: [],
+  models: [],
+  model: "",
+  override_model: false,
+  providers: {},
+  comment: "",
+};
+
+/** 源字段的值按该 kind 算不算有效（number 沿用面板口径：> 0 才算填过）。 */
+function sourceFitsKind(v: any, kind: MirrorFieldKind): boolean {
+  if (kind === "boolean") return typeof v === "boolean";
+  if (kind === "number") return Number(v) > 0;
+  if (kind === "string") return typeof v === "string";
+  if (kind === "array") return Array.isArray(v);
+  return !!v && typeof v === "object";
+}
+
+/** 目标字段现有值的类型是否与 kind 相容；未设置（undefined / null）视为可写。 */
+function targetFitsKind(v: any, kind: MirrorFieldKind): boolean {
+  if (v === undefined || v === null) return true;
+  if (kind === "boolean") return typeof v === "boolean";
+  if (kind === "number") return typeof v === "number" && Number.isFinite(v);
+  if (kind === "string") return typeof v === "string";
+  if (kind === "array") return Array.isArray(v);
+  return !!v && typeof v === "object";
+}
+
+/** 按 kind 落值：数组/对象浅拷贝（避免两侧共享引用），number 归一化，其余原样。 */
+function cloneForKind(v: any, kind: MirrorFieldKind): any {
+  if (kind === "array") return v.slice();
+  if (kind === "object") return { ...v };
+  if (kind === "number") return Number(v);
+  return v;
+}
+
+/**
+ * 原地同步一份映射表里的字段：`from` 的有效字段写入 `to`，**只覆盖类型匹配的位置**。
+ * 已有值类型不符（例如服务侧 `enabled` 是字符串 `"true"`）时跳过，不拿另一种类型硬覆盖。
+ */
+function syncByMirrorTable(from: any, to: any, fromIsMirror: boolean): any {
+  if (!from || typeof from !== "object" || !to || typeof to !== "object") return to;
+  for (const [mKey, sKey, kind] of MIRROR_FIELDS) {
+    const srcKey = fromIsMirror ? mKey : sKey;
+    const dstKey = fromIsMirror ? sKey : mKey;
+    const v = from[srcKey];
+    if (!sourceFitsKind(v, kind)) continue;
+    if (!targetFitsKind(to[dstKey], kind)) continue;
+    to[dstKey] = cloneForKind(v, kind);
+  }
+  return to;
+}
+
+/** 服务 → 镜像（原地，只写类型匹配的字段；不覆盖用户正在编辑的不同类型值）。 */
+export function applyServiceToMirror(svc: any, mirror: any): any {
+  return syncByMirrorTable(svc, mirror, false);
+}
+
+/** 镜像 → 服务（原地，只写类型匹配的字段；id 等未在表里的字段一律不动）。 */
+export function applyMirrorToService(mirror: any, svc: any): any {
+  return syncByMirrorTable(mirror, svc, true);
+}
+
+/** 从入口服务派生配置页镜像：字段与 `entry` 块一一对应，缺省值见 MIRROR_DEFAULTS。 */
+export function mirrorFromService(svc: any): any {
+  const out: any = {};
+  for (const [mKey, sKey, kind] of MIRROR_FIELDS) {
+    const v = svc?.[sKey];
+    out[mKey] = sourceFitsKind(v, kind)
+      ? cloneForKind(v, kind)
+      : cloneForKind(MIRROR_DEFAULTS[mKey], kind);
+  }
+  return out;
+}
+
+/** 旧名（兼容既有调用点）：与 `mirrorFromService` 同一实现，即"派生用缺省值"那套语义。 */
 export function entryMirrorFromService(svc: any): any {
-  return {
-    enabled: typeof svc?.enabled === "boolean" ? svc.enabled : false,
-    // 服务形状里"随应用自动监听"叫 autostart；配置页沿用 listen 的说法
-    listen: typeof svc?.autostart === "boolean" ? svc.autostart : true,
-    port: Number(svc?.listen_address) > 0 ? Number(svc.listen_address) : DEFAULT_ENTRY_PORT,
-    auth_token: typeof svc?.auth_token === "string" ? svc.auth_token : "",
-    accounts: Array.isArray(svc?.members) ? svc.members.slice() : [],
-    models: Array.isArray(svc?.models) ? svc.models.slice() : [],
-    model: typeof svc?.model === "string" ? svc.model : "",
-    override_model: typeof svc?.override_model === "boolean" ? svc.override_model : false,
-    providers:
-      svc?.providers && typeof svc.providers === "object" ? { ...svc.providers } : {},
-  };
+  return mirrorFromService(svc);
 }
 
 /**
@@ -86,6 +181,7 @@ export function ensureEntryMirror(c: any): any {
   if (!Array.isArray(e.models)) e.models = []; // 模型白名单（对外名）；空 = 不限制
   if (typeof e.model !== "string") e.model = "";
   if (typeof e.override_model !== "boolean") e.override_model = false;
+  if (typeof e.comment !== "string") e.comment = ""; // 显示名：空 = 回退 DEFAULT_ENTRY_NAME
   return e;
 }
 

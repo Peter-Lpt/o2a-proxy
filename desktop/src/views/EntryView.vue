@@ -315,6 +315,7 @@ import {
   toggleEntryAccount,
 } from "../stores/services";
 import { showToast } from "../stores/ui";
+import { fmtPct } from "../format";
 import MultiSelect from "../components/MultiSelect.vue";
 import SelectBox from "../components/SelectBox.vue";
 import Icon from "../components/Icon.vue";
@@ -468,7 +469,6 @@ async function stopEntry() {
 
 // ---------- 数字格式 ----------
 const fmtN = (v: any) => Number(v || 0).toLocaleString();
-const fmtPct = (v: any) => (Number(v || 0) * 100).toFixed(1) + "%";
 const fmt1 = (v: any) => Number(v || 0).toFixed(1);
 const fmt2 = (v: any) => Number(v || 0).toFixed(2);
 </script>

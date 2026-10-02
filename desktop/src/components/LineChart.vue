@@ -13,7 +13,7 @@
 
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref, watch } from "vue";
-import { fmtNum } from "../format";
+import { fmtNum, fmtPct } from "../format";
 
 const props = defineProps<{
   labels: string[];
@@ -59,9 +59,6 @@ function cssVar(name: string, fb: string): string {
 
 function fmtComma(n: number): string {
   return Math.round(Number(n) || 0).toLocaleString("en-US");
-}
-function fmtPct(n: number): string {
-  return (Number(n) * 100).toFixed(1) + "%";
 }
 
 function niceMax(v: number): number {

@@ -11,6 +11,9 @@ import {
   DEFAULT_ENTRY_NAME,
   DEFAULT_ENTRY_PORT,
   ENTRY_SERVICE_ID_FALLBACK,
+  MIRROR_FIELDS,
+  applyMirrorToService,
+  applyServiceToMirror,
   ensureEntryMirror,
   entryDisplayNameOf,
   entryMirrorFromService,
@@ -18,6 +21,7 @@ import {
   findEntryService,
   isEntryService,
   listableServices,
+  mirrorFromService,
 } from "./entryShape.ts";
 
 let failed = 0;
@@ -87,6 +91,7 @@ eq(
     model: "m1",
     override_model: true,
     providers: { m1: "acc-1" },
+    comment: "聚合",
   },
   "镜像字段与服务字段一一对应（listen↔autostart、port↔listen_address、accounts↔members）"
 );
@@ -114,6 +119,7 @@ eq(
     models: [],
     model: "",
     override_model: false,
+    comment: "",
   },
   "旧写法：缺省字段被补齐"
 );
@@ -149,6 +155,96 @@ eq(
   ["svc-entry", "svc-plain"],
   "正在编辑入口服务时它保留在列表里（否则编辑中会消失）"
 );
+
+// ---------------------------------------------------------------- 显示名口径（本批修复）
+// 病：入口服务与顶层 entry 块并存且 comment 不一致时，统计页/标签栏走 entryDisplayNameOf
+// （服务优先），而 PanelApp.entryAsService() 走"镜像优先" → 校验重名用旧名、界面显示新名，
+// 可能"名字撞了却不提示"。现在两处同源：entryAsService() 的 comment 就是
+// entryDisplayNameOf(...)，且载入同步会把 comment 一起写进镜像，两个来源不可能再分叉。
+const renamed: any = {
+  entry: { comment: "旧名", port: 19110 },
+  services: [{ id: "svc-entry", kind: "entry", comment: "新名", listen_address: 19110 }],
+};
+// 修前：PanelApp.entryAsService() 走"镜像 comment 优先" → 取到"旧名"，
+// 而统计页/标签栏走 entryDisplayNameOf（服务优先）→ 取到"新名"，同名空间撞了也不提示。
+const staleMirrorName = renamed.entry.comment;
+ok(staleMirrorName !== renamed.services[0].comment, "并存且不一致：两个来源本来就给出两个名字");
+eq(
+  entryDisplayNameOf(renamed.services, renamed.entry),
+  "新名",
+  "服务与镜像 comment 不一致时，显示名一律取入口服务（统计页/标签栏口径）"
+);
+// PanelApp.loadConfig 的同步链：ensureEntryMirror（已有镜像则不覆盖）→ applyServiceToMirror 原地同步
+ensureEntryMirror(renamed);
+applyServiceToMirror(renamed.services[0], renamed.entry);
+eq(renamed.entry.comment, "新名", "载入同步把入口服务 comment 写进镜像（以前唯独漏了 comment）");
+eq(
+  entryDisplayNameOf(renamed.services, renamed.entry),
+  "新名",
+  "同步后 PanelApp.entryAsService() 的取名（= entryDisplayNameOf）与统计页同名"
+);
+eq(
+  entryDisplayNameOf(renamed.services, renamed.entry),
+  renamed.services[0].comment,
+  "重名校验文案与界面显示取同一个名字（撞了就会提示）"
+);
+
+// ---------------------------------------------------------------- 双向同步（同一张映射表）
+const full: any = {
+  id: "svc-entry",
+  kind: "entry",
+  comment: "双向",
+  enabled: true,
+  autostart: true,
+  listen_address: 19222,
+  auth_token: "tk2",
+  members: ["acc-1"],
+  models: ["m1"],
+  model: "m1",
+  override_model: true,
+  providers: { m1: "acc-1" },
+};
+const mirrored = mirrorFromService(full);
+const round: any = { id: "svc-entry", kind: "entry" };
+applyMirrorToService(mirrored, round);
+eq(round.comment, "双向", "镜像 → 服务：comment 一起同步");
+eq(round.autostart, true, "镜像 → 服务：listen 写回 autostart");
+eq(round.listen_address, 19222, "镜像 → 服务：port 写回 listen_address");
+eq(round.members, ["acc-1"], "镜像 → 服务：accounts 写回 members");
+eq(round.providers, { m1: "acc-1" }, "镜像 → 服务：providers 同步");
+eq(round.id, "svc-entry", "镜像 → 服务：id 不在映射表里，原样保留");
+ok(round.providers !== mirrored.providers, "写回服务时浅拷贝，两侧不共享引用");
+const back: any = {};
+applyServiceToMirror(round, back);
+for (const [m, s] of MIRROR_FIELDS) {
+  eq(back[m], mirrored[m], `服务 ↔ 镜像双向一轮后 ${m}（服务侧 ${s}）一致`);
+}
+
+// 缺省：映射表里每个镜像字段都要有值（派生结果不缺字段，v-model 才稳定）
+for (const [m] of MIRROR_FIELDS) {
+  ok(mirrorFromService({ kind: "entry" })[m] !== undefined, `服务缺字段时 ${m} 也有缺省值`);
+}
+// 派生出的数组/对象与源不共享引用（改一侧不会串到另一侧）
+const srcRefs: any = { kind: "entry", members: ["a"], providers: { x: "y" } };
+const derived = mirrorFromService(srcRefs);
+srcRefs.members.push("b");
+srcRefs.providers.x = "z";
+eq(derived.accounts, ["a"], "派生镜像与 members 不共享引用");
+eq(derived.providers, { x: "y" }, "派生镜像与 providers 不共享引用");
+
+// ---------------------------------------------------------------- 原地同步只写类型匹配的字段
+const badTarget: any = { id: "svc-entry", kind: "entry", enabled: "true" };
+applyMirrorToService({ enabled: true, listen: true, port: 19110, comment: "n" }, badTarget);
+eq(badTarget.enabled, "true", "服务侧 enabled 是字符串时，不被镜像的布尔覆盖");
+eq(badTarget.autostart, true, "目标未设置时按映射表写入");
+eq(badTarget.listen_address, 19110, "目标未设置时端口写入");
+eq(badTarget.comment, "n", "目标未设置时 comment 写入");
+const badSource: any = { id: "svc-entry", kind: "entry" };
+applyMirrorToService({ enabled: "yes", port: "abc", accounts: "nope", comment: "ok" }, badSource);
+eq(badSource.enabled, undefined, "镜像 enabled 不是布尔时不写服务");
+eq(badSource.listen_address, undefined, "镜像 port 不是正数时不写服务");
+eq(badSource.members, undefined, "镜像 accounts 不是数组时不写服务");
+eq(badSource.comment, "ok", "同一批里合法的字段照常写入");
 
 if (failed > 0) {
   // 抛出即非 0 退出（用例在 vue-tsc 里也要过，不能用 process）

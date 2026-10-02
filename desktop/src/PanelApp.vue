@@ -36,10 +36,10 @@
             <button
               class="svc-tab svc-entry-tab"
               :class="{ active: selected === ENTRY_KEY, 'entry-off': !entryCfg.enabled }"
-              :title="'聚合 · :' + entryPortLive + ' · ' + (!entryCfg.enabled ? '未启用' : entryRunning ? '运行中' : '已停止')"
+              :title="entryDisplayName + ' · :' + entryPortLive + ' · ' + (!entryCfg.enabled ? '未启用' : entryRunning ? '运行中' : '已停止')"
               @click="selectEntry"
             >
-              <span class="dot" :class="{ on: entryRunning, busy: entryBusy }"></span>聚合
+              <span class="dot" :class="{ on: entryRunning, busy: entryBusy }"></span>{{ entryDisplayName }}
               <span class="power" @click.stop="toggleEntryRun" :title="entryRunning ? '停止聚合' : '启动聚合'">
                 <Icon :name="entryRunning ? 'stop' : 'play'" :size="10" />
               </span>
@@ -179,6 +179,8 @@ import {
   busyMap,
   commitComment,
   commitModelsMap,
+  entryDisplayName,
+  findAccountByRef,
   floatService,
   runningMap,
   serviceList,
@@ -192,9 +194,18 @@ import {
   entryNameCount,
   entryPortLive,
   entryRunning,
-  entryServiceId,
   toggleEntryRun,
 } from "./stores/services";
+import {
+  DEFAULT_ENTRY_NAME,
+  DEFAULT_ENTRY_PORT,
+  applyMirrorToService,
+  applyServiceToMirror,
+  entryDisplayNameOf,
+  entryServiceIdOf,
+  findEntryService,
+  isEntryService,
+} from "./stores/entryShape";
 import { normalizeAccountDefaults } from "./stores/accountDefaults";
 import EntryView from "./views/EntryView.vue";
 import {
@@ -558,7 +569,7 @@ const listRows = computed<ServiceRow[]>(() => [
   ...(entryCfg.value.enabled
     ? [{
         id: ENTRY_KEY,
-        comment: "聚合",
+        comment: entryDisplayName.value,
         accountLabel: entryAccounts.value.join(" · ") || "全部账号",
         api: "entry",
         model: entryNameCount.value + " 个对外名",
@@ -894,7 +905,7 @@ function validateConfig(): string | null {
   for (const s of svcs) {
     // 入口服务（kind=entry）不走普通服务的账号/主模型校验：它没有绑定账号，
     // 主模型与白名单由下面的聚合校验负责。
-    if (String((s as any).kind || "").trim() === "entry") continue;
+    if (isEntryService(s)) continue;
     const comment = String(s.comment || "").trim();
     if (!comment) return "服务备注 comment 不能为空";
     if (seen.has(comment)) return "服务备注重复：" + comment;
@@ -938,7 +949,8 @@ function validateConfig(): string | null {
   // 聚合（统一入口）按服务形状校验：它与普通服务共用端口、账号与名字空间
   const entry = entryAsService();
   if (entry) {
-    const comment = String(entry.comment || "聚合").trim() || "聚合";
+    // 与统计页/标签栏同口径（entryDisplayNameOf 已做空值回退）
+    const comment = String(entry.comment).trim() || DEFAULT_ENTRY_NAME;
     if (seen.has(comment)) {
       return `聚合的显示名「${comment}」与服务备注重名：聚合也占一个名字空间，请改名其一`;
     }
@@ -953,15 +965,13 @@ function validateConfig(): string | null {
       if (owner) {
         return `端口冲突：聚合与服务「${owner}」同时监听 ${key}（聚合启动时会失败），请修改其一的端口`;
       }
-      hostPort.set(key, "聚合");
+      hostPort.set(key, comment);
     }
     const members: any[] = Array.isArray(entry.members) ? entry.members : [];
     for (const m of members) {
       const k = String(m || "").trim();
       if (!k) continue;
-      const hit = (cfg.accounts || []).some(
-        (a: any) => String(a.id || "") === k || String(a.name || "") === k
-      );
+      const hit = !!findAccountByRef(k);
       if (!hit) {
         return `聚合的参与账号「${k}」不存在（写账号 id 或显示名；留空 = 全部账号参与，会让聚合变空）`;
       }
@@ -974,9 +984,7 @@ function validateConfig(): string | null {
     for (const [name, target] of Object.entries(providers)) {
       if (!String(name || "").trim()) return "聚合的重名指定里有空模型名，请删除后再保存";
       const t = String(target ?? "").trim();
-      const hit = (cfg.accounts || []).some(
-        (a: any) => String(a.id || "") === t || String(a.name || "") === t
-      );
+      const hit = !!findAccountByRef(t);
       if (!t || !hit) {
         return `聚合的重名指定「${name}」的提供方「${t || "（空）"}」不是已配置的账号（写账号 id 或显示名）`;
       }
@@ -987,16 +995,16 @@ function validateConfig(): string | null {
 
 /** 聚合当前生效的"服务形状"（services[] 里显式声明的入口优先，否则由 entry 块派生）。 */
 function entryAsService(): any | null {
-  const explicit = (cfg.services || []).find(
-    (s: any) => String(s.kind || "").trim() === "entry"
-  );
+  const explicit = findEntryService(cfg.services as any[]);
   const e: any = cfg.entry;
   if (!explicit && !e) return null;
   return {
-    id: explicit?.id || entryServiceId.value || "svc-entry",
+    id: entryServiceIdOf(cfg.services as any[], e),
     kind: "entry",
-    comment: String(e?.comment || explicit?.comment || "聚合").trim() || "聚合",
-    listen_address: Number(e?.port) || Number(explicit?.listen_address) || 11010,
+    // 显示名与统计页/标签栏同口径（入口服务 comment 优先）：
+    // 以前这里镜像 comment 优先，校验文案与界面显示会对同一个聚合给出两个名字。
+    comment: entryDisplayNameOf(cfg.services as any[], e),
+    listen_address: Number(e?.port) || Number(explicit?.listen_address) || DEFAULT_ENTRY_PORT,
     listen_host: "127.0.0.1",
     members: Array.isArray(e?.accounts) ? e.accounts : [],
     models: Array.isArray(e?.models) ? e.models : [],
@@ -1052,40 +1060,18 @@ function migrateAccounts(c: any) {
 
 /** 入口若已写成 services[] 里的一条服务，载入时把它的字段同步进 entry 块（配置页据此显示）。 */
 function syncEntryFromExplicitService() {
-  const explicit = (cfg.services || []).find(
-    (s: any) => String(s.kind || "").trim() === "entry"
-  );
+  const explicit = findEntryService(cfg.services as any[]);
   if (!explicit) return;
   const e: any = cfg.entry || (cfg.entry = {});
-  if (typeof explicit.enabled === "boolean") e.enabled = explicit.enabled;
-  if (typeof explicit.autostart === "boolean") e.listen = explicit.autostart;
-  if (Number(explicit.listen_address) > 0) e.port = Number(explicit.listen_address);
-  if (typeof explicit.auth_token === "string") e.auth_token = explicit.auth_token;
-  if (Array.isArray(explicit.members)) e.accounts = explicit.members.slice();
-  if (Array.isArray(explicit.models)) e.models = explicit.models.slice();
-  if (typeof explicit.model === "string") e.model = explicit.model;
-  if (typeof explicit.override_model === "boolean") e.override_model = explicit.override_model;
-  if (explicit.providers && typeof explicit.providers === "object") {
-    e.providers = { ...explicit.providers };
-  }
+  // 原地同步（保持 v-model 绑定的同一个对象）；映射表在 stores/entryShape.ts，含显示名 comment
+  applyServiceToMirror(explicit, e);
 }
 
 /** 入口若已写成 services[] 里的一条服务，保存时把配置页改过的字段同步过去（id 保留）。 */
 function syncExplicitEntryService() {
-  const explicit = (cfg.services || []).find(
-    (s: any) => String(s.kind || "").trim() === "entry"
-  );
+  const explicit = findEntryService(cfg.services as any[]);
   if (!explicit) return;
-  const e: any = cfg.entry || {};
-  if (typeof e.enabled === "boolean") explicit.enabled = e.enabled;
-  if (typeof e.listen === "boolean") explicit.autostart = e.listen;
-  if (Number(e.port) > 0) explicit.listen_address = Number(e.port);
-  if (typeof e.auth_token === "string") explicit.auth_token = e.auth_token;
-  if (Array.isArray(e.accounts)) explicit.members = e.accounts.slice();
-  if (Array.isArray(e.models)) explicit.models = e.models.slice();
-  if (typeof e.model === "string") explicit.model = e.model;
-  if (typeof e.override_model === "boolean") explicit.override_model = e.override_model;
-  if (e.providers && typeof e.providers === "object") explicit.providers = { ...e.providers };
+  applyMirrorToService(cfg.entry || {}, explicit);
 }
 
 function normalizeConfig() {

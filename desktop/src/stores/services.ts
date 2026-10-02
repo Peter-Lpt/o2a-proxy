@@ -8,10 +8,12 @@
 import { computed, reactive, ref, watch } from "vue";
 import { cfg, status, selected, selectedSvc, page, isSvcEnabled, ALL } from "./config";
 import {
+  DEFAULT_ENTRY_PORT,
   ensureEntryMirror,
   entryDisplayNameOf,
   entryServiceIdOf,
   findEntryService,
+  isEntryService,
   listableServices,
 } from "./entryShape";
 import { range } from "./stats";
@@ -66,6 +68,23 @@ export const activeSvc = computed(() => {
 
 export function accountById(id: string | undefined | null): any {
   return (cfg.accounts || []).find((a: any) => a.id === id);
+}
+
+/**
+ * 账号引用是否命中该账号：id 优先，显示名兜底（两者都 trim 后比较）。
+ *
+ * 服务的 `account`、勾选的 `entry.accounts`、`entry.providers` 的值历史上都允许写
+ * 账号 id 或显示名；各处以前各写一份（有的只 String() 一侧、有的漏 trim），这里收敛成一个口径。
+ */
+export function accountMatches(acc: any, ref: unknown): boolean {
+  const v = String(ref ?? "").trim();
+  if (!v) return false;
+  return String(acc?.id ?? "").trim() === v || String(acc?.name ?? "").trim() === v;
+}
+
+/** 按引用（id 或显示名）找账号；找不到返回 null。只认 id 的路径用 `accountById`，别混用。 */
+export function findAccountByRef(ref: unknown): any | null {
+  return (cfg.accounts || []).find((a: any) => accountMatches(a, ref)) || null;
 }
 
 export const activeSvcAccount = computed(() => accountById(activeSvc.value?.account));
@@ -187,6 +206,9 @@ export function commitComment(): boolean {
   }
   commentErr.value = "";
   s.comment = draftComment.value.trim();
+  // 入口服务的 comment 是聚合显示名的权威来源（entryDisplayNameOf 服务优先）：改名后把镜像
+  // 一起更新，否则保存时"镜像 → 服务"的 comment 同步会把刚改的名字写回旧值。
+  if (isEntryService(s)) entryCfg.value.comment = s.comment;
   return true;
 }
 
@@ -269,7 +291,7 @@ export const floatService = computed(() =>
 // ---------- 统一入口（config 顶层 entry 块） ----------
 
 /**
- * 归一化顶层 entry 块（缺省端口 11010 / providers 空对象）。
+ * 归一化顶层 entry 块（缺省端口 = DEFAULT_ENTRY_PORT / providers 空对象）。
  * 在 loadConfig 时调用：让 entry 块进入配置快照，避免首次渲染卡片时
  * 才补字段导致「未保存改动」误报。
  */
@@ -304,7 +326,7 @@ export const entryDisplayName = computed(() =>
 
 export const entryRunning = computed(() => !!status.entry?.running);
 /** 入口的真实监听端口：运行中用引擎上报值，未运行回退配置（status.entry.port 已是二者归一）。 */
-export const entryPortLive = computed(() => Number(status.entry?.port) || Number(entryCfg.value.port) || 11010);
+export const entryPortLive = computed(() => Number(status.entry?.port) || Number(entryCfg.value.port) || DEFAULT_ENTRY_PORT);
 
 /** 入口服务的稳定 id：services[] 里显式声明的入口优先，否则为加载期编译出的固定 id。
  *  统计、实时、日历按它查询入口实体，与普通服务同一套取数路径。 */
@@ -339,9 +361,7 @@ export function entryProviderOf(name: string): string {
   const raw = String(entryCfg.value.providers[name] || "").trim();
   if (!raw) return "";
   // 值 = 账号 id 或显示名；兼容旧服务 id/显示名（折算其所属账号），优先级与引擎一致
-  const acc = (cfg.accounts || []).find(
-    (a: any) => String(a.id) === raw || String(a.name || "") === raw,
-  );
+  const acc = findAccountByRef(raw);
   if (acc) return String(acc.id);
   const svc = (cfg.services || []).find(
     (s: any) => String(s.id) === raw || String(s.comment || "") === raw,
@@ -385,9 +405,7 @@ export const entryAccountAll = computed(() => entryAccountsSelected.value.length
 /** entry.accounts 里已经对不上任何已配置账号的条目（账号被删/改名/拼错）。
  *  非空时入口一个账号都不满足（选择集非空），会静默变成空聚合——必须显式提醒。 */
 export const entryStaleAccounts = computed<string[]>(() =>
-  entryAccountsSelected.value.filter(
-    (k) => !(cfg.accounts || []).some((a: any) => String(a.id || "") === k || String(a.name || "") === k)
-  )
+  entryAccountsSelected.value.filter((k) => !findAccountByRef(k))
 );
 
 /** 清理无效勾选项：清完为空 = 回到「全部账号参与」（entry.accounts 留空）。 */
@@ -413,7 +431,7 @@ export const entryAccountChoices = computed(() => {
       (s: any) => String(s.account || "") === id && isSvcEnabled(s.enabled),
     ).length;
     // 匹配口径与引擎一致：id 或显示名都算勾选（手写 config 用显示名时不至于界面骗人）
-    const on = entryAccountAll.value || sel.includes(id) || (!!name && sel.includes(name));
+    const on = entryAccountAll.value || sel.some((k: string) => accountMatches(a, k));
     return { id, name, services, on };
   });
 });
@@ -449,10 +467,7 @@ export const entryAccounts = computed<string[]>(() => {
   if (fromStatus.length) return fromStatus;
   const sel = entryAccountsSelected.value;
   return (cfg.accounts || [])
-    .filter(
-      (a: any) =>
-        !sel.length || sel.includes(String(a.id || "")) || sel.includes(String(a.name || "")),
-    )
+    .filter((a: any) => !sel.length || sel.some((k: string) => accountMatches(a, k)))
     .map((a: any) => String(a.name || a.id || "").trim())
     .filter(Boolean);
 });
@@ -533,11 +548,9 @@ function ownersOf(name: string, table: Map<string, { names: Set<string> }>): num
 /** 参与聚合的账号对象（与引擎 account_in_entry 同口径：entry.accounts 空 = 全部）。 */
 export const entryParticipantAccounts = computed<any[]>(() => {
   const sel = entryAccountsSelected.value;
-  return (cfg.accounts || []).filter((a: any) => {
-    const id = String(a.id || "").trim();
-    const name = String(a.name || id).trim();
-    return !sel.length || sel.includes(id) || sel.includes(name);
-  });
+  return (cfg.accounts || []).filter(
+    (a: any) => !sel.length || sel.some((k: string) => accountMatches(a, k))
+  );
 });
 
 /** 参与账号的上游模型列表（与服务页同一份 modelCache）：账号显示名 → 模型名。 */
