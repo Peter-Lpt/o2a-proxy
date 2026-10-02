@@ -35,7 +35,7 @@
         </span>
       </div>
     </TransitionGroup>
-    <div v-if="!rows.length" class="slv-empty">尚未配置服务</div>
+    <div v-if="!rows.length" class="empty-tip">尚未配置服务</div>
   </div>
 </template>
 
@@ -261,12 +261,6 @@ function onDragMove(ev: PointerEvent) {
   flex: none;
   display: inline-flex;
   gap: 2px;
-}
-.slv-empty {
-  text-align: center;
-  font-size: 11px;
-  color: var(--muted-2);
-  padding: 14px 0;
 }
 
 /* FLIP：拖动换位时其他行平滑滑动 */

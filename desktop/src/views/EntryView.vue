@@ -367,15 +367,9 @@ const runningMembers = computed(() =>
   accountGroups.value.reduce((n: number, g: any) => n + g.services.filter((m: any) => m.running).length, 0)
 );
 // ---------- 页内轮询（打开即刷新，离开即停） ----------
-const loading = ref(false);
 let timer: number | undefined;
 async function refresh() {
-  loading.value = true;
-  try {
-    await loadEntryOverview();
-  } finally {
-    loading.value = false;
-  }
+  await loadEntryOverview();
 }
 onMounted(() => {
   refresh();
