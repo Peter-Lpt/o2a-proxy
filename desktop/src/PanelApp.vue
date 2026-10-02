@@ -215,9 +215,11 @@ import {
   toastAction,
   askConfirm,
   dismissToast,
+  errText,
   onConfirmOk,
   onToastAction,
   showToast,
+  toastError,
 } from "./stores/ui";
 
 const svcTabs = ref<HTMLElement | null>(null);
@@ -656,8 +658,8 @@ async function saveAndRestart() {
     await api.startService(key);
     await loadStatus();
     showToast(`「${s.comment}」已保存并重启，新配置已生效`, "success");
-  } catch (e: any) {
-    showToast("重启失败: " + e, "error");
+  } catch (e) {
+    toastError("重启失败", e);
   }
 }
 function goAccounts() {
@@ -727,9 +729,9 @@ async function loadConfig() {
     } else {
       selectedSvc.value = null;
     }
-  } catch (e: any) {
-    configLoadError.value = String(e);
-    showToast("读取配置失败: " + e, "error");
+  } catch (e) {
+    // 同一条错误只进常驻横幅（读取成功即自动消失），不再叠一条 toast
+    configLoadError.value = errText(e);
   }
   snapCfg();
   restartOnlySnapshot = restartOnlySignature();
@@ -774,9 +776,9 @@ async function toggleSvc(id: string) {
     await loadStatus();
     offError.value = "";
     showToast(label + (runningMap.value[key] ? " 已启动" : " 已停止"), "success");
-  } catch (e: any) {
-    showToast("操作失败: " + e, "error");
-    offError.value = String(e);
+  } catch (e) {
+    toastError("操作失败", e);
+    offError.value = errText(e);
   }
 }
 
@@ -822,8 +824,8 @@ async function loadStatus() {
     Object.keys(status).forEach((k) => delete (status as any)[k]);
     Object.assign(status, s);
     syncServiceIdsFromStatus();
-  } catch (e: any) {
-    showToast("读取状态失败: " + e, "error");
+  } catch (e) {
+    toastError("读取状态失败", e);
   }
 }
 
@@ -832,8 +834,8 @@ async function loadStatus() {
 async function onToggleFloat() {
   try {
     await api.toggleFloatFor(floatService.value);
-  } catch (e: any) {
-    showToast(String(e), "error");
+  } catch (e) {
+    toastError("悬浮窗切换失败", e);
   }
 }
 
@@ -1207,7 +1209,7 @@ async function saveConfig() {
   }
   precheckPorts().then((busy) => {
     if (busy.length) {
-      showToast("端口已被外部进程占用（启动会失败）：" + busy.join("、"), "error");
+      toastError("端口已被外部进程占用（启动会失败）", busy.join("、"));
     }
   });
   normalizeConfig();
@@ -1260,7 +1262,7 @@ async function saveConfig() {
         } else {
           showToast("配置已写入 config.json，运行中的服务重启后生效" + shapeHint, "info");
         }
-        if (errs.length) showToast("部分服务热重载失败：" + errs.join("；"), "error");
+        if (errs.length) toastError("部分服务热重载失败", errs.join("；"));
       } catch {
         showToast("配置已写入 config.json，运行中的服务重启后生效", "info");
       }
@@ -1268,8 +1270,8 @@ async function saveConfig() {
       showToast("配置已保存" + shapeHint, "success");
     }
     snapCfg();
-  } catch (e: any) {
-    showToast("保存失败: " + e, "error");
+  } catch (e) {
+    toastError("保存失败", e);
   }
 }
 

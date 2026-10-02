@@ -113,7 +113,7 @@ import {
   setAccPricingPlan,
   setAccThinkingMode,
 } from "../stores/accountDefaults";
-import { askConfirm, showToast } from "../stores/ui";
+import { askConfirm, errText, showToast } from "../stores/ui";
 import { isNonTokenPricing } from "../stores/quotaScope";
 import { cacheKey, modelCache } from "../composables/useModels";
 import Icon from "../components/Icon.vue";
@@ -177,9 +177,10 @@ async function testAccount() {
     } else {
       setAccHint("连接失败：" + (res.error || ""), true);
     }
-  } catch (e: any) {
+  } catch (e) {
     if (seq !== testSeq) return;
-    setAccHint("连接失败：" + e, true);
+    // 只落输入框下方的行内提示（不是 toast）
+    setAccHint("连接失败：" + errText(e), true);
   }
 }
 function debounceTestAccount() {

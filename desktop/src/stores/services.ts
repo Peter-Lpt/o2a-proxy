@@ -18,7 +18,7 @@ import {
 } from "./entryShape";
 import { range } from "./stats";
 import { api } from "../api";
-import { showToast } from "./ui";
+import { errText, showToast, toastError } from "./ui";
 import { cacheKey, modelCache, performFetchModels } from "../composables/useModels";
 
 // ---------- 列表与运行态 ----------
@@ -698,10 +698,11 @@ export async function loadEntryOverview() {
       .sort((a: any, b: any) => Number(b.requests || 0) - Number(a.requests || 0));
     entryOverview.rows = rows;
     entryOverview.total = rows.length ? mergeAggs(rows) : {};
-  } catch (e: any) {
+  } catch (e) {
     entryOverview.rows = [];
     entryOverview.total = {};
-    entryOverview.error = String(e);
+    // 只落状态（由 EntryView 的行内错误条展示），不弹 toast
+    entryOverview.error = errText(e);
   }
 }
 
@@ -758,8 +759,8 @@ export async function toggleEntryRun() {
     try {
       await api.stopEntry();
       showToast("聚合已停止", "success");
-    } catch (e: any) {
-      showToast("聚合停止失败: " + e, "error");
+    } catch (e) {
+      toastError("聚合停止失败", e);
     }
     return;
   }
@@ -773,8 +774,8 @@ export async function toggleEntryRun() {
   try {
     await api.startEntry();
     showToast("聚合已启动监听", "success");
-  } catch (e: any) {
-    showToast("聚合启动失败: " + e, "error");
+  } catch (e) {
+    toastError("聚合启动失败", e);
   }
 }
 

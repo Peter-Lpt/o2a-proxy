@@ -8,6 +8,7 @@ import { api } from "../api";
 import { ALL, cfg, selected } from "./config";
 import { activeSvc, entryParticipantAccounts, entryServiceId } from "./services";
 import { isNonTokenPricing, quotaAccountIds } from "./quotaScope";
+import { errText } from "./ui";
 
 export const stats = reactive<any>({});
 /** 「全部」或「聚合」都属于"跨服务"作用域（选中具体服务时才收窄）。 */
@@ -108,9 +109,10 @@ export async function loadStats() {
     Object.keys(stats).forEach((k) => delete (stats as any)[k]);
     Object.assign(stats, s || {});
     statsError.value = "";
-  } catch (e: any) {
+  } catch (e) {
     // 统计目录缺失/未启用统计时给出可操作提示，不再静默
-    statsError.value = "统计读取失败：" + (e || "未知错误") + "。请确认 config.json 已启用 cache_stats_enabled 且统计目录存在";
+    // （只落状态，由 StatsView 的红条展示，不弹 toast）
+    statsError.value = `统计读取失败：${errText(e)}。请确认 config.json 已启用 cache_stats_enabled 且统计目录存在`;
   } finally {
     statsLoading.value = false;
   }

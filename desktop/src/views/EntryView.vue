@@ -98,7 +98,8 @@
             <span class="ov-sub">入 {{ fmtN(ov.input) }} · 读缓存 {{ fmtN(ov.read) }} · 出 {{ fmtN(ov.output) }}</span>
           </div>
         </div>
-        <p v-if="entryOverview.error" class="hint">取数失败：{{ entryOverview.error }}</p>
+        <!-- 取数失败与统计页的红条同一套样式（.inline-err 复用 .stats-err 的 token），不用灰色弱提示 -->
+        <div v-if="entryOverview.error" class="inline-err"><Icon name="alert" :size="12" />取数失败：{{ entryOverview.error }}</div>
       </div>
 
       <div class="card form-card">
@@ -314,7 +315,7 @@ import {
   setEntryProvider,
   toggleEntryAccount,
 } from "../stores/services";
-import { showToast } from "../stores/ui";
+import { showToast, toastError } from "../stores/ui";
 import { fmtPct } from "../format";
 import MultiSelect from "../components/MultiSelect.vue";
 import SelectBox from "../components/SelectBox.vue";
@@ -356,8 +357,8 @@ async function copyText(text: string, label: string) {
   try {
     await navigator.clipboard.writeText(text);
     showToast(`${label}已复制`, "success");
-  } catch (e: any) {
-    showToast("复制失败: " + e, "error");
+  } catch (e) {
+    toastError("复制失败", e);
   }
 }
 
@@ -454,16 +455,16 @@ async function startEntry() {
     await api.startEntry();
     showToast("聚合已启动监听", "success");
     refresh();
-  } catch (e: any) {
-    showToast("聚合启动失败: " + e, "error");
+  } catch (e) {
+    toastError("聚合启动失败", e);
   }
 }
 async function stopEntry() {
   try {
     await api.stopEntry();
     showToast("聚合已停止", "success");
-  } catch (e: any) {
-    showToast("聚合停止失败: " + e, "error");
+  } catch (e) {
+    toastError("聚合停止失败", e);
   }
 }
 
