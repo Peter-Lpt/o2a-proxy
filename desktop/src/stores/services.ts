@@ -751,7 +751,6 @@ export const entryAccountGroups = computed(() => {
 
 // ---------- 聚合运行态与顶栏启停 ----------
 export const entryBusy = computed(() => !!status.entry?.task?.active);
-export const entryStreams = computed(() => Number(status.entry?.task?.active_streams || 0));
 
 /** 顶栏聚合启停：未启用配置时先引导去聚合页。 */
 export async function toggleEntryRun() {
@@ -778,6 +777,3 @@ export async function toggleEntryRun() {
     toastError("聚合启动失败", e);
   }
 }
-
-/** 是否随应用自动监听端口（entry.listen；关闭 = 只保留聚合配置，手动启动）。 */
-export const entryListen = computed(() => entryCfg.value.listen !== false);

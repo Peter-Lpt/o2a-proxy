@@ -43,68 +43,22 @@
               <button type="button" class="btn btn-sm" :disabled="!entryToken" @click="copyText(entryToken, '凭证')">复制</button>
             </span>
           </div>
-          </div>
+        </div>
 
-          <div class="ep-list">
-            <div class="ep" v-for="e in entryEndpoints" :key="e.name">
-              <div class="ep-head">
-                <span class="ep-name">{{ e.name }}</span>
-                <button type="button" class="btn btn-sm" @click="copyText(e.url, e.name + ' 路径')">复制</button>
-              </div>
-              <code class="ep-url">{{ e.url }}</code>
+        <div class="ep-list">
+          <div class="ep" v-for="e in entryEndpoints" :key="e.name">
+            <div class="ep-head">
+              <span class="ep-name">{{ e.name }}</span>
+              <button type="button" class="btn btn-sm" @click="copyText(e.url, e.name + ' 路径')">复制</button>
             </div>
-          </div>
-
-        </div>
-
-      <!-- 概览：结构对齐配置页（ov-rows），页内每 5 秒自动刷新 -->
-      <div class="card form-card">
-        <div class="fc-h">概览 <span class="fc-sub">{{ rangeLabel }} · 每 5 秒自动刷新</span></div>
-        <div class="ov-rows">
-          <div class="ov-row">
-            <span class="ov-k">监听</span>
-            <b><span class="dot" :class="{ on: entryRunning, busy: entryBusy }"></span>:{{ entryPortLive }}</b>
-            <span class="ov-sub">{{ entryRunning ? "在途 " + entryStreams + " 个请求" : entryListen ? "未启动，可手动启动" : "自动监听已关闭" }}</span>
-          </div>
-          <div class="ov-row">
-            <span class="ov-k">聚合账号</span><b>{{ entryAccounts.length }}</b>
-            <span class="ov-sub">{{ entryAccounts.join(" · ") || "无账号" }} · 服务 {{ entryMembers.length }} 个（运行中 {{ runningMembers }}）</span>
-          </div>
-          <div v-if="entryStaleAccounts.length" class="ov-row">
-            <span class="ov-k">无效账号</span><b class="ov-warn">{{ entryStaleAccounts.length }}</b>
-            <span class="ov-sub">{{ entryStaleAccounts.join(" · ") }}——已不存在（会让聚合变空）
-              <button type="button" class="btn btn-sm" @click="clearStaleEntryAccounts">清理</button>
-            </span>
-          </div>
-          <div class="ov-row">
-            <span class="ov-k">路由表</span><b>{{ entryNameCount }}</b>
-            <span class="ov-sub">对外名 · 白名单 {{ entryWhitelist.length || "不限" }} · 重名 {{ entryDupSummary.total }} 处（待指定 {{ entryDupSummary.pending }}）
-              <template v-if="!entryAccountModelsReady">
-                <span class="ov-warn">上游列表未拉取（数字偏小）</span>
-                <button type="button" class="icon-btn" :class="{ spinning: modelRefreshing }" title="从参与账号拉取模型列表" @click="reloadAccountModels"><Icon name="refresh" :size="11" /></button>
-              </template>
-            </span>
-          </div>
-          <div class="ov-row">
-            <span class="ov-k">请求</span><b>{{ fmtN(ov.requests) }}</b>
-            <span class="ov-sub">错误 {{ fmtN(ov.errors) }} · 均耗时 {{ fmt1(ov.avgDurationMs) }}ms</span>
-          </div>
-          <div class="ov-row">
-            <span class="ov-k">命中率</span><b>{{ fmtPct(ov.hitRate) }}</b>
-            <span class="ov-sub">覆盖率 {{ fmtPct(ov.coverage) }} · 费用 {{ fmt2(ov.cost) }}</span>
-          </div>
-          <div class="ov-row">
-            <span class="ov-k">tokens</span><b>{{ fmtN(Number(ov.input || 0) + Number(ov.read || 0) + Number(ov.output || 0)) }}</b>
-            <span class="ov-sub">入 {{ fmtN(ov.input) }} · 读缓存 {{ fmtN(ov.read) }} · 出 {{ fmtN(ov.output) }}</span>
+            <code class="ep-url">{{ e.url }}</code>
           </div>
         </div>
-        <!-- 取数失败与统计页的红条同一套样式（.inline-err 复用 .stats-err 的 token），不用灰色弱提示 -->
-        <div v-if="entryOverview.error" class="inline-err"><Icon name="alert" :size="12" />取数失败：{{ entryOverview.error }}</div>
       </div>
 
       <div class="card form-card">
         <div class="fc-h">聚合账号
-          <span class="fc-sub">{{ accountGroups.length }} 个账号</span>
+          <span class="fc-sub">{{ accountGroups.length }} 个账号 · {{ rangeLabel }}</span>
         </div>
         <label class="inline">
           <input
@@ -139,6 +93,13 @@
           </div>
         </div>
         <p v-if="!accountGroups.length" class="hint">尚无参与聚合的账号。</p>
+        <!-- 无效勾选清理与「重名检测」里的 providers 清理同一套样式：这里也不放概览数字 -->
+        <p v-if="entryStaleAccounts.length" class="model-hint err">
+          无效账号 {{ entryStaleAccounts.length }} 个（已不存在，会让聚合变空）：{{ entryStaleAccounts.join(" · ") }}
+          <button type="button" class="btn btn-sm" @click="clearStaleEntryAccounts">清理</button>
+        </p>
+        <!-- 取数失败与统计页的红条同一套样式（.inline-err 复用 .stats-err 的 token），不用灰色弱提示 -->
+        <div v-if="entryOverview.error" class="inline-err"><Icon name="alert" :size="12" />取数失败：{{ entryOverview.error }}</div>
       </div>
 
       <!-- 模型白名单与主模型（语义对齐单层服务的 models / model / override_model） -->
@@ -275,14 +236,13 @@
 
 <script setup lang="ts">
 // 聚合页：端口 + 启停 + 参与账号勾选 + 模型白名单/主模型（语义对齐单层服务）；
-// 概览与成员运行数据自动刷新；重名检测支持筛选 / 批量指定 / 分页。
-// 实时调用只在悬浮窗看，这里不放。
+// 账号级用量按页内 5 秒轮询刷新；重名检测支持筛选 / 批量指定 / 分页。
+// 实时调用与汇总数字只在悬浮窗、统计页看，这里不放。
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { api } from "../api";
 import { cfg, dirty } from "../stores/config";
 import { rangeLabel } from "../stores/stats";
 import {
-  entryAccounts,
   entryAccountAll,
   entryExplicitService,
   entryAccountChoices,
@@ -292,21 +252,17 @@ import {
   clearStaleEntryAccounts,
   entryUnusedProviders,
   clearUnusedEntryProviders,
-  entryBusy,
   entryCfg,
   entryDupSummary,
   entryDuplicates,
   entryAccountModelsReady,
   entryModelChoices,
   entryPinnedServices,
-  entryListen,
-  entryMembers,
   entryNameCount,
   entryOverview,
   entryPortLive,
   entryProviderOf,
   entryRunning,
-  entryStreams,
   entryStaleWhitelist,
   entryWhitelist,
   fetchEntryAccountModels,
@@ -341,8 +297,6 @@ async function reloadAccountModels() {
 /** checkbox 事件只取 checked（模板里少写一串断言）。 */
 const ck = (e: Event) => (e.target as HTMLInputElement).checked;
 
-const ov = computed(() => entryOverview.total || {});
-
 // ---------- 接入方式（地址与凭证） ----------
 const entryBaseUrl = computed(() => `http://127.0.0.1:${entryPortLive.value}`);
 /** 三类客户端的协议路径（展示与一键复制）。 */
@@ -362,11 +316,7 @@ async function copyText(text: string, label: string) {
   }
 }
 
-// ---------- 成员运行态（按账号分组，store 里统一算） ----------
-const runningMembers = computed(() =>
-  accountGroups.value.reduce((n: number, g: any) => n + g.services.filter((m: any) => m.running).length, 0)
-);
-// ---------- 页内轮询（打开即刷新，离开即停） ----------
+// ---------- 页内轮询（打开即刷新，离开即停）：只为「聚合账号」卡里的账号级用量 ----------
 let timer: number | undefined;
 async function refresh() {
   await loadEntryOverview();
@@ -462,10 +412,8 @@ async function stopEntry() {
   }
 }
 
-// ---------- 数字格式 ----------
+// ---------- 数字格式（本页只用得上原样分组：账号级用量是几百几千的量级） ----------
 const fmtN = (v: any) => Number(v || 0).toLocaleString();
-const fmt1 = (v: any) => Number(v || 0).toFixed(1);
-const fmt2 = (v: any) => Number(v || 0).toFixed(2);
 </script>
 
 <style scoped>
@@ -497,12 +445,7 @@ const fmt2 = (v: any) => Number(v || 0).toFixed(2);
   font-weight: 400;
   color: var(--text);
 }
-/* 概览里的警告色（无效账号 / 上游列表未拉取）：不抢眼但不能看不见 */
-.ov-warn {
-  color: var(--amber, #d97706);
-  font-weight: 600;
-  margin: 0 4px;
-}
+/* 接入方式里的等宽值（地址 / 凭证）：跟正文区分开，但不抢眼 */
 .ep-url {
   display: block;
   margin-top: 3px;
