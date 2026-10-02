@@ -312,6 +312,70 @@ fn month_cumulative_tokens_ignores_timestamp_order() {
     );
 }
 
+/// 月累计只按**账号**归并：失败记录（`status=error`）与其它服务的记录同样占位，
+/// 而账号维度之外的记录不计入。这是明确的口径选择，写入侧与读取侧重放都必须一致 ——
+/// 额度是按账号买的，账号下的失败调用同样消耗了上游额度，按服务或按成功与否切分都会
+/// 让后续记录拿到的累计偏小、额度少冲抵（费用偏高）。
+#[test]
+fn month_cumulative_counts_error_and_other_service_records() {
+    let dir = tmp_dir("cumul-error");
+    let month = Local::now().format("%Y-%m").to_string();
+    let d15 = format!("{month}-15");
+    let d16 = format!("{month}-16");
+    let ts = format!("{d15}T10:00:00");
+    // 65（失败）+ 25（另一个服务）+ 1998（他账号，不计入）→ 本账号累计 90
+    let lines = format!(
+        "{}\n{}\n{}\n",
+        json!({"timestamp": ts, "service": "svc-1", "service_id": "svc-1", "account": "acc-1",
+               "status": "error", "error": "upstream HTTP 500",
+               "input_tokens": 60, "cache_read_tokens": 0, "cache_write_tokens": 0, "output_tokens": 5}),
+        json!({"timestamp": ts, "service": "svc-2", "service_id": "svc-2", "account": "acc-1",
+               "status": "ok",
+               "input_tokens": 20, "cache_read_tokens": 0, "cache_write_tokens": 0, "output_tokens": 5}),
+        json!({"timestamp": ts, "service": "svc-1", "service_id": "svc-1", "account": "acc-2",
+               "status": "error",
+               "input_tokens": 999, "cache_read_tokens": 0, "cache_write_tokens": 0, "output_tokens": 999})
+    );
+    fs::write(dir.join(format!("{d15}.jsonl")), lines).unwrap();
+    // 写入侧口径：此刻当月只有 15 号这个文件，累计应是 90（失败 65 + 跨服务 25）
+    let writer = CacheStats::new(cfg(&dir, "svc-1", "svc-1", "acc-1"));
+    assert_eq!(writer.month_cumulative_tokens_so_far(&ts), 90);
+
+    // 次日再落一条：它看到的当月底数就是上面那 90（写入侧口径）
+    fs::write(
+        dir.join(format!("{d16}.jsonl")),
+        format!(
+            "{}\n",
+            json!({"timestamp": format!("{d16}T10:00:00"), "service": "svc-1", "service_id": "svc-1",
+                   "account": "acc-1", "model": "m-quota", "status": "ok",
+                   "input_tokens": 40, "cache_read_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0})
+        ),
+    )
+    .unwrap();
+    // 额度 100：底数 90 → 本次 40 只剩 10 → ratio 0.25 → 40 × 1.0 / 百万 × 0.25
+    fs::write(
+        dir.join("pricing.json"),
+        json!({"prov": {"models": {"m-quota": {
+            "tiers": [{"input": 1.0, "output": 0.0}], "free_quota": 100
+        }}}})
+        .to_string(),
+    )
+    .unwrap();
+    let stats = CacheStats::new(cfg(&dir, "svc-1", "svc-1", "acc-1"));
+
+    // 读取侧重放：15 号那天本实例没有任何"成功且属于本服务"的记录 → 不参与汇总
+    assert!(stats.load_day_summary(&d15).is_none());
+    // 16 号那条重算出来的费用必须承认 15 号占的位：ratio 0.25 → 0.00001。
+    // 若失败记录或跨服务记录被漏掉（底数只剩 25），ratio 会封顶为 1 → 0.00004。
+    let day = stats.load_day_summary(&d16).expect("16 号应有一天汇总");
+    assert_eq!(day["daily_total"]["requests"], 1);
+    let cost = day["daily_total"]["total_cost"].as_f64().unwrap();
+    assert!(
+        (cost - 0.00001).abs() < 1e-9,
+        "失败记录与跨服务记录必须占位：got={cost} want=0.00001 {day}"
+    );
+}
+
 /// 构造"夹具记录与紧随其后的 record 落在同一秒"的场景，返回新写入的那条记录。
 ///
 /// 同一秒正是本次修复要覆盖的场景：旧口径按"时间戳严格早于本条"判定先后，同秒记录
