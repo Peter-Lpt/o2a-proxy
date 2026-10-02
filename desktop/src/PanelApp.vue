@@ -1248,6 +1248,20 @@ async function saveConfig() {
       // 配置里已关闭聚合：Rust 侧保存后会停掉进程，这里只做明确反馈
       showToast("聚合已关闭：入口进程已停止监听", "info");
     }
+    // 协议形状提示：Responses 原生透传的服务只服务 Responses 形状客户端
+    // （api 与 upstream_api 同时是 openai-responses 时没有 Chat/Anthropic 的转换路径，
+    //  引擎对这两种入站返回 400）。拼进保存结果里，避免单独弹一条盖掉保存状态。
+    const responsesOnly = (cfg.services || []).filter(
+      (x: any) =>
+        String(x.api || "").trim() === "openai-responses" &&
+        String(x.upstream_api || "").trim() === "openai-responses"
+    );
+    const shapeHint = responsesOnly.length
+      ? `；注意「${responsesOnly
+          .map((x: any) => String(x.comment || x.id || ""))
+          .filter(Boolean)
+          .join("、")}」是 Responses 原生透传，仅 Codex 这类 Responses 客户端可接入（Chat / Anthropic 客户端会 400）`
+      : "";
     if (anyRunning.value) {
       try {
         const res: any = await api.reloadEngine();
@@ -1255,21 +1269,21 @@ async function saveConfig() {
         if (res?.reloaded) {
           if (restartOnlyDirty) {
             showToast(
-              "配置已写入并热加载；auth_token / 上游重试 / 可见模型的改动需重启对应服务后生效",
+              "配置已写入并热加载；auth_token / 上游重试 / 可见模型的改动需重启对应服务后生效" + shapeHint,
               "info"
             );
           } else {
-            showToast(`配置已写入并热加载（${res.reloaded} 个服务生效）`, "success");
+            showToast(`配置已写入并热加载（${res.reloaded} 个服务生效）${shapeHint}`, "success");
           }
         } else {
-          showToast("配置已写入 config.json，运行中的服务重启后生效", "info");
+          showToast("配置已写入 config.json，运行中的服务重启后生效" + shapeHint, "info");
         }
         if (errs.length) showToast("部分服务热重载失败：" + errs.join("；"), "error");
       } catch {
         showToast("配置已写入 config.json，运行中的服务重启后生效", "info");
       }
     } else {
-      showToast("配置已保存", "success");
+      showToast("配置已保存" + shapeHint, "success");
     }
     snapCfg();
   } catch (e: any) {
