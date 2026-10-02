@@ -16,6 +16,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use serde_json::{json, Value};
 
 // ---------------------------------------------------------------------------
@@ -53,7 +55,7 @@ async fn spawn_mock(models: &[&str]) -> MockUpstream {
                         .iter()
                         .map(|m| json!({"id": m, "object": "model"}))
                         .collect();
-                    return axum::Json(json!({"object": "list", "data": data}));
+                    return axum::Json(json!({"object": "list", "data": data})).into_response();
                 }
                 let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                 hits.lock()
@@ -64,6 +66,30 @@ async fn spawn_mock(models: &[&str]) -> MockUpstream {
                     .and_then(|v| v.as_str())
                     .unwrap_or("m1")
                     .to_string();
+                // 流式请求回 SSE（两个 chunk + [DONE]），非流式回整包 JSON —— 兼容矩阵两种都要用
+                if payload.get("stream").and_then(|v| v.as_bool()) == Some(true) {
+                    let chunk = |delta: &str, finish: Value| {
+                        format!(
+                            "data: {}\n\n",
+                            json!({
+                                "id": "chatcmpl-1",
+                                "object": "chat.completion.chunk",
+                                "model": model,
+                                "choices": [{"index": 0, "delta": {"content": delta},
+                                             "finish_reason": finish}],
+                            })
+                        )
+                    };
+                    let mut body = chunk("ok", json!(null));
+                    body.push_str(&chunk("", json!("stop")));
+                    body.push_str("data: [DONE]\n\n");
+                    return axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from(body))
+                        .unwrap()
+                        .into_response();
+                }
                 axum::Json(json!({
                     "id": "chatcmpl-1",
                     "object": "chat.completion",
@@ -75,6 +101,7 @@ async fn spawn_mock(models: &[&str]) -> MockUpstream {
                     }],
                     "usage": {"prompt_tokens": 11, "completion_tokens": 3, "total_tokens": 14},
                 }))
+                .into_response()
             },
         ))
         .with_state(state);
@@ -1300,4 +1327,153 @@ fn legacy_text_completion_is_rejected_not_misforwarded() {
     );
     assert_eq!(code, 200, "带 messages 的自定义路径仍按形状兼容转发");
     assert_eq!(mock.hits.lock().unwrap().len(), 1);
+}
+
+/// 原样发一个请求并拿回 (状态码, content-type, 响应体文本)：流式断言要看 SSE 原文。
+fn http_post_raw(
+    rt: &tokio::runtime::Runtime,
+    url: &str,
+    token: &str,
+    payload: &Value,
+) -> (u16, String, String) {
+    let (url, token, payload) = (url.to_string(), token.to_string(), payload.clone());
+    rt.block_on(async move {
+        let resp = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap()
+            .post(url)
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&payload)
+            .send()
+            .await
+            .expect("POST");
+        let status = resp.status().as_u16();
+        let ctype = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let body = resp.text().await.unwrap_or_default();
+        (status, ctype, body)
+    })
+}
+
+/// 客户端兼容矩阵：三种入站协议（Anthropic / OpenAI Chat / OpenAI Responses）
+/// × 流式与非流式，全部走聚合入口转发到同一个 Chat 上游，逐格断言：
+/// 状态码、客户端拿到的响应形状、以及上游收到的确实是 Chat 形状（说明转换生效）。
+#[test]
+fn client_protocol_matrix_through_entry() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mock = rt.block_on(spawn_mock(&["m1"]));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let port = free_port();
+    write_config(
+        &dir,
+        port,
+        vec![account(&mock.base, json!({}))],
+        vec![service("svc-1", free_port(), &["m1"])],
+        json!({}),
+    );
+    let engine = spawn_engine(&dir, port);
+    let (base, token) = (engine.base(), engine.token.clone());
+
+    // ---- 1. Anthropic 入站（非流式 / 流式）
+    let (code, body) = http_post(
+        &rt,
+        &format!("{base}/v1/messages"),
+        &token,
+        &json!({"model": "m1", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}]}),
+    );
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(
+        body["type"], "message",
+        "Anthropic 客户端应拿到 Anthropic 形状: {body}"
+    );
+    assert_eq!(body["content"][0]["type"], "text", "{body}");
+
+    let (code, ctype, text) = http_post_raw(
+        &rt,
+        &format!("{base}/v1/messages"),
+        &token,
+        &json!({"model": "m1", "max_tokens": 16, "stream": true,
+                "messages": [{"role": "user", "content": "hi"}]}),
+    );
+    assert_eq!(code, 200, "{text}");
+    assert!(
+        ctype.contains("text/event-stream"),
+        "流式应答应为 SSE: {ctype}"
+    );
+    assert!(
+        text.contains("event: message_stop"),
+        "应有 Anthropic 终止事件: {text}"
+    );
+
+    // ---- 2. OpenAI Chat 入站
+    let (code, body) = http_post(
+        &rt,
+        &format!("{base}/v1/chat/completions"),
+        &token,
+        &json!({"model": "m1", "messages": [{"role": "user", "content": "hi"}]}),
+    );
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["choices"][0]["message"]["content"], "ok", "{body}");
+
+    let (code, ctype, text) = http_post_raw(
+        &rt,
+        &format!("{base}/v1/chat/completions"),
+        &token,
+        &json!({"model": "m1", "stream": true,
+                "messages": [{"role": "user", "content": "hi"}]}),
+    );
+    assert_eq!(code, 200, "{text}");
+    assert!(ctype.contains("text/event-stream"), "{ctype}");
+    assert!(
+        text.contains("data: [DONE]"),
+        "应有 OpenAI 终止标记: {text}"
+    );
+
+    // ---- 3. OpenAI Responses 入站（上游是 Chat，需要双向转换）
+    let (code, body) = http_post(
+        &rt,
+        &format!("{base}/v1/responses"),
+        &token,
+        &json!({"model": "m1", "input": "hi"}),
+    );
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(
+        body["object"], "response",
+        "Responses 客户端应拿到 Responses 形状: {body}"
+    );
+    assert_eq!(body["status"], "completed", "{body}");
+
+    let (code, ctype, text) = http_post_raw(
+        &rt,
+        &format!("{base}/v1/responses"),
+        &token,
+        &json!({"model": "m1", "input": "hi", "stream": true}),
+    );
+    assert_eq!(code, 200, "{text}");
+    assert!(ctype.contains("text/event-stream"), "{ctype}");
+    assert!(
+        text.contains("response.completed"),
+        "应有 Responses 终止事件: {text}"
+    );
+
+    // ---- 上游侧：六次都应是 Chat 形状（messages），说明三种入站都做了转换
+    let hits = mock.hits.lock().unwrap().clone();
+    assert_eq!(hits.len(), 6, "六次请求都应到达上游: {hits:?}");
+    for (path, payload) in &hits {
+        assert_eq!(
+            path, "/v1/chat/completions",
+            "上游路径应统一为 Chat: {path}"
+        );
+        assert!(
+            payload.get("messages").is_some(),
+            "上游请求体应是 Chat 形状: {payload}"
+        );
+    }
 }
