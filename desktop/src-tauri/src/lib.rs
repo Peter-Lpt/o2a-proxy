@@ -42,6 +42,10 @@ pub struct AppState {
     pub persistent_config: bool,
     /// 子进程管理表：Arc 包一层便于监视线程独立持有（不拖住整个 AppState 的借用生命周期）
     pub children: Arc<Mutex<HashMap<String, std::process::Child>>>,
+    /// 启动串行锁：把「查是否已在运行 → spawn → 登记进 children」整段锁住。
+    /// 不加这把锁时，两次并发启动（连点按钮、自动启动与点击撞上）会各 spawn 一个进程，
+    /// 后登记的句柄覆盖先登记的 → 先那个变成**失管的监听进程**（面板停不掉、端口不释放）。
+    pub start_lock: Mutex<()>,
     /// 共享悬浮窗当前显示的服务（空串 = 全部视图）。
     /// 用于区分"切到不同服务"（保持打开只换内容）与"切到同一服务"（开关）。
     pub shared_float: Mutex<String>,
@@ -2016,6 +2020,7 @@ mod tests {
             children: Arc::new(Mutex::new(std::collections::HashMap::new())),
             shared_float: Mutex::new(String::new()),
             entry_port_seen: Mutex::new(None),
+            start_lock: Mutex::new(()),
         }
     }
 
@@ -2433,6 +2438,7 @@ mod tests {
             children: Arc::new(Mutex::new(std::collections::HashMap::new())),
             shared_float: Mutex::new(String::new()),
             entry_port_seen: Mutex::new(None),
+            start_lock: Mutex::new(()),
         };
         // 不存在 = 首次使用，放行
         assert!(ensure_id_map_parsable(&state).is_ok());
@@ -2509,6 +2515,7 @@ mod tests {
             children: Arc::new(Mutex::new(std::collections::HashMap::new())),
             shared_float: Mutex::new(String::new()),
             entry_port_seen: Mutex::new(None),
+            start_lock: Mutex::new(()),
         };
         // 不存在 → 空对象（首次使用）
         assert_eq!(read_auth_checked(&state).unwrap(), serde_json::json!({}));
@@ -2961,6 +2968,7 @@ pub fn run() {
                 children: Arc::new(Mutex::new(HashMap::new())),
                 shared_float: Mutex::new(String::new()),
                 entry_port_seen: Mutex::new(None),
+                start_lock: Mutex::new(()),
             };
             app.manage(state);
 

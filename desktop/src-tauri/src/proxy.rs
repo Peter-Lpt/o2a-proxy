@@ -241,6 +241,8 @@ fn service_host_port(svc: &serde_json::Value) -> (String, u16) {
 }
 
 pub fn start_service(state: &AppState, name: &str) -> Result<(), String> {
+    // 整段串行：「查是否已在运行 → spawn → 登记」必须原子，否则并发启动会留下失管进程
+    let _starting = state.start_lock.lock().unwrap_or_else(|e| e.into_inner());
     let services = config_services(state);
     let svc = match find_service(&services, name) {
         Some(s) => s,
@@ -968,6 +970,9 @@ fn entry_command_args(
 /// 启动统一入口引擎：作为一条 `kind=entry` 的服务，参数与普通服务一致。
 /// 端口/凭证/参与账号/白名单由 config.json 的入口配置决定，引擎自读。
 pub fn start_entry(state: &AppState) -> Result<(), String> {
+    // 与 start_service 同一把锁：入口同样是"查运行态 → 探端口 → spawn → 登记"，
+    // 并发调用会重复拉起（先起的那个没人管，端口一直占着）
+    let _starting = state.start_lock.lock().unwrap_or_else(|e| e.into_inner());
     if entry_running(state) {
         return Ok(());
     }
@@ -1114,6 +1119,7 @@ mod tests {
             children: Arc::new(Mutex::new(std::collections::HashMap::new())),
             shared_float: Mutex::new(String::new()),
             entry_port_seen: Mutex::new(None),
+            start_lock: Mutex::new(()),
         };
 
         // 1) 无设置：默认项目根，auth 跟随
@@ -1182,6 +1188,7 @@ mod tests {
             children: Arc::new(Mutex::new(std::collections::HashMap::new())),
             shared_float: Mutex::new(String::new()),
             entry_port_seen: Mutex::new(None),
+            start_lock: Mutex::new(()),
         };
 
         // 1) 未设置统一位置：六类路径全部落在引擎根
@@ -1259,6 +1266,7 @@ mod tests {
             children: Arc::new(Mutex::new(std::collections::HashMap::new())),
             shared_float: Mutex::new(String::new()),
             entry_port_seen: Mutex::new(None),
+            start_lock: Mutex::new(()),
         };
         let res = start_service(&state, "svc-fail-exit");
         assert!(
@@ -1323,6 +1331,7 @@ mod tests {
             children: Arc::new(Mutex::new(std::collections::HashMap::new())),
             shared_float: Mutex::new(String::new()),
             entry_port_seen: Mutex::new(None),
+            start_lock: Mutex::new(()),
         };
         let res = start_service(&state, "svc-ready-exit");
         assert!(res.is_ok(), "start_service 应即返回成功；实际: {res:?}");
@@ -1407,6 +1416,7 @@ mod tests {
             children: Arc::new(Mutex::new(std::collections::HashMap::new())),
             shared_float: Mutex::new(String::new()),
             entry_port_seen: Mutex::new(None),
+            start_lock: Mutex::new(()),
         };
         // 模拟一个运行中的子进程（跨平台 sleep 进程）
         let mut cmd = if cfg!(windows) {
@@ -1436,6 +1446,95 @@ mod tests {
     }
 
     /// 入口进程走与服务一致的 `--service <id>` 参数，且不再传参与账号列表
+    /// 测试用 AppState 与空闲端口（proxy.rs 的用例此前各自内联，这里抽出复用）。
+    fn app_state_at(root: &std::path::Path) -> AppState {
+        AppState {
+            root: root.to_path_buf(),
+            engine_binary: None,
+            settings_file: root.join("settings.json"),
+            persistent_config: false,
+            children: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            shared_float: Mutex::new(String::new()),
+            entry_port_seen: Mutex::new(None),
+            start_lock: Mutex::new(()),
+        }
+    }
+
+    fn free_test_port() -> u16 {
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        l.local_addr().unwrap().port()
+    }
+
+    /// 并发启动只会 spawn 一次：否则后登记的句柄覆盖先登记的，先那个变成失管进程
+    /// （面板停不掉、端口不释放）。用假引擎脚本记录"被启动过几次"来断言。
+    #[test]
+    fn concurrent_starts_spawn_only_once() {
+        let root = std::env::temp_dir().join(format!("o2a-start-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // 假引擎：每次被启动就往 hits 里追加一行，然后睡一会儿（模拟引擎进程在跑）
+        let hits = root.join("hits.txt");
+        let fake = root.join("fake-engine.sh");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\necho run >> '{}'\nsleep 3\n",
+                hits.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perm = std::fs::metadata(&fake).unwrap().permissions();
+            perm.set_mode(0o755);
+            std::fs::set_permissions(&fake, perm).unwrap();
+        }
+        let port = free_test_port();
+        std::fs::write(
+            root.join("config.json"),
+            serde_json::json!({
+                "services": [{"id": "svc-1", "comment": "并发服务", "account": "acc-1",
+                              "listen_address": port, "model": "m1", "enabled": true}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut state = app_state_at(&root);
+        state.engine_binary = Some(fake);
+        let state = Arc::new(state);
+
+        // 四个线程同时启动同一个服务
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let st = Arc::clone(&state);
+            handles.push(std::thread::spawn(move || start_service(&st, "svc-1")));
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+        // 只应被启动一次（spawn 立即返回，子进程写文件是异步的，先给它一点时间）
+        let count_runs = || {
+            std::fs::read_to_string(&hits)
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .count()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while count_runs() == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        // 再等一小会儿，确认没有"迟到的第二个进程"补上一行
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let runs = count_runs();
+        assert_eq!(runs, 1, "并发启动只允许 spawn 一次，实际 {runs} 次");
+        // 且登记表里确实有这个服务的句柄（可被停止）
+        assert!(state.children.lock().unwrap().contains_key("svc-1"));
+        let _ = stop_service(&state, "svc-1");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// 日志轮转：超过上限才轮转，只保留一代，且不动没超限的文件。
     #[test]
     fn log_rotation_keeps_one_generation() {
@@ -1496,6 +1595,7 @@ mod tests {
             children: Arc::new(Mutex::new(std::collections::HashMap::new())),
             shared_float: Mutex::new(String::new()),
             entry_port_seen: Mutex::new(None),
+            start_lock: Mutex::new(()),
         };
         let mut cmd = std::process::Command::new("sleep");
         cmd.arg("30");
@@ -1529,6 +1629,7 @@ mod tests {
             children: Arc::new(Mutex::new(std::collections::HashMap::new())),
             shared_float: Mutex::new(String::new()),
             entry_port_seen: Mutex::new(None),
+            start_lock: Mutex::new(()),
         };
         // 默认：由顶层 entry 块编译出的固定 id
         std::fs::write(
@@ -1567,6 +1668,7 @@ mod tests {
             children: Arc::new(Mutex::new(std::collections::HashMap::new())),
             shared_float: Mutex::new(String::new()),
             entry_port_seen: Mutex::new(None),
+            start_lock: Mutex::new(()),
         };
         std::fs::write(
             root.join("config.json"),
@@ -1666,6 +1768,7 @@ mod tests {
             children: Arc::new(Mutex::new(std::collections::HashMap::new())),
             shared_float: Mutex::new(String::new()),
             entry_port_seen: Mutex::new(None),
+            start_lock: Mutex::new(()),
         };
         let write =
             |v: serde_json::Value| std::fs::write(root.join("config.json"), v.to_string()).unwrap();
