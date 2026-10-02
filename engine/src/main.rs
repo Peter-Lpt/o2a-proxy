@@ -449,6 +449,25 @@ fn spawn_sighup_handler(state: Arc<EngineState>) {
 mod entry_args_tests {
     use super::parse_args;
 
+    /// `--parent` 的 pid 过滤：1（init）视作"没有父进程"，非法值同样不放行。
+    #[test]
+    fn parent_pid_filter_treats_init_as_absent() {
+        let a = parse_args(vec![
+            "--service".into(),
+            "svc-1".into(),
+            "--parent".into(),
+            "4321".into(),
+        ]);
+        assert_eq!(a.parent, Some(4321));
+        // 1 = init：supervisor 传它等于"不跟随"，不能当成真父进程（否则看门狗 2 秒内就会退出）
+        let b = parse_args(vec!["--parent".into(), "1".into()]);
+        assert_eq!(b.parent, None);
+        let c = parse_args(vec!["--parent".into(), "abc".into()]);
+        assert_eq!(c.parent, None);
+        let d = parse_args(vec!["--parent".into(), "0".into()]);
+        assert_eq!(d.parent, None);
+    }
+
     #[test]
     fn entry_accounts_csv_parses_and_tolerates_gaps() {
         let a = parse_args(vec![

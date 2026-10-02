@@ -1025,3 +1025,104 @@ fn account_thinking_mode_passthrough_reaches_upstream() {
         seen_thinking[2]
     );
 }
+
+/// 进程存活判定：`kill -0` 只做存在性检查，但它对**僵尸进程**同样成功
+/// （子进程已退出、父进程还没 wait），所以再查一次进程状态，`Z` 视为已退出。
+#[cfg(unix)]
+fn process_alive(pid: i32) -> bool {
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return false;
+    }
+    let Ok(out) = Command::new("ps")
+        .args(["-o", "state=", "-p", &pid.to_string()])
+        .output()
+    else {
+        return true; // 查不到状态就不要误判成已退出
+    };
+    let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    !state.starts_with('Z')
+}
+
+/// 等一个 pid 文件出现（脚本里 `echo $!` 写入）。
+#[cfg(unix)]
+fn wait_pid_file(path: &Path) -> i32 {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Ok(pid) = text.trim().parse::<i32>() {
+                return pid;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("等不到 pid 文件: {}", path.display());
+}
+
+/// 父进程看门狗：`--parent <pid>` 的引擎要在父进程退出后自行退出，避免留下孤儿进程占着端口。
+///
+/// 注意 `--parent` 只在"被指定的那个进程确实是引擎的父进程"时才成立（看门狗比较的是
+/// `getppid()`），所以这里让一个 shell 脚本做父进程：脚本后台拉起引擎、写下它的 pid，
+/// 自己睡 5 秒后退出 —— 引擎必须在父进程存活期间正常服务、在父进程退出后随之退出并留日志。
+#[cfg(unix)]
+#[test]
+fn engine_follows_parent_exit_via_watchdog() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mock = rt.block_on(spawn_mock(&["m1"]));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let port = free_port();
+    write_config(
+        &dir,
+        port,
+        vec![account(&mock.base, json!({}))],
+        vec![service("svc-1", free_port(), &["m1"])],
+        json!({}),
+    );
+    let bin = env!("CARGO_BIN_EXE_o2a-engine");
+    let script = dir.join("run.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             \"{bin}\" --service svc-1 --config \"$1/config.json\" --auth \"$1/auth.json\" \
+             --parent $$ > \"$1/engine.log\" 2>&1 &\n\
+             echo $! > \"$1/pid\"\n\
+             sleep 6\n"
+        ),
+    )
+    .unwrap();
+    let mut parent = Command::new("sh")
+        .arg(&script)
+        .arg(&dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn parent shell");
+    let pid = wait_pid_file(&dir.join("pid"));
+
+    // 父进程还活着：引擎必须一直在跑（跟随的实际父进程仍存在）。
+    // 检查点取 4s：远晚于看门狗第一拍（引擎启动后约 2s），又早于脚本退出的 6s，
+    // 这样"父进程 pid 给错 → 看门狗提前退出"一定会被这一条抓住。
+    std::thread::sleep(Duration::from_millis(4000));
+    assert!(
+        process_alive(pid),
+        "父进程存活期间引擎不该退出（pid={pid}）"
+    );
+
+    // 父进程（脚本）自行退出后：看门狗应在约 2 秒内让引擎退出
+    let _ = parent.wait();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while process_alive(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        !process_alive(pid),
+        "父进程退出后引擎应跟随退出（pid={pid}）"
+    );
+    let log = std::fs::read_to_string(dir.join("engine.log")).unwrap_or_default();
+    assert!(
+        log.contains("检测到父进程已退出"),
+        "日志应有跟随退出记录：{}",
+        tail(&log, 300)
+    );
+}
