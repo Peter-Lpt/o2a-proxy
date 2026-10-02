@@ -119,6 +119,110 @@ async fn spawn_mock(models: &[&str]) -> MockUpstream {
     }
 }
 
+/// 假上游（Anthropic 协议）：`GET /v1/models` + `POST /v1/messages`，
+/// 按 `stream` 分别回 Anthropic 整包 / Anthropic SSE，用于验证"上游是 Anthropic"的矩阵。
+async fn spawn_anthropic_mock(models: &[&str]) -> MockUpstream {
+    use axum::body::Bytes;
+    use axum::extract::State;
+    use axum::routing::any;
+    use axum::Router;
+
+    type MockState = (Arc<Mutex<Vec<(String, Value)>>>, Vec<String>);
+    let hits: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let models: Vec<String> = models.iter().map(|m| m.to_string()).collect();
+    let state: MockState = (hits.clone(), models);
+
+    let app = Router::new()
+        .fallback(any(
+            |State((hits, models)): State<MockState>,
+             method: axum::http::Method,
+             uri: axum::http::Uri,
+             body: Bytes| async move {
+                if method == axum::http::Method::GET {
+                    let data: Vec<Value> = models
+                        .iter()
+                        .map(|m| json!({"id": m, "type": "model"}))
+                        .collect();
+                    return axum::Json(json!({"data": data})).into_response();
+                }
+                let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                hits.lock()
+                    .unwrap()
+                    .push((uri.path().to_string(), payload.clone()));
+                let model = payload
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("m1")
+                    .to_string();
+                if payload.get("stream").and_then(|v| v.as_bool()) == Some(true) {
+                    let ev = |name: &str, data: Value| format!("event: {name}\ndata: {data}\n\n");
+                    let mut body = ev(
+                        "message_start",
+                        json!({"type": "message_start", "message": {
+                            "id": "msg_1", "type": "message", "role": "assistant",
+                            "content": [], "model": model,
+                            "stop_reason": null, "usage": {"input_tokens": 11, "output_tokens": 0}}}),
+                    );
+                    body.push_str(&ev(
+                        "content_block_start",
+                        json!({"type": "content_block_start", "index": 0,
+                               "content_block": {"type": "text", "text": ""}}),
+                    ));
+                    body.push_str(&ev(
+                        "content_block_delta",
+                        json!({"type": "content_block_delta", "index": 0,
+                               "delta": {"type": "text_delta", "text": "ok"}}),
+                    ));
+                    body.push_str(&ev(
+                        "content_block_stop",
+                        json!({"type": "content_block_stop", "index": 0}),
+                    ));
+                    body.push_str(&ev(
+                        "message_delta",
+                        json!({"type": "message_delta",
+                               "delta": {"stop_reason": "end_turn"},
+                               "usage": {"output_tokens": 3}}),
+                    ));
+                    body.push_str(&ev("message_stop", json!({"type": "message_stop"})));
+                    return axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from(body))
+                        .unwrap()
+                        .into_response();
+                }
+                axum::Json(json!({
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": model,
+                    "content": [{"type": "text", "text": "ok"}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 11, "output_tokens": 3},
+                }))
+                .into_response()
+            },
+        ))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    MockUpstream {
+        base: format!("http://127.0.0.1:{port}"),
+        hits,
+    }
+}
+
+/// 账号级 Anthropic 端点（只有 anthropic_url，没有 openai_url）。
+fn anthropic_account(base: &str) -> Value {
+    json!({"id": "acc-1", "name": "a1", "api_key": "sk-a", "anthropic_url": base})
+}
+
 // ---------------------------------------------------------------------------
 // 夹具
 // ---------------------------------------------------------------------------
@@ -1474,6 +1578,88 @@ fn client_protocol_matrix_through_entry() {
         assert!(
             payload.get("messages").is_some(),
             "上游请求体应是 Chat 形状: {payload}"
+        );
+    }
+}
+
+/// 兼容矩阵的第二格：**上游是 Anthropic 协议**（账号只有 `anthropic_url`）。
+///
+/// 与 Chat 上游那份矩阵互补：这里验证"入站协议 → Anthropic 上游"的转换与响应形状反向转换，
+/// 以及上游请求体确实是 Anthropic 形状（有 `messages`、没有 Chat 的 `choices`）。
+#[test]
+fn client_protocol_matrix_with_anthropic_upstream() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mock = rt.block_on(spawn_anthropic_mock(&["m1"]));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let port = free_port();
+    write_config(
+        &dir,
+        port,
+        vec![anthropic_account(&mock.base)],
+        vec![service("svc-1", free_port(), &["m1"])],
+        json!({}),
+    );
+    let engine = spawn_engine(&dir, port);
+    let (base, token) = (engine.base(), engine.token.clone());
+
+    // ---- 1. Anthropic 入站（原生透传）
+    let (code, body) = http_post(
+        &rt,
+        &format!("{base}/v1/messages"),
+        &token,
+        &json!({"model": "m1", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}]}),
+    );
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["type"], "message", "{body}");
+    assert_eq!(body["content"][0]["text"], "ok", "{body}");
+
+    let (code, ctype, text) = http_post_raw(
+        &rt,
+        &format!("{base}/v1/messages"),
+        &token,
+        &json!({"model": "m1", "max_tokens": 16, "stream": true,
+                "messages": [{"role": "user", "content": "hi"}]}),
+    );
+    assert_eq!(code, 200, "{text}");
+    assert!(ctype.contains("text/event-stream"), "{ctype}");
+    assert!(text.contains("event: message_stop"), "{text}");
+
+    // ---- 2. OpenAI Chat 入站 + 账号只有 Anthropic 端点：明确拒绝（不是静默转错）
+    //
+    // 引擎支持的三组是：Anthropic 入站→Anthropic 上游（direct）、Anthropic 入站→OpenAI 上游
+    // （claude）、OpenAI 入站→OpenAI 上游（codex）。"OpenAI 入站 → Anthropic 上游"需要一套
+    // chat→Anthropic 的请求转换，目前没有实现，所以这里如实 400 并说明原因 ——
+    // 这条断言把现状钉住，避免以后变成"静默转发一个上游听不懂的 body"。
+    let (code, body) = http_post(
+        &rt,
+        &format!("{base}/v1/chat/completions"),
+        &token,
+        &json!({"model": "m1", "messages": [{"role": "user", "content": "hi"}]}),
+    );
+    assert_eq!(code, 400, "该组合当前不支持: {body}");
+    assert!(
+        body.to_string().contains("没有 OpenAI 端点"),
+        "错误信息要说明是端点缺失: {body}"
+    );
+
+    // ---- 上游侧：两次都应是 Anthropic 形状（/v1/messages、有 messages、没有 choices）
+    let hits = mock.hits.lock().unwrap().clone();
+    assert_eq!(
+        hits.len(),
+        2,
+        "只有 Anthropic 入站的两请求该到达上游（被拒绝的 Chat 请求不转发）: {hits:?}"
+    );
+    for (path, payload) in &hits {
+        assert_eq!(path, "/v1/messages", "上游路径应是 Anthropic 端点: {path}");
+        assert!(
+            payload.get("messages").is_some(),
+            "应是 Anthropic 形状: {payload}"
+        );
+        assert!(
+            payload.get("choices").is_none(),
+            "不该出现 Chat 的 choices 字段: {payload}"
         );
     }
 }

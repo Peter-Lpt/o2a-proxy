@@ -605,6 +605,11 @@ Codex CLI（`~/.codex/auth.json`）、pi（`~/.pi/agent/auth.json`）与 OpenCod
 | `openai`（Codex） | Responses→Chat 透传 | **报错**（无 OpenAI 端点） | 透传 |
 | `auto` | 按请求路径/格式自动识别 | 同左 | 同左 |
 
+> 上表"报错"那格：引擎返回 400 并说明"账号没有 OpenAI 端点，无法接 /v1/chat/completions"。
+> 面板在**保存时**就会拦住这个组合（提示补 `openai_url` 或改客户端形状），不必等运行时才发现；
+> 端到端用例也钉住了"被拒绝的请求不会转发到上游"。缺少的转换是 chat→Anthropic 请求方向，
+> 需要时再实现。
+
 ## 统计与费用
 
 - **口径**：`缓存命中率 = 缓存读 / (缓存读 + 输入)`，对齐 Anthropic 官方定义

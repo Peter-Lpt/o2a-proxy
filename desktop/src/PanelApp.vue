@@ -917,6 +917,16 @@ function validateConfig(): string | null {
       return `端口冲突：服务「${firstOwner}」与「${comment}」同时监听 ${key}（第二个绑定时会启动失败），请修改其一的端口`;
     }
     hostPort.set(key, comment);
+    // 形状与端点的匹配：OpenAI 形状的客户端（client=openai）必须有 OpenAI 端点。
+    // 只有 Anthropic 端点的账号在运行时会明确 400（"账号没有 OpenAI 端点"），
+    // 这里提前拦住，避免保存完才发现所有请求都失败。
+    // 注意 client=anthropic 不需要这条：账号只有 Anthropic 端点时走原生 Direct 透传，是支持的。
+    const cli = String(s.client || "auto").trim();
+    const accOfSvc = accountById(s.account);
+    if (cli === "openai" && !String(accOfSvc?.openai_url || "").trim()) {
+      return `服务 ${comment} 选了 OpenAI 形状客户端，但账号「${accOfSvc?.name || s.account}」没有 OpenAI 端点：` +
+        "引擎会在运行时报 400 无法接入。请给账号补 openai_url，或把客户端形状改为 auto / anthropic";
+    }
     if (s.max_tokens !== undefined && s.max_tokens !== null && s.max_tokens !== "") {
       const mt = Number(s.max_tokens);
       if (!Number.isInteger(mt) || mt < 1) return `服务 ${comment} 的 max_tokens 无效`;
