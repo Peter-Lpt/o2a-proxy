@@ -16,6 +16,9 @@
 
 默认是 dry-run，只打印将要做的改动；加 `--apply` 才落盘。
 
+入口身份与「不计价服务」快照都从 `--config` 指向的 config.json 解析，读不出来直接以退出码 2
+结束 —— 半套身份 + 缺快照的迁移正是「订阅制流量被按量重算」的成因，宁可不动。
+
 落盘是"写临时文件 + 原子替换"，并对文件做 CAS 校验：读快照之后、替换之前若又有新行追加
 进来，就丢掉这次的产物、用最新内容重算 —— 所以**不会覆盖掉并发写入的记录**。写方按路径
 逐条重开文件时（本仓库的引擎就是：每条记录一次 `open(O_APPEND)`），替换后它的后续追加会落到
@@ -49,21 +52,38 @@ WRITE_GUARD_SECONDS = 60
 class ConcurrentWrite(RuntimeError):
     """写方太密、CAS 重试用尽：这次不动这个文件（宁可不动，也不丢行）。"""
 
-# 旁挂的来源维度字段（新模型不再产生，读到即视为历史记录）
+
+class ConfigError(RuntimeError):
+    """配置读不出来：本次迁移无法安全进行（入口身份与不计价快照都依赖它）。"""
+
+
+# 旁挂的来源维度字段（新模型不再产生）。删除时按这一份名单清掉；判定身份时只看正向证据。
 LEGACY_KEYS = ("via", "entry", "entry_id", "member_kind", "requested_model")
 
 
-def no_cost_services(config_path: Path) -> dict[str, bool]:
+def load_config(config_path: Path) -> dict:
+    """读取本次迁移必需的配置；读不出来抛 [`ConfigError`]，由调用方以退出码 2 结束。
+
+    配置不是"可选装饰"：入口身份、哪些服务不计价都从它来。此前读失败会静默回落成默认
+    入口身份、`no_cost` 快照一条都补不上，脚本仍以 0 退出 —— 正是它自己要防的
+    「订阅制流量被按量重算」。
+    """
+    try:
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    except Exception as e:
+        raise ConfigError(f"读取配置 {config_path} 失败：{e}") from e
+    if not isinstance(cfg, dict):
+        raise ConfigError(f"配置 {config_path} 的顶层不是 JSON 对象")
+    return cfg
+
+
+def no_cost_services(cfg: dict) -> dict[str, bool]:
     """服务 → 是否"不计价"（`pricing.mode != token`，与读取端判定同口径）。
 
     历史记录没有 `no_cost` 快照时，读取端只能靠当前配置的服务名回退判断；
     迁移会把 `service` 改成入口，回退就失效了 —— 所以要把这个快照补进记录里，
     否则订阅制流量会被按量重算（实测会把 0 元显示成上百元）。
     """
-    try:
-        cfg = json.loads(config_path.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
     out: dict[str, bool] = {}
     for svc in cfg.get("services") or []:
         mode = str(((svc.get("pricing") or {}).get("mode")) or "token").lower()
@@ -75,27 +95,34 @@ def no_cost_services(config_path: Path) -> dict[str, bool]:
     return out
 
 
-def all_services_are_no_cost(config_path: Path) -> bool:
+def all_services_are_no_cost(no_cost_by_service: dict[str, bool]) -> bool:
     """所有服务都是不计价的（订阅制等）：迁移后入口记录缺少 no_cost 快照时据此补齐。
 
     只在"全部服务都不计价"时才敢这么补 —— 混合计价时无法从入口记录反推成员身份，
     宁可不动（由读取端按当前配置回退）。
     """
-    flags = list(no_cost_services(config_path).values())
+    flags = list(no_cost_by_service.values())
     return bool(flags) and all(flags)
 
 
-def entry_identity(config_path: Path) -> tuple[str, str]:
-    """入口服务的 (id, 显示名)：services[] 里显式的 kind=entry 优先，否则由顶层 entry 块派生。"""
-    try:
-        cfg = json.loads(config_path.read_text(encoding="utf-8"))
-    except Exception as e:  # 配置读不出来时用默认身份，避免脚本变成阻塞点
-        print(f"  ! 读取 {config_path} 失败（{e}），改用默认入口身份 svc-entry/聚合", file=sys.stderr)
-        return "svc-entry", "聚合"
+def entry_identity(cfg: dict) -> tuple[str, str]:
+    """入口服务的 (id, 显示名)：services[] 里显式的 kind=entry 优先，否则由顶层 entry 块派生。
+
+    显示名的兜底链与引擎同口径（`crates/o2a-config/src/load.rs`）：新形状是
+    `comment → model → mode`（mode 缺省 `claude`），旧形状的顶层 `entry` 块只有
+    `comment → 聚合`。口径不一致会让迁移写进去的 `service` 与引擎实际记的名字不同。
+    """
     for svc in cfg.get("services") or []:
         if str(svc.get("kind") or "").strip() == "entry":
             sid = str(svc.get("id") or "").strip() or "svc-entry"
-            name = str(svc.get("comment") or svc.get("name") or "").strip() or "聚合"
+            mode = str(svc.get("mode") or "").strip()
+            if mode not in ("claude", "codex", "direct", "auto"):
+                mode = "claude"
+            name = (
+                str(svc.get("comment") or "").strip()
+                or str(svc.get("model") or "").strip()
+                or mode
+            )
             return sid, name
     block = cfg.get("entry") or {}
     name = str(block.get("comment") or "").strip() or "聚合"
@@ -103,8 +130,16 @@ def entry_identity(config_path: Path) -> tuple[str, str]:
 
 
 def is_entry_record(rec: dict) -> bool:
-    """历史记录是否属于入口流量（旧模型用旁挂字段表达）。"""
-    return any(k in rec for k in LEGACY_KEYS)
+    """历史记录是否属于入口流量：只认正向证据。
+
+    旧写侧有一条中间版本**无条件**给每条记录写 `member_kind`，所以"带 member_kind"不能
+    证明是入口流量 —— 只带它的直连记录会被误判，`--apply` 时 `service` / `service_id`
+    被永久改写成入口。`via == "entry"` 是旧写侧的显式标记，`entry` / `entry_id` 是入口维度
+    专有字段，这两类才算正向证据；`member_kind` / `requested_model` 只作为要删掉的旧字段。
+    """
+    if rec.get("via") == "entry":
+        return True
+    return "entry" in rec or "entry_id" in rec
 
 
 def dumps(rec: dict) -> str:
@@ -134,12 +169,14 @@ def migrate_jsonl(
     no_cost_by_service: dict[str, bool],
     entry_no_cost: bool,
     apply: bool,
-) -> tuple[int, int, int, int, dict[str, list[int]]]:
+) -> tuple[int, int, int, int, int, dict[str, list[int]]]:
     """改写一个按天的 JSONL。
 
     返回 (入口记录数, 直连记录数, 补了 no_cost 快照的条数, 改写旧身份的条数,
-    每个服务 id 的 [入口数, 直连数])。
+    只带 member_kind 的直连记录数, 每个服务 id 的 [入口数, 直连数])。
     "入口记录"包含两种：还带旁挂字段的（本次改写身份）与已经改过身份但缺 `no_cost` 快照的。
+    最后那个计数专指被中间版本写侧"无条件写 member_kind"波及的直连记录：身份不改写，
+    只清掉它们身上残留的旧字段，并让人在输出里看得见判定结果。
 
     落盘方式（写方在跑也能用，且不丢它写进来的行）：
       1. 逐轮把 [offset, EOF) 里的**完整行**转换后写进临时文件，offset 前进；
@@ -149,13 +186,13 @@ def migrate_jsonl(
     写方按路径逐条重开文件（本仓库的引擎就是：每条记录一次 open(O_APPEND)）时，替换后它的
     后续追加自然落到新文件；只有长期持有文件句柄的写方才必须先停。
     """
-    entry_n = direct_n = backfilled = rewritten = 0
+    entry_n = direct_n = backfilled = rewritten = mk_only = 0
     per_service: dict[str, list[int]] = {}
     changed = False
 
     def convert(line: str) -> str | None:
         """一行 → 改写后的那一行；空行返回 None。计数与 changed 走闭包。"""
-        nonlocal entry_n, direct_n, backfilled, rewritten, changed
+        nonlocal entry_n, direct_n, backfilled, rewritten, mk_only, changed
         line = line.strip()
         if not line:
             return None
@@ -165,6 +202,16 @@ def migrate_jsonl(
             return line  # 坏行原样保留，不静默丢数据
         sid = str(rec.get("service_id") or rec.get("service") or "")
         legacy = is_entry_record(rec)
+        # 「只带 member_kind、不带 via」= 中间版本写侧无条件加字段的直连记录：**身份不动**，
+        # 但旧字段要清掉，让记录形状最终只剩「服务 + 账号」（读侧已不认这些字段，
+        # 留着只会让 grep 排查时误以为迁移没做干净）。计数上报，让人看得见判定结果。
+        if not legacy:
+            stale = [k for k in LEGACY_KEYS if k in rec]
+            if stale:
+                for k in stale:
+                    rec.pop(k, None)
+                mk_only += 1
+                changed = True
         is_entry = legacy or sid == entry_id or str(rec.get("service") or "") == entry_name
         bucket = per_service.setdefault(sid, [0, 0])
 
@@ -219,7 +266,7 @@ def migrate_jsonl(
 
     if not apply:
         consume(path.read_text(encoding="utf-8"), None)
-        return entry_n, direct_n, backfilled, rewritten, per_service
+        return entry_n, direct_n, backfilled, rewritten, mk_only, per_service
 
     tmp = path.with_name(path.name + ".tmp-migrate")
     offset = 0
@@ -245,7 +292,7 @@ def migrate_jsonl(
 
     if not changed:
         tmp.unlink(missing_ok=True)
-        return entry_n, direct_n, backfilled, rewritten, per_service
+        return entry_n, direct_n, backfilled, rewritten, mk_only, per_service
 
     # 替换前后都盯着旧 inode：写方在替换前一刻按路径 open 了旧文件的那一行，
     # 会落在旧 inode 上 —— 从 fd 抢救出来补写进新文件，堵掉最后一个丢行窗口。
@@ -280,7 +327,7 @@ def migrate_jsonl(
     if rescue.strip():
         with path.open("a", encoding="utf-8") as out:
             consume(rescue.decode("utf-8", "replace"), out)
-    return entry_n, direct_n, backfilled, rewritten, per_service
+    return entry_n, direct_n, backfilled, rewritten, mk_only, per_service
 
 
 def merge_summary_hours(dst: dict, src: dict) -> dict:
@@ -391,7 +438,7 @@ def selftest() -> int:
         t = threading.Thread(target=writer, daemon=True)
         t.start()
         try:
-            entry_n, direct_n, backfilled, rewritten, _ = migrate_jsonl(
+            entry_n, direct_n, backfilled, rewritten, _, _ = migrate_jsonl(
                 path, "svc-entry", "聚合", {}, True, True
             )
         except ConcurrentWrite as e:
@@ -438,6 +485,21 @@ def main() -> int:
     if not stats_dir.is_dir():
         print(f"统计目录不存在：{stats_dir}", file=sys.stderr)
         return 2
+    # 配置是本次迁移的必要输入：入口身份与 no_cost 快照都从它解析。读不出来就停在门口
+    # （与「统计目录不存在」同级，退出码 2），绝不带着半套身份去 --apply。
+    try:
+        cfg = load_config(Path(args.config))
+    except ConfigError as e:
+        print(e, file=sys.stderr)
+        print(
+            "本次迁移需要 --config 指向真实的 config.json：入口身份与「不计价服务」快照都"
+            "从它解析，读不到就无法安全改写记录。",
+            file=sys.stderr,
+        )
+        return 2
+    entry_id, entry_name = entry_identity(cfg)
+    no_cost_by_service = no_cost_services(cfg)
+    entry_no_cost = all_services_are_no_cost(no_cost_by_service)
     # 落盘是"读快照 → 写临时文件 → 比对 (size, mtime) → rename"，期间有新追加就重算，
     # 所以写方按路径逐条重开文件（本仓库的引擎就是）时不必停机。但这道闸仍然有用：
     # 写方若长期持着文件句柄，替换后它的追加会落进旧 inode 而丢失 —— 那种写方必须先停。
@@ -465,9 +527,6 @@ def main() -> int:
                 )
                 return 3
             print(f"注意：{detail} 仍在写入，按 CAS 校验落盘（不覆盖期间进来的记录）")
-    entry_id, entry_name = entry_identity(Path(args.config))
-    no_cost_by_service = no_cost_services(Path(args.config))
-    entry_no_cost = all_services_are_no_cost(Path(args.config))
     print(f"统计目录：{stats_dir}")
     print(f"入口身份：id={entry_id} 显示名={entry_name}")
     if no_cost_by_service:
@@ -478,12 +537,12 @@ def main() -> int:
         print("全部服务都不计价 → 入口记录缺少 no_cost 快照时补 true")
     print(f"模式：{'应用改动' if args.apply else 'dry-run（加 --apply 落盘）'}\n")
 
-    total_entry = total_direct = total_backfilled = total_rewritten = 0
+    total_entry = total_direct = total_backfilled = total_rewritten = total_mk_only = 0
     per_service: dict[str, list[int]] = {}
     skipped: list[str] = []
     for path in sorted(stats_dir.glob("*.jsonl")):
         try:
-            entry_n, direct_n, backfilled, rewritten, per = migrate_jsonl(
+            entry_n, direct_n, backfilled, rewritten, mk_only, per = migrate_jsonl(
                 path, entry_id, entry_name, no_cost_by_service, entry_no_cost, args.apply
             )
         except ConcurrentWrite as e:
@@ -499,6 +558,7 @@ def main() -> int:
         total_direct += direct_n
         total_backfilled += backfilled
         total_rewritten += rewritten
+        total_mk_only += mk_only
         for sid, counts in per.items():
             slot = per_service.setdefault(sid, [0, 0])
             slot[0] += counts[0]
@@ -514,6 +574,12 @@ def main() -> int:
     print(
         f"\n合计：入口记录 {total_entry} 条（service={entry_name}/{entry_id}），"
         f"直连记录 {total_direct} 条不变"
+    )
+    # 让人看得见身份判定结果：这些是中间版本写侧无条件加 member_kind 波及的直连记录，
+    # 本次按直连处理 —— 身份不动，只清掉残留的旧字段（此前它们会被误判成入口流量）。
+    print(
+        f"其中只有 member_kind、没有 via 的记录 {total_mk_only} 条："
+        "按直连处理（不改写身份，只清掉残留旧字段）"
     )
     if total_rewritten or total_backfilled:
         print(f"本次需要改动：改写旧身份 {total_rewritten} 条，补 no_cost 快照 {total_backfilled} 条")

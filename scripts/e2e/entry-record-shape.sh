@@ -74,17 +74,11 @@ cat > "$TMP/config.json" <<JSON
 }
 JSON
 echo '{}' > "$TMP/auth.json"
+FAIL=0
 
 "$BIN" --service svc-entry --config "$TMP/config.json" --auth "$TMP/auth.json" > "$TMP/engine.log" 2>&1 &
 E=$!
 for _ in $(seq 1 60); do nc -z 127.0.0.1 $ENTRY 2>/dev/null && break; sleep 0.2; done
-for k in '"via"' '"entry_id"' '"member_kind"' '"requested_model"' '"entry":'; do
-  if grep -q "$k" "$TMP/cache_stats/"*.jsonl 2>/dev/null; then
-    echo "[记录形态] 不应再出现旧字段 $k ✗"; FAIL=1
-  else
-    echo "[记录形态] 已移除旧字段 $k ✔"
-  fi
-done
 
 echo "== 通过入口发一条请求 =="
 curl -s -m 10 -o "$TMP/resp.json" -w 'HTTP %{http_code}\n' \
@@ -96,10 +90,22 @@ sleep 0.6
 
 echo "== JSONL 记录 =="
 cat "$TMP"/cache_stats/*.jsonl 2>/dev/null | head -3
+# 字段全集检查：该有的必须有、不该有的必须没有。必须在请求落盘之后跑 ——
+# 记录文件还不存在时 grep 必然非零，负向检查会变成恒 ✔ 的假通过。
 echo "== 字段检查 =="
-# 新记录模型：只记「服务 + 账号」——入口流量记成入口服务本身，不含旁挂维度字段
-for k in '"service":"聚合"' '"service_id":"svc-entry"' '"account":"acc-1"' '"account_name":"a1"'; do
-  if grep -q -- "$k" "$TMP"/cache_stats/*.jsonl 2>/dev/null; then echo "  ✔ $k"; else echo "  ✗ $k"; fi
-done
+RECS=("$TMP"/cache_stats/*.jsonl)
+if [ ! -e "${RECS[0]}" ]; then
+  echo "  ✗ 没有任何统计记录文件（$TMP/cache_stats/*.jsonl）"; FAIL=$((FAIL+1))
+else
+  # 新记录模型：只记「服务 + 账号」——入口流量记成入口服务本身 + 真实转发账号
+  for k in '"service":"聚合"' '"service_id":"svc-entry"' '"account":"acc-1"' '"account_name":"a1"'; do
+    if grep -q -- "$k" "${RECS[@]}" 2>/dev/null; then echo "  ✔ 应出现 $k"; else echo "  ✗ 缺少 $k"; FAIL=$((FAIL+1)); fi
+  done
+  # 不再出现旁挂维度字段
+  for k in '"via"' '"entry_id"' '"member_kind"' '"requested_model"' '"entry":'; do
+    if grep -q -- "$k" "${RECS[@]}" 2>/dev/null; then echo "  ✗ 不应再出现旧字段 $k"; FAIL=$((FAIL+1)); else echo "  ✔ 已移除旧字段 $k"; fi
+  done
+fi
 kill $E 2>/dev/null; kill $UP_PID 2>/dev/null
 echo "TMP=$TMP"
+exit "${FAIL:-0}"

@@ -64,7 +64,11 @@ if [ "${REHEARSAL:-0}" = "1" ]; then
   rc=$?
   dur=$(( $(date +%s) - start ))
   if [ "$rc" -eq 0 ]; then
-    printf 'PASS  (%ss, %s)\n' "$dur" "$(grep -o '[0-9]*/[0-9]*' "$LOG_DIR/upgrade-rehearsal.log" | tail -1)"
+    # 彩排的汇总行是「✔ N 项通过 / ✗ M 项失败」，数字与 `/` 之间隔着中文，
+    # 用 `[0-9]*/[0-9]*` 去匹配只会捞到那个孤立的 `/`。这里按中文标记各取一次。
+    ok_n="$(grep -o '✔ [0-9][0-9]* 项通过' "$LOG_DIR/upgrade-rehearsal.log" | tail -1 | grep -o '[0-9][0-9]*')"
+    bad_n="$(grep -o '✗ [0-9][0-9]* 项失败' "$LOG_DIR/upgrade-rehearsal.log" | tail -1 | grep -o '[0-9][0-9]*')"
+    printf 'PASS  (%ss, %s/%s)\n' "$dur" "${ok_n:-?}" "$(( ${ok_n:-0} + ${bad_n:-0} ))"
     pass=$((pass+1))
   else
     printf 'FAIL  (%ss, exit=%s)\n       → %s\n' "$dur" "$rc" "$LOG_DIR/upgrade-rehearsal.log"

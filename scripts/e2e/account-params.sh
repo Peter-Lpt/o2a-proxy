@@ -15,6 +15,9 @@ TMP=$(mktemp -d /tmp/o2a-acct-params.XXXXXX)
 
 KEEP_TMP="${KEEP_TMP:-0}"
 cleanup() {
+  # 显式按 pid 收掉引擎与假上游（${VAR:-} 防 set -u：这两个变量在下面才赋值）
+  [ -n "${E_PID:-}" ]  && kill "$E_PID"  2>/dev/null
+  [ -n "${UP_PID:-}" ] && kill "$UP_PID" 2>/dev/null
   jobs -p 2>/dev/null | while read -r p; do kill "$p" 2>/dev/null; done
   [ "$KEEP_TMP" = "1" ] || rm -rf "$TMP"
 }
@@ -65,12 +68,6 @@ PY
 
 echo '{}' > "$TMP/auth.json"
 UP_PID=""; E_PID=""
-cleanup(){
-  [ -n "$E_PID" ]  && kill "$E_PID"  2>/dev/null
-  [ -n "$UP_PID" ] && kill "$UP_PID" 2>/dev/null
-  return 0
-}
-trap cleanup EXIT
 
 up_start(){ python3 "$TMP/up.py" "$1" "$2" >/dev/null 2>&1 & UP_PID=$!; disown; sleep 0.4; }
 up_stop(){ [ -n "$UP_PID" ] && kill "$UP_PID" 2>/dev/null; UP_PID=""; }

@@ -31,7 +31,7 @@ while [ $# -gt 0 ]; do
     --dry-run|-n) DRY_RUN=1; shift ;;
     --app)  APP_OVERRIDE="${2:-}"; shift 2 ;;
     --root) ROOT="${2:-}"; shift 2 ;;
-    -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,/^set /p' "$0" | sed '/^set /d; s/^# \{0,1\}//'; exit 0 ;;
     *) echo "未知参数: $1（--help 查看用法）" >&2; exit 2 ;;
   esac
 done
@@ -40,12 +40,17 @@ die() { echo " $*" >&2; exit 1; }
 
 # ---------- 1. 定位 .app ----------
 APP=""
-for c in "$APP_OVERRIDE" \
-         "$HERE/desktop/src-tauri/target/release/bundle/macos/o2a-proxy.app" \
-         "/Applications/o2a-proxy.app" \
-         "$HOME/Applications/o2a-proxy.app"; do
-  [ -n "$c" ] && [ -d "$c" ] && { APP="$c"; break; }
-done
+if [ -n "$APP_OVERRIDE" ]; then
+  # 显式指定的路径就用它：不存在直接报错，绝不静默改用别的候选（用户会拿到意料外的实例）
+  [ -d "$APP_OVERRIDE" ] || die "--app 指定的路径不存在：$APP_OVERRIDE"
+  APP="$APP_OVERRIDE"
+else
+  for c in "$HERE/desktop/src-tauri/target/release/bundle/macos/o2a-proxy.app" \
+           "/Applications/o2a-proxy.app" \
+           "$HOME/Applications/o2a-proxy.app"; do
+    [ -d "$c" ] && { APP="$c"; break; }
+  done
+fi
 [ -n "$APP" ] || die "找不到 o2a-proxy.app。
   先打包：cd desktop && pnpm tauri build
   或用 --app /path/to/o2a-proxy.app 指定。"
@@ -66,9 +71,11 @@ ENGINE="$APP/Contents/Resources/o2a-engine"
 # ---------- 4. 提示已运行的同款实例 ----------
 RUNNING="$(pgrep -f "$BIN" 2>/dev/null || true)"
 if [ -n "$RUNNING" ]; then
-  echo "打包版已在运行（pid: $(echo $RUNNING | tr '\n' ' ')）。"
+  echo "打包版已在运行（pid: $(echo "$RUNNING" | tr '\n' ' ')）。"
   echo "已运行的实例不会采用新的环境变量，需要先退出再启动。"
-  if [ -t 0 ]; then
+  if [ "$DRY_RUN" = "1" ]; then
+    echo "[dry-run] 只列出以上实例，不执行退出动作（不会 pkill）。"
+  elif [ -t 0 ]; then
     printf "退出它并重新启动？[y/N] "
     read -r ans
     case "$ans" in
