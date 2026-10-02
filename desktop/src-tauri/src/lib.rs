@@ -499,20 +499,34 @@ fn read_config(state: State<'_, AppState>) -> Result<serde_json::Value, String> 
     Ok(cfg)
 }
 
+/// 读一个 JSON 文件：不存在 → `Ok(None)`（首次使用，由调用方按自己的语义放行），
+/// 读失败 / 解析失败 → `Err(原因)`。
+///
+/// 三个调用点（auth.json / config.json / service_ids.json）共用这一套读盘错误，各自再往上
+/// 贴"后果与补救"——建议文案不同，但"文件不存在 = 首次使用"这条语义必须一致，
+/// 否则会出现"某个文件不存在被当成损坏、另一个被放行"这种同源不一致。
+fn read_json_opt(path: &Path) -> Result<Option<serde_json::Value>, String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{} 读取失败：{e}", path.display())),
+    };
+    serde_json::from_str(&raw)
+        .map(Some)
+        .map_err(|e| format!("{} 内容无法解析：{e}", path.display()))
+}
+
 /// 读取 auth.json：文件不存在 = 空（首次使用）；存在但读/解析失败 = Err。
 fn read_auth_checked(state: &AppState) -> Result<serde_json::Value, String> {
     let p = auth_path(state);
-    match std::fs::read_to_string(&p) {
-        Ok(s) => serde_json::from_str::<serde_json::Value>(&s).map_err(|e| {
+    read_json_opt(&p)
+        .map(|v| v.unwrap_or_else(|| serde_json::json!({})))
+        .map_err(|e| {
             format!(
-                "{} 内容无法解析：{e}；面板不会显示账号 Key，保存已被拒绝。请先修复该文件或从 {}.bak 恢复",
-                p.display(),
+                "{e}；面板不会显示账号 Key，保存已被拒绝。请先修复该文件或从 {}.bak 恢复",
                 p.display()
             )
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::json!({})),
-        Err(e) => Err(format!("{} 读取失败：{e}", p.display())),
-    }
+        })
 }
 
 /// 服务 id 登记表（comment → id），与 config.json 同目录（service_ids.json）。
@@ -559,21 +573,13 @@ fn write_service_id_map(state: &AppState, map: &serde_json::Map<String, serde_js
 /// 换一批 id，历史统计再也对不上。文件不存在 = 首次使用，放行。
 fn ensure_id_map_parsable(state: &AppState) -> Result<(), String> {
     let p = service_id_map_path(state);
-    match std::fs::read_to_string(&p) {
-        Ok(s) => serde_json::from_str::<serde_json::Value>(&s)
-            .map(|_| ())
-            .map_err(|e| {
-                format!(
-                    "{} 内容无法解析，为避免服务 id 被重新生成、历史统计失联，已拒绝保存：{e}；\
-                     请先修复该文件，或删除它重新生成（代价是历史统计的 id 归属丢失），\
-                     也可以从 {}.bak 恢复",
-                    p.display(),
-                    p.display()
-                )
-            }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("{} 读取失败：{e}", p.display())),
-    }
+    read_json_opt(&p).map(|_| ()).map_err(|e| {
+        format!(
+            "{e}；为避免服务 id 被重新生成、历史统计失联，已拒绝保存。请先修复该文件，\
+             或删除它重新生成（代价是历史统计的 id 归属丢失），也可以从 {}.bak 恢复",
+            p.display()
+        )
+    })
 }
 
 fn new_random_service_id() -> String {
@@ -799,26 +805,13 @@ fn save_settings_file(path: &Path, v: &serde_json::Value) -> Result<(), String> 
 /// 必要性：读取端把「读失败/解析失败」静默降级为空对象，若不先校验就覆盖写，
 /// 一次手工编辑留下的语法错误（如尾逗号）会让全部配置/密钥被空对象覆盖掉。
 fn ensure_parsable(path: &Path) -> Result<(), String> {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        // 文件不存在 = 首次保存，按现有行为正常继续
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => {
-            return Err(format!(
-                "{} 当前内容读取失败，为避免覆盖已拒绝保存：{e}；请先修复该文件或从 {} 恢复",
-                path.display(),
-                backup_path(path).display()
-            ))
-        }
-    };
-    serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| {
+    // 文件不存在 = 首次保存，按现有行为正常继续
+    read_json_opt(path).map(|_| ()).map_err(|e| {
         format!(
-            "{} 当前内容无法解析，为避免覆盖已拒绝保存：{e}；请先修复该文件或从 {} 恢复",
-            path.display(),
+            "{e}；为避免覆盖已拒绝保存，请先修复该文件或从 {} 恢复",
             backup_path(path).display()
         )
-    })?;
-    Ok(())
+    })
 }
 
 /// `save_config` 的落盘阶段（不依赖 tauri，便于单测）。
