@@ -640,6 +640,7 @@ o2a-proxy/
 │   ├── o2a-quota/           # 订阅额度适配器
 │   └── o2a-pricing/         # 定价（与桌面端共享实现）
 ├── pricing/                 # 定价 golden fixtures（双端共享）
+├── scripts/                 # 升级彩排 / 统计迁移 / 端到端验证脚本
 ├── config.example.json      # 配置模板
 ├── pricing.json             # 模型定价
 ├── docs/rust-rewrite.md     # Rust 引擎实现文档（HTTP 契约 / 转换语义规约）
@@ -656,9 +657,16 @@ o2a-proxy/
 ```bash
 cargo test --workspace               # 引擎全量测试（转换矩阵 / 流式状态机 / 契约测试 / golden）
 cd desktop/src-tauri && cargo test   # 桌面端 Rust 单测（进程管理 / 统计聚合 / 模型列表）
+cd desktop && pnpm test:units        # 面板纯逻辑单测（聚合形状 / 统计归因 / 额度范围 / 账号默认值）
+
+# 端到端：真起引擎进程 + 本地假上游，7 个脚本跑完给总账（改完引擎先 cargo build -p o2a-engine）
+bash scripts/e2e/run-all.sh
+REHEARSAL=1 bash scripts/e2e/run-all.sh   # 末尾再跑一次升级彩排（要 release 引擎）
 ```
 
 > 引擎契约测试用内置 mock 上游验证 SSE 事件序列与端点行为，不产生真实调用。
+> `scripts/e2e/` 覆盖的是测试拿不到的那部分：真进程的启动/热重载换端口/信号关闭/看门狗跟随退出/
+> 记录落地形态；固定用 19xxx 段端口，不碰常驻的 11010/11011，失败时日志留在 `/tmp/o2a-e2e.*`。
 
 ## 常见问题
 
