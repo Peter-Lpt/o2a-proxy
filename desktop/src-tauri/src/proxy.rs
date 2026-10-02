@@ -162,6 +162,50 @@ fn log_path(state: &AppState, name: &str) -> PathBuf {
     dir.join(format!("proxy_{}.log", safe))
 }
 
+/// 服务日志的单文件上限：启动时超过它就轮转一代，避免长期运行无限增长。
+pub const LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
+
+/// 启动前按需轮转日志：超过上限就把当前文件改名成 `<名字>.1`（覆盖上一代），随后新建空文件。
+///
+/// 只在 spawn 之前做：运行中的子进程还握着旧 fd，改名不影响它继续写旧文件（不会撕裂）。
+/// 返回是否发生了轮转。
+pub fn rotate_log_if_needed(path: &std::path::Path, cap: u64) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false; // 还不存在：首次启动
+    };
+    if meta.len() <= cap {
+        return false;
+    }
+    let mut rotated = path.as_os_str().to_os_string();
+    rotated.push(".1");
+    let rotated = PathBuf::from(rotated);
+    // 覆盖上一代：先删旧的 `.1`，再改名（改名在同一目录内是原子的）
+    let _ = std::fs::remove_file(&rotated);
+    match std::fs::rename(path, &rotated) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("日志轮转失败（继续追加写原文件）: {e}");
+            false
+        }
+    }
+}
+
+/// 打开服务日志（必要时先轮转）：追加写、保留历史，统一收拢在 `logs/proxy_<名字>.log`。
+/// 返回 (日志句柄, 日志路径)：路径同时要传给子进程监视，用于追加/读取尾部。
+fn open_service_log(
+    state: &AppState,
+    name: &str,
+) -> Result<(Arc<Mutex<std::fs::File>>, PathBuf), String> {
+    let log = log_path(state, name);
+    rotate_log_if_needed(&log, LOG_ROTATE_BYTES);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)
+        .map_err(|e| format!("无法创建日志文件: {e}"))?;
+    Ok((Arc::new(Mutex::new(file)), log))
+}
+
 fn read_log_tail(p: &std::path::Path, max: usize) -> String {
     let Ok(mut f) = File::open(p) else {
         return String::new();
@@ -226,15 +270,9 @@ pub fn start_service(state: &AppState, name: &str) -> Result<(), String> {
     if already_running {
         return Ok(());
     }
-    let log = log_path(state, name);
-    // 追加写而非覆盖：保留历史日志，便于回溯（旧布局下的根目录 proxy_*.log 历史不会丢失）
-    let file = Arc::new(Mutex::new(
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log)
-            .map_err(|e| format!("无法创建日志文件: {e}"))?,
-    ));
+    // 追加写而非覆盖：保留历史日志，便于回溯（旧布局下的根目录 proxy_*.log 历史不会丢失）；
+    // 超过上限时在启动这一刻先轮转一代，避免长期运行无限增长
+    let (file, log) = open_service_log(state, name)?;
     // 配置位置显式传给子进程：可能来自环境变量或 UI 保存的 settings.json（子进程读不到后者），
     // 保证子进程与桌面端读写同一份 config.json / auth.json。
     let config_path = crate::config_path(state);
@@ -955,14 +993,7 @@ pub fn start_entry(state: &AppState) -> Result<(), String> {
                 .map(|s| !s.trim().is_empty())
         })
         .unwrap_or(false);
-    let log = log_path(state, "__entry__");
-    let file = Arc::new(Mutex::new(
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log)
-            .map_err(|e| format!("无法创建日志文件: {e}"))?,
-    ));
+    let (file, log) = open_service_log(state, "__entry__")?;
     let mut cmd = Command::new(bin);
     for a in entry_command_args(&entry_service_id(state), &config_path, &auth_path) {
         cmd.arg(a);
@@ -1405,6 +1436,34 @@ mod tests {
     }
 
     /// 入口进程走与服务一致的 `--service <id>` 参数，且不再传参与账号列表
+    /// 日志轮转：超过上限才轮转，只保留一代，且不动没超限的文件。
+    #[test]
+    fn log_rotation_keeps_one_generation() {
+        let root = std::env::temp_dir().join(format!("o2a-logrot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let log = root.join("proxy_svc.log");
+        // 1) 文件不存在：不轮转
+        assert!(!rotate_log_if_needed(&log, 100));
+        // 2) 未超上限：不动
+        std::fs::write(&log, vec![b'a'; 50]).unwrap();
+        assert!(!rotate_log_if_needed(&log, 100));
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 50);
+        // 3) 超上限：改名为 .1，原路径空出来（下次启动会新建空文件继续追加）
+        std::fs::write(&log, vec![b'b'; 200]).unwrap();
+        assert!(rotate_log_if_needed(&log, 100));
+        assert!(!log.exists(), "原文件应已被改名");
+        let rotated = root.join("proxy_svc.log.1");
+        assert_eq!(std::fs::metadata(&rotated).unwrap().len(), 200);
+        // 4) 再轮转一代：旧的 .1 被覆盖（只留一代）
+        std::fs::write(&log, vec![b'c'; 300]).unwrap();
+        assert!(rotate_log_if_needed(&log, 100));
+        let body = std::fs::read(&rotated).unwrap();
+        assert_eq!(body.len(), 300);
+        assert!(body.iter().all(|b| *b == b'c'), "应只剩最新一代");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// （参与账号由配置决定，留空 = 全部账号，动态生效）。
     #[test]
     fn entry_args_follow_service_path() {

@@ -122,7 +122,7 @@ export ANTHROPIC_AUTH_TOKEN=your-auth-token
 | `auth.json` | 跟随 `config.json` 同目录 |
 | `pricing.json` / `plans.json` | `<统一位置>/pricing.json`、`<统一位置>/plans.json` |
 | `cache_stats/` | `<统一位置>/data/cache_stats`（配置里写了 `cache_stats_dir` 则以它为准：绝对路径直接用，相对路径基于统一位置） |
-| `logs/` | `<统一位置>/logs` |
+| `logs/` | `<统一位置>/logs`（每个服务一份 `proxy_<名字>.log`，追加写；**启动时若超过 5 MB 会轮转一代**为 `.log.1`，不会无限增长） |
 
 **在面板里设置**：「配置」页 →「统一位置」卡片，填一个目录（也可填 `config.json` 文件路径，取其所在目录）→「应用位置」。
 该设置写入系统用户配置目录的 `settings.json`（`root` 字段），**配置立即重新加载**；运行中的服务需重启后按新位置读写，
