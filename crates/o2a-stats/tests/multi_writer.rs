@@ -15,15 +15,11 @@ use serde_json::{json, Value};
 
 use o2a_stats::stats::{CacheStats, CacheStatsConfig, Usage};
 
+mod common;
+
 fn tmp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "o2a-stats-mw-{tag}-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
+    let tag = format!("{tag}-{:?}", std::thread::current().id());
+    common::tmp_dir("o2a-stats-mw", &tag)
 }
 
 /// 两个"进程"共用同一份配置：同一统计目录、同一服务、同一天。
@@ -31,25 +27,11 @@ fn tmp_dir(tag: &str) -> PathBuf {
 /// 只会给出同一个实例，因此这里用两次 CacheStats::new 造出两个互不共享内存 Mutex
 /// 的实例，模拟 `--entry` 与 `--service <id>` 两个进程。
 fn cfg(dir: &Path) -> CacheStatsConfig {
-    CacheStatsConfig {
-        stats_dir: dir.to_path_buf(),
-        retention_days: 30,
-        service: "svc".into(),
-        service_id: "svc-id".into(),
-        account: "acc-1".into(),
-        account_name: String::new(),
-        no_cost: true, // 不触发定价重放，聚焦聚合写入
-        pricing_path: None,
-    }
+    common::cfg_no_cost(dir)
 }
 
 fn usage(input: i64, read: i64, write: i64, output: i64) -> Usage {
-    Usage {
-        input_tokens: input,
-        cache_read_input_tokens: read,
-        cache_creation_input_tokens: write,
-        output_tokens: output,
-    }
+    common::usage(input, read, write, output)
 }
 
 fn today() -> String {

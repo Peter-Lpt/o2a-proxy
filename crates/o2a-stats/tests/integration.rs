@@ -11,42 +11,22 @@ use o2a_stats::query::{get_account_summary, ServiceSummaryRef, StatsEnv};
 use o2a_stats::registry::{is_cache_stats_enabled_with, StatsRegistry};
 use o2a_stats::stats::{CacheStats, CacheStatsConfig, Usage};
 
+mod common;
+
 fn tmp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("o2a-stats-test-{tag}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
+    common::tmp_dir("o2a-stats-test", tag)
 }
 
 fn cfg(dir: &Path, service: &str, service_id: &str, account: &str) -> CacheStatsConfig {
-    CacheStatsConfig {
-        stats_dir: dir.to_path_buf(),
-        retention_days: 30,
-        service: service.into(),
-        service_id: service_id.into(),
-        account: account.into(),
-        account_name: format!("{account}-name"),
-        no_cost: false,
-        pricing_path: Some(dir.join("pricing.json")),
-    }
+    common::cfg(dir, service, service_id, account)
 }
 
 fn usage(in_: i64, read: i64, write: i64, out: i64) -> Usage {
-    Usage {
-        input_tokens: in_,
-        cache_read_input_tokens: read,
-        cache_creation_input_tokens: write,
-        output_tokens: out,
-    }
+    common::usage(in_, read, write, out)
 }
 
 fn read_jsonl(dir: &Path) -> Vec<Value> {
-    let date = Local::now().format("%Y-%m-%d").to_string();
-    let content = fs::read_to_string(dir.join(format!("{date}.jsonl"))).unwrap();
-    content
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect()
+    common::read_jsonl(&dir.join(format!("{}.jsonl", Local::now().format("%Y-%m-%d"))))
 }
 
 /// 基本记录 + JSONL 字段。

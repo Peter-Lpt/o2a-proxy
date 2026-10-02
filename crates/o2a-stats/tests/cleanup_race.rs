@@ -15,42 +15,22 @@ use serde_json::{json, Value};
 
 use o2a_stats::stats::{CacheStats, CacheStatsConfig, Usage};
 
+mod common;
+
 fn tmp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("o2a-stats-race-{tag}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
+    common::tmp_dir("o2a-stats-race", tag)
 }
 
 fn cfg(dir: &Path, retention_days: i64) -> CacheStatsConfig {
-    CacheStatsConfig {
-        stats_dir: dir.to_path_buf(),
-        retention_days,
-        service: "svc".into(),
-        service_id: "svc-id".into(),
-        account: "acc-1".into(),
-        account_name: "a1".into(),
-        no_cost: false,
-        pricing_path: None,
-    }
+    common::cfg_retention(dir, retention_days)
 }
 
 fn usage(in_: i64, out: i64) -> Usage {
-    Usage {
-        input_tokens: in_,
-        cache_read_input_tokens: 0,
-        cache_creation_input_tokens: 0,
-        output_tokens: out,
-    }
+    common::usage(in_, 0, 0, out)
 }
 
 fn read_jsonl(path: &Path) -> Vec<Value> {
-    fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .collect()
+    common::read_jsonl(path)
 }
 
 /// 写入与清理并发：当天记录一条不少，陈旧文件被清掉，新鲜的临时文件保留。

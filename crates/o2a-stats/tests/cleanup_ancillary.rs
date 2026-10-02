@@ -10,25 +10,14 @@ use std::time::{Duration, SystemTime};
 
 use o2a_stats::stats::{CacheStats, CacheStatsConfig};
 
+mod common;
+
 fn tmp_dir(tag: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("o2a-stats-ancillary-{tag}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
+    common::tmp_dir("o2a-stats-ancillary", tag)
 }
 
 fn cfg(dir: &Path) -> CacheStatsConfig {
-    CacheStatsConfig {
-        stats_dir: dir.to_path_buf(),
-        retention_days: 30,
-        service: "svc".into(),
-        service_id: "svc-id".into(),
-        account: "acc-1".into(),
-        account_name: String::new(),
-        no_cost: true,
-        pricing_path: None,
-    }
+    common::cfg_no_cost(dir)
 }
 
 /// 建一个空文件并把 mtime / atime 一起拨到 `*_age_days` 天前。
