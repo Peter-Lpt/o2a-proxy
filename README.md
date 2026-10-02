@@ -648,7 +648,6 @@ o2a-proxy/
 ├── scripts/                 # 升级彩排 / 统计迁移 / 端到端验证脚本
 ├── config.example.json      # 配置模板
 ├── pricing.json             # 模型定价
-├── docs/rust-rewrite.md     # Rust 引擎实现文档（HTTP 契约 / 转换语义规约）
 ├── desktop/                 # Tauri 2 + Vue 3 桌面客户端
 │   ├── src-tauri/           # Rust 后端（托盘 / 进程管理 / 统计聚合）
 │   ├── src/                 # Vue 前端（面板 / 悬浮窗 / 图表）
