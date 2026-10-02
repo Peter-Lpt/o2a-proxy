@@ -16,17 +16,18 @@ const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
 /// `MIB_TCPROW_OWNER_PID`：IPv4 表行（24 字节）。
 /// 字段顺序照 SDK `tcpmib.h`：remote 地址/端口在 owning_pid 之前（漏了它们会步长错位）。
+/// 其中若干字段我们只用于对齐步长、并不读取，故整个结构豁免 dead_code。
+#[allow(
+    dead_code,
+    reason = "FFI 布局字段：只为对齐 SDK 结构体步长，不需要逐个读取"
+)]
 #[repr(C)]
 struct MibTcpRowOwnerPid {
-    #[allow(dead_code)]
     state: u32,
     local_addr: u32,
     local_port: u32,
-    #[allow(dead_code)]
     remote_addr: u32,
-    #[allow(dead_code)]
     remote_port: u32,
-    #[allow(dead_code)]
     owning_pid: u32,
 }
 
@@ -34,18 +35,12 @@ struct MibTcpRowOwnerPid {
 #[repr(C)]
 struct MibTcp6RowOwnerPid {
     local_addr: [u8; 16],
-    #[allow(dead_code)]
     local_scope_id: u32,
     local_port: u32,
-    #[allow(dead_code)]
     remote_addr: [u8; 16],
-    #[allow(dead_code)]
     remote_scope_id: u32,
-    #[allow(dead_code)]
     remote_port: u32,
-    #[allow(dead_code)]
     state: u32,
-    #[allow(dead_code)]
     owning_pid: u32,
 }
 

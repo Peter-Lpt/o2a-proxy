@@ -366,7 +366,7 @@ fn read_records(
             // 累计取"本条之前"的值：种子（更早日期）+ 当日已累加的部分；
             // 用完再把本条 tokens 计入，供同一文件后续记录使用。
             let in_month = month_cum
-                .map(|m| date_str.len() >= 7 && &date_str[..7] == &m.month)
+                .map(|m| date_str.len() >= 7 && date_str[..7] == m.month)
                 .unwrap_or(false);
             let cum = if in_month {
                 *running.entry(account.clone()).or_insert_with(|| {
@@ -759,16 +759,32 @@ impl SlotCache {
 
 static STATS_CACHE: Mutex<Option<SlotCache>> = Mutex::new(None);
 
-pub fn get_stats(
-    dir: &Path,
-    service: &str,
-    service_id: &str,
-    primary: &str,
-    range: &str,
-    start: Option<&str>,
-    end: Option<&str>,
-    model: &str,
-) -> Result<Value, String> {
+/// 一次统计查询的参数。
+///
+/// 8 个字段此前按位置传：`service`/`service_id`/`primary` 与 `range`/`start`/`end` 分别同型，
+/// 传错一栏不会编译错，只会静默查错数据。收成结构体后调用点自带字段名。
+pub struct StatsQuery<'a> {
+    pub dir: &'a Path,
+    pub service: &'a str,
+    pub service_id: &'a str,
+    pub primary: &'a str,
+    pub range: &'a str,
+    pub start: Option<&'a str>,
+    pub end: Option<&'a str>,
+    pub model: &'a str,
+}
+
+pub fn get_stats(q: &StatsQuery<'_>) -> Result<Value, String> {
+    let StatsQuery {
+        dir,
+        service,
+        service_id,
+        primary,
+        range,
+        start,
+        end,
+        model,
+    } = *q;
     // 缓存键：查询目标（名 + id）与过滤条件各占一槽，互不串味。
     // 入口已按普通服务查询（service/service_id 命中入口记录），不再有 via 维度。
     let key = format!(
@@ -789,7 +805,7 @@ pub fn get_stats(
             return Ok(v);
         }
     }
-    let out = get_stats_impl(dir, service, service_id, primary, range, start, end, model)?;
+    let out = get_stats_impl(q)?;
     STATS_CACHE
         .lock()
         .unwrap()
@@ -798,17 +814,17 @@ pub fn get_stats(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn get_stats_impl(
-    dir: &Path,
-    service: &str,
-    service_id: &str,
-    primary: &str,
-    range: &str,
-    start: Option<&str>,
-    end: Option<&str>,
-    model: &str,
-) -> Result<Value, String> {
+fn get_stats_impl(q: &StatsQuery<'_>) -> Result<Value, String> {
+    let StatsQuery {
+        dir,
+        service,
+        service_id,
+        primary,
+        range,
+        start,
+        end,
+        model,
+    } = *q;
     let pricing = load_pricing(dir);
     let aliases = load_account_aliases(dir);
     // 服务计价口径 + 服务 id→名映射：一次读盘，循环外算好，逐日读取只做传递
@@ -1252,7 +1268,7 @@ fn get_live_impl(
     // 否则聚合入口这类稀疏流量会被更新的直连记录挤出最近 80 条，列表显示空、
     // 与同一作用域的 KPI 对不上。
     let mut records: Vec<Value> = read_records(
-        &dir,
+        dir,
         &today_str,
         &pricing,
         &aliases,
@@ -1368,6 +1384,43 @@ mod tests {
     use super::*;
     use std::fs;
 
+    /// 测试用查询简写：`service_id` 留空、`primary` 取服务名、无自定义区间与模型过滤。
+    /// （多数用例只关心 dir / service / range 三个维度。）
+    fn q<'a>(dir: &'a Path, service: &'a str, range: &'a str) -> StatsQuery<'a> {
+        StatsQuery {
+            dir,
+            service,
+            service_id: "",
+            primary: service,
+            range,
+            start: None,
+            end: None,
+            model: "",
+        }
+    }
+
+    /// 同上，但指定 service_id / 自定义区间 / 模型过滤（个别用例才需要）。
+    fn q_full<'a>(
+        dir: &'a Path,
+        service: &'a str,
+        service_id: &'a str,
+        range: &'a str,
+        start: Option<&'a str>,
+        end: Option<&'a str>,
+        model: &'a str,
+    ) -> StatsQuery<'a> {
+        StatsQuery {
+            dir,
+            service,
+            service_id,
+            primary: service,
+            range,
+            start,
+            end,
+            model,
+        }
+    }
+
     #[test]
     fn test_get_stats_aggregation() {
         let dir = std::env::temp_dir().join(format!("o2a_stats_test_{}", std::process::id()));
@@ -1433,17 +1486,7 @@ mod tests {
         )
         .unwrap();
 
-        let out = get_stats(
-            &dir.join("cache_stats"),
-            "svc1",
-            "",
-            "svc1",
-            "today",
-            None,
-            None,
-            "",
-        )
-        .unwrap();
+        let out = get_stats(&q(&dir.join("cache_stats"), "svc1", "today")).unwrap();
         assert_eq!(out["current"]["requests"], 3);
         assert_eq!(out["current"]["hitRate"], 0.2857142857142857);
         assert_eq!(out["today"]["requests"], 3);
@@ -1458,62 +1501,22 @@ mod tests {
         assert_eq!(out["prevAgg"]["requests"], 0);
 
         // 昨日：单日与“今日”一致按分钟展示（测试数据只有今天，昨日序列为空）
-        let y = get_stats(
-            &dir.join("cache_stats"),
-            "svc1",
-            "",
-            "svc1",
-            "yesterday",
-            None,
-            None,
-            "",
-        )
-        .unwrap();
+        let y = get_stats(&q(&dir.join("cache_stats"), "svc1", "yesterday")).unwrap();
         assert_eq!(y["range"], "yesterday");
         assert_eq!(y["seriesKind"], "minute");
         assert_eq!(y["series"].as_array().unwrap().len(), 0);
         assert_eq!(y["rangeAgg"]["requests"], 0);
 
         // 本月：逐日序列
-        let m = get_stats(
-            &dir.join("cache_stats"),
-            "svc1",
-            "",
-            "svc1",
-            "month",
-            None,
-            None,
-            "",
-        )
-        .unwrap();
+        let m = get_stats(&q(&dir.join("cache_stats"), "svc1", "month")).unwrap();
         assert_eq!(m["seriesKind"], "day");
-        assert!(m["series"].as_array().unwrap().len() >= 1);
+        assert!(!m["series"].as_array().unwrap().is_empty());
 
         // 上周 / 上月：同样为逐日序列，无数据时请求数为 0
-        let lw = get_stats(
-            &dir.join("cache_stats"),
-            "svc1",
-            "",
-            "svc1",
-            "lastweek",
-            None,
-            None,
-            "",
-        )
-        .unwrap();
+        let lw = get_stats(&q(&dir.join("cache_stats"), "svc1", "lastweek")).unwrap();
         assert_eq!(lw["seriesKind"], "day");
         assert_eq!(lw["rangeAgg"]["requests"], 0);
-        let lm = get_stats(
-            &dir.join("cache_stats"),
-            "svc1",
-            "",
-            "svc1",
-            "lastmonth",
-            None,
-            None,
-            "",
-        )
-        .unwrap();
+        let lm = get_stats(&q(&dir.join("cache_stats"), "svc1", "lastmonth")).unwrap();
         assert_eq!(lm["seriesKind"], "day");
         assert_eq!(lm["rangeAgg"]["requests"], 0);
 
@@ -1523,48 +1526,45 @@ mod tests {
         let prev_ds = (d - chrono::Duration::days(1))
             .format("%Y-%m-%d")
             .to_string();
-        let c = get_stats(
+        let c = get_stats(&q_full(
             &dir.join("cache_stats"),
             "svc1",
             "",
-            "svc1",
             "custom",
             Some(&prev_ds),
             Some(&ds),
             "",
-        )
+        ))
         .unwrap();
         assert_eq!(c["range"], "custom");
         assert_eq!(c["seriesKind"], "day");
         assert_eq!(c["rangeAgg"]["requests"], 3);
         assert_eq!(c["prevLabel"], "前2天");
         assert_eq!(c["series"].as_array().unwrap().len(), 2);
-        let c1 = get_stats(
+        let c1 = get_stats(&q_full(
             &dir.join("cache_stats"),
             "svc1",
             "",
-            "svc1",
             "custom",
             Some(&ds),
             Some(&ds),
             "",
-        )
+        ))
         .unwrap();
         // 自定义选中今天：与“今日”一致按分钟展示
         assert_eq!(c1["seriesKind"], "minute");
         assert_eq!(c1["series"].as_array().unwrap().len(), 3);
         assert_eq!(c1["series"][0]["label"], format!("{hour}:12"));
         // 自定义选中过去任意单日（此处为昨天）：同样按分钟
-        let c2 = get_stats(
+        let c2 = get_stats(&q_full(
             &dir.join("cache_stats"),
             "svc1",
             "",
-            "svc1",
             "custom",
             Some(&prev_ds),
             Some(&prev_ds),
             "",
-        )
+        ))
         .unwrap();
         assert_eq!(c2["seriesKind"], "minute");
         assert_eq!(c2["series"].as_array().unwrap().len(), 0);
@@ -1628,17 +1628,7 @@ mod tests {
         .unwrap();
 
         // 不带模型过滤：全量口径
-        let all = get_stats(
-            &dir.join("cache_stats"),
-            "svc1",
-            "",
-            "svc1",
-            "today",
-            None,
-            None,
-            "",
-        )
-        .unwrap();
+        let all = get_stats(&q(&dir.join("cache_stats"), "svc1", "today")).unwrap();
         assert_eq!(all["today"]["requests"], 3);
         assert_eq!(all["rangeAgg"]["requests"], 3);
         assert_eq!(all["series"].as_array().unwrap().len(), 3);
@@ -1647,16 +1637,15 @@ mod tests {
         assert_eq!(all["models"].as_array().unwrap().len(), 2);
 
         // 过滤 m1：所有输出只剩 m1 的 2 条；models 全集仍含两个模型
-        let f = get_stats(
+        let f = get_stats(&q_full(
             &dir.join("cache_stats"),
             "svc1",
             "",
-            "svc1",
             "today",
             None,
             None,
             "m1",
-        )
+        ))
         .unwrap();
         assert_eq!(f["model"], "m1");
         assert_eq!(f["current"]["requests"], 2);
@@ -1672,32 +1661,30 @@ mod tests {
         assert_eq!(f["models"].as_array().unwrap().len(), 2);
 
         // 过滤 m2：只剩 1 条
-        let g = get_stats(
+        let g = get_stats(&q_full(
             &dir.join("cache_stats"),
             "svc1",
             "",
-            "svc1",
             "today",
             None,
             None,
             "m2",
-        )
+        ))
         .unwrap();
         assert_eq!(g["today"]["requests"], 1);
         assert_eq!(g["rangeAgg"]["requests"], 1);
         assert_eq!(g["models"].as_array().unwrap().len(), 2);
 
         // 不存在的模型：全部归零但不报错
-        let n = get_stats(
+        let n = get_stats(&q_full(
             &dir.join("cache_stats"),
             "svc1",
             "",
-            "svc1",
             "today",
             None,
             None,
             "nope",
-        )
+        ))
         .unwrap();
         assert_eq!(n["today"]["requests"], 0);
         assert_eq!(n["rangeAgg"]["requests"], 0);
@@ -1805,48 +1792,18 @@ mod tests {
         .unwrap();
 
         // 按量服务：有费用、显示费用
-        let paid = get_stats(
-            &dir.join("cache_stats"),
-            "paid",
-            "",
-            "paid",
-            "today",
-            None,
-            None,
-            "",
-        )
-        .unwrap();
+        let paid = get_stats(&q(&dir.join("cache_stats"), "paid", "today")).unwrap();
         assert_eq!(paid["showCost"], true);
         assert_eq!(paid["today"]["cost"], 1.0); // 1M input × 1/百万
 
         // 订阅制服务：费用恒 0、隐藏费用
-        let sub = get_stats(
-            &dir.join("cache_stats"),
-            "sub",
-            "",
-            "sub",
-            "today",
-            None,
-            None,
-            "",
-        )
-        .unwrap();
+        let sub = get_stats(&q(&dir.join("cache_stats"), "sub", "today")).unwrap();
         assert_eq!(sub["showCost"], false);
         assert_eq!(sub["today"]["cost"], 0.0);
         assert_eq!(sub["today"]["cost"], 0.0);
 
         // 全部视图：存在按量服务 → 仍显示费用（订阅制贡献 0）
-        let all = get_stats(
-            &dir.join("cache_stats"),
-            "",
-            "",
-            "",
-            "today",
-            None,
-            None,
-            "",
-        )
-        .unwrap();
+        let all = get_stats(&q(&dir.join("cache_stats"), "", "today")).unwrap();
         assert_eq!(all["showCost"], true);
         assert_eq!(all["today"]["cost"], 1.0);
 
@@ -1869,17 +1826,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let all_sub = get_stats(
-            &dir.join("cache_stats"),
-            "",
-            "",
-            "",
-            "month",
-            None,
-            None,
-            "",
-        )
-        .unwrap();
+        let all_sub = get_stats(&q(&dir.join("cache_stats"), "", "month")).unwrap();
         assert_eq!(all_sub["showCost"], false);
         assert_eq!(all_sub["today"]["cost"], 0.0);
 
@@ -1914,17 +1861,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let all_sub = get_stats(
-            &dir.join("cache_stats"),
-            "",
-            "",
-            "",
-            "today",
-            None,
-            None,
-            "",
-        )
-        .unwrap();
+        let all_sub = get_stats(&q(&dir.join("cache_stats"), "", "today")).unwrap();
         assert_eq!(
             all_sub["showCost"], false,
             "全部订阅制（含同名/无名服务与聚合入口）时不应展示费用"
@@ -1946,17 +1883,7 @@ mod tests {
         )
         .unwrap();
         // 换 range 避开 get_stats 的短时缓存（缓存键含 range）
-        let mixed = get_stats(
-            &dir.join("cache_stats"),
-            "",
-            "",
-            "",
-            "month",
-            None,
-            None,
-            "",
-        )
-        .unwrap();
+        let mixed = get_stats(&q(&dir.join("cache_stats"), "", "month")).unwrap();
         assert_eq!(mixed["showCost"], true, "存在按量服务时应展示费用");
 
         let _ = fs::remove_dir_all(&dir);
@@ -1999,17 +1926,7 @@ mod tests {
         )
         .unwrap();
 
-        let out = get_stats(
-            &dir.join("cache_stats"),
-            "new-name",
-            "",
-            "new-name",
-            "today",
-            None,
-            None,
-            "",
-        )
-        .unwrap();
+        let out = get_stats(&q(&dir.join("cache_stats"), "new-name", "today")).unwrap();
         assert_eq!(
             out["today"]["requests"], 1,
             "改名后历史记录应按 service_id 命中"
@@ -2020,17 +1937,7 @@ mod tests {
         );
 
         // 不相关服务过滤不到
-        let other = get_stats(
-            &dir.join("cache_stats"),
-            "zzz",
-            "",
-            "zzz",
-            "today",
-            None,
-            None,
-            "",
-        )
-        .unwrap();
+        let other = get_stats(&q(&dir.join("cache_stats"), "zzz", "today")).unwrap();
         assert_eq!(other["today"]["requests"], 0);
 
         let _ = fs::remove_dir_all(&dir);
@@ -2096,16 +2003,15 @@ mod tests {
 
         // 入口作用域（按 id 查询，与前端聚合视图同路径）
         let stats = dir.join("cache_stats");
-        let out = get_stats(
+        let out = get_stats(&q_full(
             &stats,
             "",
             o2a_config::ENTRY_SERVICE_ID,
-            "",
             "today",
             None,
             None,
             "",
-        )
+        ))
         .unwrap();
         let rows = out["byAccount"].as_array().unwrap();
         assert_eq!(rows.len(), 2, "两个账号各一行: {rows:?}");
@@ -2194,17 +2100,7 @@ mod tests {
         )
         .unwrap();
 
-        let out = get_stats(
-            &dir.join("cache_stats"),
-            "svc1",
-            "",
-            "svc1",
-            "today",
-            None,
-            None,
-            "",
-        )
-        .unwrap();
+        let out = get_stats(&q(&dir.join("cache_stats"), "svc1", "today")).unwrap();
         let rows = out["byAccount"].as_array().unwrap();
         let row1 = rows.iter().find(|r| r["account"] == "acc-1").unwrap();
         assert!(
@@ -2277,17 +2173,7 @@ mod tests {
         )
         .unwrap();
 
-        let out = get_stats(
-            &dir.join("cache_stats"),
-            "聚合",
-            "",
-            "聚合",
-            "today",
-            None,
-            None,
-            "",
-        )
-        .unwrap();
+        let out = get_stats(&q(&dir.join("cache_stats"), "聚合", "today")).unwrap();
         // 按模型：两个模型各一行，互不影响
         let models = out["byModel"].as_array().unwrap();
         assert_eq!(models.len(), 2, "入口行内按模型照常归并: {models:?}");
@@ -2358,19 +2244,18 @@ mod tests {
         .unwrap();
         let stats = dir.join("cache_stats");
 
-        let by_id = get_stats(
+        let by_id = get_stats(&q_full(
             &stats,
             "",
             o2a_config::ENTRY_SERVICE_ID,
-            "",
             "today",
             None,
             None,
             "",
-        )
+        ))
         .unwrap();
         assert_eq!(by_id["rangeAgg"]["requests"], 2, "按 id 命中入口记录");
-        let by_name = get_stats(&stats, "聚合", "", "聚合", "today", None, None, "").unwrap();
+        let by_name = get_stats(&q(&stats, "聚合", "today")).unwrap();
         assert_eq!(by_name["rangeAgg"]["requests"], 2, "按显示名命中入口记录");
         assert_eq!(by_id["rangeAgg"], by_name["rangeAgg"]);
 
@@ -2466,7 +2351,7 @@ mod tests {
         let stats = dir.join("cache_stats");
 
         // 「全部」视图：两个服务行，入口只占一行
-        let all = get_stats(&stats, "", "", "", "today", None, None, "").unwrap();
+        let all = get_stats(&q(&stats, "", "today")).unwrap();
         let rows = all["byService"].as_array().unwrap();
         assert_eq!(
             rows.len(),
@@ -2498,16 +2383,15 @@ mod tests {
         );
 
         // 聚合作用域：只有入口那一行（3 条），直连不含在内
-        let entry = get_stats(
+        let entry = get_stats(&q_full(
             &stats,
             "",
             o2a_config::ENTRY_SERVICE_ID,
-            "",
             "today",
             None,
             None,
             "",
-        )
+        ))
         .unwrap();
         assert_eq!(entry["rangeAgg"]["requests"], 3);
         assert_eq!(entry["byService"].as_array().unwrap().len(), 1);
@@ -2571,22 +2455,21 @@ mod tests {
         let stats = dir.join("cache_stats");
 
         // 入口显示名
-        let by_name = get_stats(&stats, "聚合", "", "聚合", "today", None, None, "").unwrap();
+        let by_name = get_stats(&q(&stats, "聚合", "today")).unwrap();
         assert_eq!(
             by_name["rangeAgg"]["requests"], 2,
             "入口显示名应只选中入口流量"
         );
         // 入口稳定 id
-        let by_id = get_stats(
+        let by_id = get_stats(&q_full(
             &stats,
             "",
             o2a_config::ENTRY_SERVICE_ID,
-            "",
             "today",
             None,
             None,
             "",
-        )
+        ))
         .unwrap();
         // 两种写法结果一致：汇总 / 按服务 / 按账号三处都对得上
         assert_eq!(
@@ -2598,7 +2481,7 @@ mod tests {
         assert_eq!(by_name["byService"].as_array().unwrap().len(), 1);
         assert_eq!(by_name["byService"][0]["service"], "聚合");
         // 入口记录不再落进成员服务行：直连服务只有它自己的那 1 条
-        let by_svc = get_stats(&stats, "oc", "svc-x", "oc", "today", None, None, "").unwrap();
+        let by_svc = get_stats(&q_full(&stats, "oc", "svc-x", "today", None, None, "")).unwrap();
         assert_eq!(
             by_svc["rangeAgg"]["requests"], 1,
             "入口流量不再计入成员服务行"
@@ -2657,17 +2540,7 @@ mod tests {
         jsonl.push_str(&rec("oc-go-paid", false)); // 按量：正常重算
         fs::write(dir.join("cache_stats").join(format!("{date}.jsonl")), jsonl).unwrap();
 
-        let out = get_stats(
-            &dir.join("cache_stats"),
-            "",
-            "",
-            "",
-            "today",
-            None,
-            None,
-            "",
-        )
-        .unwrap();
+        let out = get_stats(&q(&dir.join("cache_stats"), "", "today")).unwrap();
         // 两条记录合计：订阅制 0 元 + 按量 1 元/百万 input
         assert_eq!(out["rangeAgg"]["requests"], 2);
         assert!(
@@ -2992,7 +2865,7 @@ mod tests {
     }
 
     fn query(stats: &Path, range: &str, start: Option<&str>, end: Option<&str>) -> Value {
-        get_stats(stats, "svc1", "", "svc1", range, start, end, "").unwrap()
+        get_stats(&q_full(stats, "svc1", "", range, start, end, "")).unwrap()
     }
 
     #[test]

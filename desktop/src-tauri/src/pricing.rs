@@ -8,7 +8,10 @@
 
 // 模块本身为私有（lib.rs `mod pricing;`），非 resolve_cost 的 re-export 在
 // 非 test 构建下无 crate 内使用方；tests 通过 `use super::*` 取用。
-#[allow(unused_imports)]
+#[allow(
+    unused_imports,
+    reason = "re-export 供 tests 通过 `use super::*` 取用，非 test 构建下没有 crate 内使用方"
+)]
 pub use o2a_pricing::{evaluate, resolve_cost, resolve_entry};
 
 #[cfg(test)]

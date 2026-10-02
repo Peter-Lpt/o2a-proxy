@@ -438,7 +438,10 @@ fn fetch_task_status(host: &str, port: u16, token: &str) -> Option<serde_json::V
 }
 
 /// 把面板定位到托盘图标附近（macOS 用托盘坐标，Windows 用鼠标位置 + 工作区）。
-#[allow(unused_variables)]
+#[allow(
+    unused_variables,
+    reason = "参数按平台分支取用：Linux 上 app/win 可能整套用不到"
+)]
 fn position_panel(app: &tauri::AppHandle, win: &tauri::WebviewWindow) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -1604,16 +1607,16 @@ async fn get_stats(
         let state = app.state::<AppState>();
         let svc_name = resolve_service_name(&state, &service);
         let r = range.as_deref().unwrap_or("today");
-        let out = stats::get_stats(
-            &stats_dir(&state),
-            &svc_name,
-            &service,
-            &primary_service(&state),
-            r,
-            start.as_deref(),
-            end.as_deref(),
-            model.as_deref().unwrap_or(""),
-        );
+        let out = stats::get_stats(&stats::StatsQuery {
+            dir: &stats_dir(&state),
+            service: &svc_name,
+            service_id: &service,
+            primary: &primary_service(&state),
+            range: r,
+            start: start.as_deref(),
+            end: end.as_deref(),
+            model: model.as_deref().unwrap_or(""),
+        });
         out
     })
     .await
@@ -3226,7 +3229,7 @@ pub fn run() {
             if let RunEvent::Exit = event {
                 let state = app.state::<AppState>();
                 let mut children = state.children.lock().unwrap();
-                for (_, child) in children.iter_mut() {
+                for child in children.values_mut() {
                     let _ = child.kill();
                 }
             }

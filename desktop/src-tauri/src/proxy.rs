@@ -338,15 +338,17 @@ pub fn start_service(state: &AppState, name: &str) -> Result<(), String> {
     // - 运行后停止/退出：proxy-stopped 事件（前端刷新状态）。
     spawn_monitor(
         Arc::clone(&state.children),
-        name,
-        pid,
-        file,
-        stdout,
-        stderr,
-        &host,
-        port,
-        &log,
-        false,
+        MonitorSpec {
+            key: name,
+            pid,
+            file,
+            log: &log,
+            stdout,
+            stderr,
+            host: &host,
+            port,
+            expect_entry: false,
+        },
     );
     Ok(())
 }
@@ -356,21 +358,39 @@ pub fn start_service(state: &AppState, name: &str) -> Result<(), String> {
 /// 只持有 children 的 Arc（不拖住整个 AppState 的借用生命周期，线程可 'static）。
 /// 跨平台：BufReader 逐行读、TcpStream 探测、线程模型在 Windows/macOS/Linux
 /// 语义一致；Rust 的 stdout 为行缓冲（LineWriter），标记打印后可实时被识别。
-fn spawn_monitor(
-    children: Arc<Mutex<HashMap<String, Child>>>,
-    name: &str,
+/// 一个子进程的监视参数。
+///
+/// 收成结构体是因为这 9 项里同类型相邻的太多（`name`/`host`/`log`、`pid`/`port`），
+/// 位置传参时传错一栏编译器不会报错，而后果是"监控了错误的端口/写错日志文件"。
+struct MonitorSpec<'a> {
+    /// children 表里的键
+    key: &'a str,
     pid: u32,
+    /// 日志文件（tee 与退出时打印尾部都用它）
     file: Arc<Mutex<File>>,
+    log: &'a std::path::Path,
     stdout: Option<Box<dyn Read + Send>>,
     stderr: Option<Box<dyn Read + Send>>,
-    host: &str,
+    host: &'a str,
     port: u16,
-    log: &std::path::Path,
-    // true = 聚合入口子进程：就绪标记必须是「统一入口启动」。
-    // 旧引擎二进制不认识 --entry 时会退回普通模式（逐服务绑端口、日志「代理启动」），
-    // 那是级联起全部服务而不是启动失败 —— 见 wrong_mode 处理。
+    /// true = 聚合入口子进程：就绪标记必须是「统一入口启动」。
+    /// 旧引擎二进制不认识 --entry 时会退回普通模式（逐服务绑端口、日志「代理启动」），
+    /// 那是级联起全部服务而不是启动失败 —— 见 wrong_mode 处理。
     expect_entry: bool,
-) {
+}
+
+fn spawn_monitor(children: Arc<Mutex<HashMap<String, Child>>>, spec: MonitorSpec<'_>) {
+    let MonitorSpec {
+        key: name,
+        pid,
+        file,
+        log,
+        stdout,
+        stderr,
+        host,
+        port,
+        expect_entry,
+    } = spec;
     let ready = Arc::new(AtomicBool::new(false));
     // 聚合入口「起错模式」标志：引擎二进制过旧（无 --entry）时会被当成普通模式拉起，
     // 静默绑满所有服务端口。识别到即杀掉，避免“点聚合 = 起全部服务”。
@@ -1026,15 +1046,17 @@ pub fn start_entry(state: &AppState) -> Result<(), String> {
         .insert(ENTRY_KEY.to_string(), child);
     spawn_monitor(
         Arc::clone(&state.children),
-        ENTRY_KEY,
-        pid,
-        file,
-        stdout,
-        stderr,
-        "127.0.0.1",
-        port,
-        &log,
-        true,
+        MonitorSpec {
+            key: ENTRY_KEY,
+            pid,
+            file,
+            log: &log,
+            stdout,
+            stderr,
+            host: "127.0.0.1",
+            port,
+            expect_entry: true,
+        },
     );
     Ok(())
 }
