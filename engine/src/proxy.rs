@@ -621,8 +621,19 @@ pub async fn dispatch_request_as(
                 } else {
                     body
                 };
-                return codex::passthrough(st, &svc, body, stream, req_start, None, false, query)
-                    .await;
+                return codex::passthrough(
+                    st,
+                    &svc,
+                    body,
+                    req_start,
+                    query,
+                    codex::PassthroughOpts {
+                        stream,
+                        target_override: None,
+                        responses_usage: false,
+                    },
+                )
+                .await;
             }
             // api=openai-responses + upstream=responses：Responses 整包透传（如 DeepSeek 官方）
             if svc.api == Some(OpenaiApi::OpenaiResponses)
@@ -639,11 +650,13 @@ pub async fn dispatch_request_as(
                     st,
                     &svc,
                     body,
-                    stream,
                     req_start,
-                    Some(target),
-                    true,
                     None,
+                    codex::PassthroughOpts {
+                        stream,
+                        target_override: Some(target),
+                        responses_usage: true,
+                    },
                 )
                 .await;
             }

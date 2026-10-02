@@ -60,20 +60,30 @@ fn has_usage_tokens(converted: &Value) -> bool {
 // 整包透传（Chat / Responses 共用）
 // ---------------------------------------------------------------------------
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "转发入口的参数是并列的分支旋钮；收进结构体属于后续结构整改（见 docs 审查报告）"
-)]
+/// 透传分支的旋钮：三种入站形状（Chat 流式 / Chat 非流式 / Responses 原生透传）
+/// 只有这几项不同，收在一起免得调用点排一长串布尔与 Option。
+pub struct PassthroughOpts {
+    /// 流式 = 起泵逐行转发；非流式 = 读整包再回
+    pub stream: bool,
+    /// 目标 URL 覆盖（Responses 原生透传按账号端点重算）；`None` = 用 `build_target`
+    pub target_override: Option<String>,
+    /// 统计按 Responses 形状取 usage（原生透传时上游就是 Responses 形状）
+    pub responses_usage: bool,
+}
+
 pub async fn passthrough(
     st: Arc<ServiceState>,
     svc: &Service,
     body: Vec<u8>,
-    stream: bool,
     req_start: Instant,
-    target_override: Option<String>,
-    responses_usage: bool,
     query: Option<&str>,
+    opts: PassthroughOpts,
 ) -> Response {
+    let PassthroughOpts {
+        stream,
+        target_override,
+        responses_usage,
+    } = opts;
     // model 注入（解析 → 注入 → 仅缺失/需覆盖时重序列化）
     let mut payload: Value = match serde_json::from_slice(&body) {
         Ok(p) => p,
@@ -509,20 +519,14 @@ pub async fn openai_stream(
             task_st.task_begin();
         }
         let mut translator = is_responses.then(|| ResponsesStreamTranslator::new(&model_c));
-        let mut latest_usage: Option<Value> = None;
-        let mut finish_reason: Option<String> = None;
-        let mut first_chunk_ts: Option<Instant> = None;
-        let mut had_tool = false;
+        let mut state = PumpState::default();
 
         let outcome = pump_openai(
             up,
             &tx,
             is_responses,
             translator.as_mut(),
-            &mut latest_usage,
-            &mut finish_reason,
-            &mut first_chunk_ts,
-            &mut had_tool,
+            &mut state,
             &task_st,
         )
         .await;
@@ -535,7 +539,8 @@ pub async fn openai_stream(
 
         // finally：统计 + Chat 入的任务状态收尾
         // ClientGone 同样记统计
-        let out_tokens = latest_usage
+        let out_tokens = state
+            .latest_usage
             .as_ref()
             .and_then(|u| u.get("output_tokens"))
             .and_then(|v| v.as_i64())
@@ -543,12 +548,12 @@ pub async fn openai_stream(
         stats.record(
             &svc_c,
             &model_c,
-            latest_usage.as_ref().unwrap_or(&json!({})),
+            state.latest_usage.as_ref().unwrap_or(&json!({})),
             error,
-            stats_meta(req_start, first_chunk_ts, out_tokens),
+            stats_meta(req_start, state.first_chunk_ts, out_tokens),
         );
         if !is_responses {
-            task_st.task_finish(classify(finish_reason.as_deref(), false));
+            task_st.task_finish(classify(state.finish_reason.as_deref(), false));
         }
         task_st.task_end();
     });
@@ -558,19 +563,28 @@ pub async fn openai_stream(
 
 /// openai_stream 泵：Responses 入走翻译器 / Chat 入逐行透传。
 /// 结束语义在调用方 finally 统一处理（三路都记统计），仅 ClientGone 需感知。
-#[allow(
-    clippy::too_many_arguments,
-    reason = "5 个出参目前逐个传引用；收进 PumpState 属于后续结构整改（见 docs 审查报告）"
-)]
+/// 泵内累计的中间状态。
+///
+/// 原先是 5 个 `&mut` 出参：调用方要先声明 5 个局部量逐个传引用，泵里每一步还要解引用，
+/// 同一份状态散在两个函数里。收进一个默认构造的结构体后签名只剩 6 项。
+#[derive(Default)]
+struct PumpState {
+    /// 最近一帧非空 usage（Chat / Responses 两种形状都归一到 OpenAI 形状）
+    latest_usage: Option<Value>,
+    /// Chat 形状的 finish_reason（任务状态判定用）
+    finish_reason: Option<String>,
+    /// 首个数据块的到达时刻（统计首 token 延迟用）
+    first_chunk_ts: Option<Instant>,
+    /// 是否出现过工具调用（任务状态是否算 tool）
+    had_tool: bool,
+}
+
 async fn pump_openai(
     mut up: reqwest::Response,
     tx: &SseTx,
     is_responses: bool,
     mut translator: Option<&mut ResponsesStreamTranslator>,
-    latest_usage: &mut Option<Value>,
-    finish_reason: &mut Option<String>,
-    first_chunk_ts: &mut Option<Instant>,
-    had_tool: &mut bool,
+    state: &mut PumpState,
     task_st: &Arc<ServiceState>,
 ) -> PumpOutcome {
     let mut line_buf: Vec<u8> = Vec::new();
@@ -602,13 +616,13 @@ async fn pump_openai(
                             == Some("response.output_item.added")
                             && ev["item"]["type"] == json!("function_call")
                         {
-                            *had_tool = true;
+                            state.had_tool = true;
                         }
                         if !sse_send(tx, &ev).await {
                             return PumpOutcome::ClientGone;
                         }
                     }
-                    task_st.task_finish(classify(None, *had_tool));
+                    task_st.task_finish(classify(None, state.had_tool));
                 }
                 return PumpOutcome::Completed;
             }
@@ -628,7 +642,7 @@ async fn pump_openai(
             let line = line.trim();
             if !is_responses {
                 // Chat 直通：原样转发每行（含非 data 行），
-                // 仅旁路抓 usage / finish_reason
+                // 仅旁路抓 usage / state.finish_reason
                 if !raw_line(tx, line.as_bytes()).await {
                     return PumpOutcome::ClientGone;
                 }
@@ -636,8 +650,8 @@ async fn pump_openai(
                     continue;
                 }
                 saw_data = true;
-                if first_chunk_ts.is_none() {
-                    *first_chunk_ts = Some(Instant::now());
+                if state.first_chunk_ts.is_none() {
+                    state.first_chunk_ts = Some(Instant::now());
                 }
                 let data = line[5..].trim();
                 if data == "[DONE]" || data.is_empty() {
@@ -646,17 +660,17 @@ async fn pump_openai(
                 if let Ok(chunk) = serde_json::from_str::<Value>(data) {
                     if let Some(u) = chunk.get("usage") {
                         if u.as_object().is_some_and(|o| !o.is_empty()) {
-                            *latest_usage = Some(convert_usage(Some(u)));
+                            state.latest_usage = Some(convert_usage(Some(u)));
                         }
                     }
                     if let Some(fr) = chunk
                         .get("choices")
                         .and_then(|v| v.as_array())
                         .and_then(|a| a.first())
-                        .and_then(|c| c.get("finish_reason"))
+                        .and_then(|c| c.get("state.finish_reason"))
                         .and_then(|v| v.as_str())
                     {
-                        *finish_reason = Some(fr.to_string());
+                        state.finish_reason = Some(fr.to_string());
                     }
                 }
                 continue;
@@ -664,8 +678,8 @@ async fn pump_openai(
             if !line.starts_with("data:") {
                 continue;
             }
-            if first_chunk_ts.is_none() {
-                *first_chunk_ts = Some(Instant::now());
+            if state.first_chunk_ts.is_none() {
+                state.first_chunk_ts = Some(Instant::now());
             }
             let data = line[5..].trim();
             let Some(tr) = translator.as_deref_mut() else {
@@ -677,13 +691,13 @@ async fn pump_openai(
                     if ev.get("type").and_then(|v| v.as_str()) == Some("response.output_item.added")
                         && ev["item"]["type"] == json!("function_call")
                     {
-                        *had_tool = true;
+                        state.had_tool = true;
                     }
                     if !sse_send(tx, &ev).await {
                         return PumpOutcome::ClientGone;
                     }
                 }
-                task_st.task_finish(classify(None, *had_tool));
+                task_st.task_finish(classify(None, state.had_tool));
                 return PumpOutcome::Completed;
             }
             if data.is_empty() {
@@ -694,7 +708,7 @@ async fn pump_openai(
             };
             if let Some(u) = chunk.get("usage") {
                 if u.as_object().is_some_and(|o| !o.is_empty()) {
-                    *latest_usage = Some(convert_usage(Some(u)));
+                    state.latest_usage = Some(convert_usage(Some(u)));
                 }
             }
             // Responses 流：response.completed 事件判定是否最终
@@ -713,7 +727,7 @@ async fn pump_openai(
                 if ev.get("type").and_then(|v| v.as_str()) == Some("response.output_item.added")
                     && ev["item"]["type"] == json!("function_call")
                 {
-                    *had_tool = true;
+                    state.had_tool = true;
                 }
                 forwarded = true;
                 if !sse_send(tx, &ev).await {
