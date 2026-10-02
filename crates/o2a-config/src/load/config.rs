@@ -1,0 +1,522 @@
+//! config.json 主体加载：旧结构迁移、服务装配与（可选的）service_ids 惰性写回。
+
+use super::auth::{load_auth_from, resolve_api_key};
+use super::parse::{
+    new_service_id, parse_accounts, parse_openai_api, parse_service_enabled, parse_thinking_mode,
+    value_to_string,
+};
+use super::registry::ensure_service_ids;
+use super::settings::{string_list, DEFAULT_ENTRY_PORT, ENTRY_SERVICE_ID};
+use crate::model::{
+    coerce_int, entry_placeholder_account, normalize_pricing_value, truthy, Account, ClientKind,
+    ModelPolicy, ModelsMap, PricingMode, Service, ServiceKind, ThinkingMode, UpstreamApi,
+};
+use crate::paths::{normalize_openai_url, resolve_auth_path, resolve_config_path};
+use serde_json::{Map, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+/// 读取配置里的账号列表（含 auth.json 密钥解析），按配置顺序返回。
+pub fn load_accounts_at(config_path: &Path) -> Vec<Account> {
+    let raw = fs::read_to_string(config_path).unwrap_or_default();
+    let config: Value = serde_json::from_str(&raw).unwrap_or(Value::Object(Map::new()));
+    let auth = load_auth_from(&resolve_auth_path(config_path));
+    parse_accounts(&config, &auth)
+}
+
+/// 从指定路径加载服务列表（对齐 `load_config` 主体；路径解析差异见 crate 文档）。
+///
+/// 行为要点：
+/// - config.json 不存在/解析失败 → 空服务列表；仅配 DASHSCOPE_API_KEY 时回退单服务
+/// - 旧结构（services 内嵌 openai_base_url/key）与账号引用缺失 → 自动迁移生成账号
+/// - 字段非法一律警告 + 回退默认；services[].mode 非法 → 该服务整体跳过
+/// - 有写盘副作用：缺失的服务 id 会被补全并写回 config.json / service_ids.json
+pub fn load_config_at(config_path: &Path) -> Vec<Service> {
+    load_config_at_inner(config_path, true)
+}
+
+/// 只读版本：解析规则与 [`load_config_at`] 完全一致，但**不触发 service_ids 惰性写回**。
+///
+/// 读取端不得有写盘副作用——桌面端每次统计查询都会读一遍配置，用 [`load_config_at`]
+/// 会让一次"看统计"顺带改写用户的 config.json。写回只发生在引擎启动与桌面端保存配置
+/// 这两条显式路径上。
+pub fn load_config_readonly_at(config_path: &Path) -> Vec<Service> {
+    load_config_at_inner(config_path, false)
+}
+
+fn load_config_at_inner(config_path: &Path, writeback: bool) -> Vec<Service> {
+    let mut services: Vec<Service> = Vec::new();
+
+    let raw = fs::read_to_string(config_path).unwrap_or_default();
+    let mut config: Value = serde_json::from_str(&raw).unwrap_or(Value::Object(Map::new()));
+
+    if config.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
+        if writeback {
+            ensure_service_ids(config_path, &mut config);
+        }
+
+        let services_raw = config
+            .get("services")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let auth = load_auth_from(&resolve_auth_path(config_path));
+        let top_auth_token = config
+            .get("auth_token")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        // 账号解析（提取为 parse_accounts，供入口按账号装载复用）
+        let mut accounts: HashMap<String, Account> = HashMap::new();
+        for acc in parse_accounts(&config, &auth) {
+            accounts.insert(acc.id.clone(), acc);
+        }
+
+        let mode_to_client = |mode: &str| match mode {
+            "claude" | "direct" => "anthropic",
+            "codex" => "openai",
+            _ => "auto",
+        };
+
+        for (i, svc_raw) in services_raw.iter().enumerate() {
+            // mode 字段：仅作旧结构 client 推导与非法跳过判定
+            let mode_str = svc_raw
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("claude");
+            if !matches!(mode_str, "claude" | "codex" | "direct" | "auto") {
+                continue; // 未知模式跳过
+            }
+            let Some(svc) = svc_raw.as_object() else {
+                continue;
+            };
+            let svc_name_for_warn = svc
+                .get("comment")
+                .and_then(Value::as_str)
+                .unwrap_or("（未命名）")
+                .to_string();
+            // 服务种类：`kind: "entry"` = 统一入口（聚合），其余为普通上游服务。
+            let kind = ServiceKind::parse(svc.get("kind").and_then(Value::as_str));
+
+            let acc_id = svc.get("account").and_then(Value::as_str).unwrap_or("");
+            let account = match accounts.get(acc_id) {
+                // 入口不引用账号：凭证来自参与账号，占位账号只为与普通服务共用同一个结构。
+                _ if kind.is_entry() => entry_placeholder_account(&svc_name_for_warn),
+                Some(a) => a.clone(),
+                None => {
+                    // 自动迁移：旧格式（services 内嵌 url/key）或引用缺失时按服务生成账号
+                    let id = format!("acc-{}", i + 1);
+                    let name = svc
+                        .get("comment")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| format!("账号{}", i + 1));
+                    let embedded = svc
+                        .get("openai_api_key")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let acc = Account {
+                        api_key: resolve_api_key(&auth, &id, &name, embedded),
+                        openai_url: normalize_openai_url(
+                            svc.get("openai_base_url")
+                                .and_then(Value::as_str)
+                                .unwrap_or(""),
+                        ),
+                        anthropic_url: svc
+                            .get("anthropic_base_url")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        api: svc
+                            .get("api")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        quota_source: "auto".to_string(),
+                        quota: None,
+                        defaults: Default::default(),
+                        id: id.clone(),
+                        name,
+                    };
+                    accounts.insert(id, acc.clone());
+                    acc
+                }
+            };
+
+            // 入口协议：服务级 api 优先，回退账号级 api
+            let svc_api = svc.get("api").and_then(Value::as_str).unwrap_or("").trim();
+            let api_str = if !svc_api.is_empty() {
+                svc_api
+            } else {
+                account.api.trim()
+            };
+            let api = parse_openai_api(api_str, &svc_name_for_warn);
+
+            let upstream_api = match svc
+                .get("upstream_api")
+                .and_then(Value::as_str)
+                .unwrap_or("openai-completions")
+            {
+                "openai-responses" => UpstreamApi::OpenaiResponses,
+                "openai-completions" => UpstreamApi::OpenaiCompletions,
+                other => {
+                    tracing::warn!(
+                        "[config] 服务 {} 的 upstream_api '{}' 非法，回退 openai-completions",
+                        svc_name_for_warn,
+                        other
+                    );
+                    UpstreamApi::OpenaiCompletions
+                }
+            };
+
+            let thinking_mode = parse_thinking_mode(svc.get("thinking_mode"), &svc_name_for_warn);
+
+            let client_raw = svc
+                .get("client")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| mode_to_client(mode_str));
+            let client = match client_raw {
+                "anthropic" => ClientKind::Anthropic,
+                "openai" => ClientKind::Openai,
+                _ => ClientKind::Auto,
+            };
+
+            // pricing：对象形式校验后原样保留；字符串仅 "" / "none" 合法
+            let pricing_raw = svc
+                .get("pricing")
+                .cloned()
+                .unwrap_or(Value::String(String::new()));
+            match &pricing_raw {
+                Value::Object(_) => {
+                    normalize_pricing_value(&pricing_raw); // 校验（非法 mode 回退 token）
+                }
+                Value::String(s) if s.trim().is_empty() || s.trim() == "none" => {}
+                Value::Null => {}
+                Value::String(s) => {
+                    tracing::warn!(
+                        "[config] 服务 {} 的 pricing '{}' 非法，忽略（仅支持 none / 对象形式）",
+                        svc_name_for_warn,
+                        s
+                    );
+                }
+                _ => {}
+            }
+            let (pricing_mode, pricing_extra) = normalize_pricing_value(&pricing_raw);
+
+            let auth_token = svc
+                .get("auth_token")
+                .map(|v| match v {
+                    Value::String(s) => s.trim().to_string(),
+                    Value::Null => String::new(),
+                    other => other.to_string().trim().to_string(),
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| top_auth_token.clone());
+
+            let model_policy = match svc
+                .get("model_policy")
+                .and_then(Value::as_str)
+                .unwrap_or("clamp")
+            {
+                "reject" => ModelPolicy::Reject,
+                "passthrough" => ModelPolicy::Passthrough,
+                "clamp" => ModelPolicy::Clamp,
+                other => {
+                    tracing::warn!(
+                        "[config] 服务 {} 的 model_policy '{}' 非法，回退 clamp",
+                        svc_name_for_warn,
+                        other
+                    );
+                    ModelPolicy::Clamp
+                }
+            };
+
+            let context_1m = svc.get("context_1m").map(truthy).unwrap_or(false);
+            let max_tokens = svc
+                .get("max_tokens")
+                .map(|v| coerce_int(v, if context_1m { 1_000_000 } else { 4096 }))
+                .unwrap_or(if context_1m { 1_000_000 } else { 4096 });
+
+            let models = svc
+                .get("models")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(value_to_string)
+                        .filter(|s| !s.trim().is_empty())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let models_map = svc
+                .get("models_map")
+                .and_then(Value::as_object)
+                .map(|obj| {
+                    obj.iter()
+                        .filter(|(_, v)| !value_to_string(v).trim().is_empty())
+                        .map(|(k, v)| (k.clone(), value_to_string(v)))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+
+            // 入口（聚合）专属：参与账号与跨账号重名收窄。
+            let members = svc
+                .get("members")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(value_to_string)
+                        .filter(|s| !s.trim().is_empty())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let providers = svc
+                .get("providers")
+                .and_then(Value::as_object)
+                .map(|obj| {
+                    obj.iter()
+                        .filter(|(_, v)| !value_to_string(v).trim().is_empty())
+                        .map(|(k, v)| (k.clone(), value_to_string(v)))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+
+            let name = svc
+                .get("comment")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| {
+                    svc.get("model")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| mode_str.to_string())
+                });
+
+            services.push(Service {
+                id: {
+                    let raw = svc.get("id").and_then(Value::as_str).unwrap_or("").trim();
+                    if !raw.is_empty() {
+                        raw.to_string()
+                    } else if kind.is_entry() {
+                        ENTRY_SERVICE_ID.to_string()
+                    } else {
+                        String::new()
+                    }
+                },
+                kind,
+                members,
+                providers,
+                enabled: parse_service_enabled(svc.get("enabled")),
+                autostart: svc
+                    .get("autostart")
+                    .map(|v| v == &Value::Bool(true) || v == &Value::String("true".to_string()))
+                    .unwrap_or(false),
+                models,
+                models_map: ModelsMap(models_map),
+                model_policy,
+                name,
+                port: svc
+                    .get("listen_address")
+                    .map(|v| {
+                        coerce_int(
+                            v,
+                            if kind.is_entry() {
+                                DEFAULT_ENTRY_PORT as i64
+                            } else {
+                                8317
+                            },
+                        )
+                    })
+                    .unwrap_or(if kind.is_entry() {
+                        DEFAULT_ENTRY_PORT as i64
+                    } else {
+                        8317
+                    }),
+                host: svc
+                    .get("listen_host")
+                    .and_then(Value::as_str)
+                    .unwrap_or("127.0.0.1")
+                    .to_string(),
+                model: svc
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or(if kind.is_entry() { "" } else { "qwen-plus" })
+                    .to_string(),
+                override_model: svc
+                    .get("override_model")
+                    .map(truthy)
+                    .unwrap_or(!kind.is_entry()),
+                max_tokens,
+                api,
+                upstream_api,
+                thinking_mode,
+                pricing_mode,
+                pricing_extra,
+                pricing_raw,
+                auth_token,
+                account,
+                client,
+                mode_override: None,
+                extra_upstream_headers: Vec::new(),
+            });
+        }
+    }
+
+    if services.is_empty() {
+        // 回退：环境变量配置（单服务）
+        let api_key = crate::paths::env_value("DASHSCOPE_API_KEY").unwrap_or_default();
+        if !api_key.is_empty() {
+            let target = crate::paths::env_value("DASHSCOPE_URL").unwrap_or_else(|| {
+                "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions".to_string()
+            });
+            let host =
+                crate::paths::env_value("PROXY_HOST").unwrap_or_else(|| "127.0.0.1".to_string());
+            let port = crate::paths::env_value("PROXY_PORT")
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(8317);
+            let model =
+                crate::paths::env_value("PROXY_MODEL").unwrap_or_else(|| "qwen-plus".to_string());
+            let max_tokens = crate::paths::env_value("PROXY_MAX_TOKENS")
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(4096);
+            services.push(Service {
+                id: new_service_id(),
+                name: "default".to_string(),
+                account: Account {
+                    id: "acc-env".to_string(),
+                    name: "环境变量账号".to_string(),
+                    api_key,
+                    openai_url: normalize_openai_url(&target),
+                    anthropic_url: String::new(),
+                    api: String::new(),
+                    quota_source: "auto".to_string(),
+                    quota: None,
+                    defaults: Default::default(),
+                },
+                client: ClientKind::Auto,
+                host,
+                port,
+                model,
+                override_model: true,
+                max_tokens,
+                api: None,
+                upstream_api: UpstreamApi::OpenaiCompletions,
+                thinking_mode: ThinkingMode::Auto,
+                pricing_mode: PricingMode::Token,
+                pricing_extra: None,
+                pricing_raw: Value::String(String::new()),
+                auth_token: String::new(),
+                enabled: true,
+                autostart: false,
+                models: Vec::new(),
+                models_map: ModelsMap::default(),
+                model_policy: ModelPolicy::Clamp,
+                mode_override: None,
+                extra_upstream_headers: Vec::new(),
+                kind: ServiceKind::Upstream,
+                members: Vec::new(),
+                providers: Vec::new(),
+            });
+        }
+    }
+
+    // 顶层 `entry` 块 → 一条 kind=entry 的服务：老配置零改动即可让入口走服务装载路径。
+    // `services[]` 里已经有入口时以它为准，不重复合成。
+    if !services.iter().any(|s| s.is_entry()) {
+        if let Some(entry_svc) = entry_service_from_block(&config) {
+            services.push(entry_svc);
+        }
+    }
+    services
+}
+
+/// 从顶层 `entry` 块合成入口服务（旧格式兼容入口）。
+///
+/// 字段映射与 [`resolve_entry_settings`] 同口径：
+/// `accounts`→members、`listen`→autostart、`enabled` 缺省 false（与桌面端 `entry_enabled` 一致）。
+pub fn entry_service_from_block(config: &Value) -> Option<Service> {
+    let e = config.get("entry")?.as_object()?;
+    let name = e
+        .get("comment")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("聚合")
+        .to_string();
+    let port = e
+        .get("port")
+        .map(|v| coerce_int(v, DEFAULT_ENTRY_PORT as i64))
+        .filter(|p| *p > 0 && u16::try_from(*p).is_ok())
+        .unwrap_or(DEFAULT_ENTRY_PORT as i64);
+    // 入口缺省不启动（与桌面端 entry_enabled 同口径）；`listen` = 随应用自动监听。
+    let enabled = e.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+    let autostart = e.get("listen").and_then(Value::as_bool).unwrap_or(true);
+    let auth_token = e
+        .get("auth_token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let members = string_list(e.get("accounts"));
+    let models = string_list(e.get("models"));
+    let model = e
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let override_model = e
+        .get("override_model")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let providers: Vec<(String, String)> = e
+        .get("providers")
+        .and_then(Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .map(|(k, v)| (k.trim().to_string(), value_to_string(v).trim().to_string()))
+                .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(Service {
+        id: ENTRY_SERVICE_ID.to_string(),
+        name: name.clone(),
+        kind: ServiceKind::Entry,
+        account: entry_placeholder_account(&name),
+        client: ClientKind::Auto,
+        host: "127.0.0.1".to_string(),
+        port,
+        model,
+        override_model,
+        max_tokens: 4096,
+        api: None,
+        upstream_api: UpstreamApi::OpenaiCompletions,
+        thinking_mode: ThinkingMode::Auto,
+        pricing_mode: PricingMode::Token,
+        pricing_extra: None,
+        pricing_raw: Value::String(String::new()),
+        auth_token,
+        enabled,
+        autostart,
+        models,
+        models_map: ModelsMap::default(),
+        model_policy: ModelPolicy::Clamp,
+        mode_override: None,
+        extra_upstream_headers: Vec::new(),
+        members,
+        providers,
+    })
+}
+
+/// 生产入口：按 O2A_CONFIG（缺省 cwd/config.json）加载。
+pub fn load_config() -> Vec<Service> {
+    load_config_at(&resolve_config_path())
+}
