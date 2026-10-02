@@ -187,7 +187,7 @@ fn main() -> ExitCode {
     let selected = select_services(services, args.service.as_deref());
     if selected.is_empty() && !args.entry {
         // 入口模式允许 0 服务：账号直达也能聚合（服务全空不拦启动）
-        tracing::error!("没有可用的服务（请检查 config.json 的 services 与 API key）");
+        tracing::error!("[engine] 没有可用的服务（请检查 config.json 的 services 与 API key）");
         return ExitCode::from(1);
     }
     let run = if args.entry {
@@ -198,7 +198,7 @@ fn main() -> ExitCode {
     match run {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            tracing::error!("{e:#}");
+            tracing::error!("[engine] {e:#}");
             ExitCode::from(1)
         }
     }
@@ -264,7 +264,7 @@ async fn serve_entry(
         .insert(entry_svc.id.clone(), handle);
     spawn_watchdog(parent_arg);
     let sig = signals.wait().await;
-    tracing::info!("收到 {sig}，关闭统一入口");
+    tracing::info!("[engine] 收到 {sig}，关闭统一入口");
     state.shutdown_all().await;
     Ok(())
 }
@@ -318,7 +318,7 @@ async fn serve_all(
                 started.push((svc.id.clone(), handle));
             }
             Err(e) => {
-                tracing::error!("启动失败: {e:#}");
+                tracing::error!("[engine] 启动失败: {e:#}");
                 for (_, h) in started {
                     h.shutdown().await;
                 }
@@ -342,7 +342,7 @@ async fn serve_all(
     spawn_sighup_handler(state.clone());
 
     let sig = signals.wait().await;
-    tracing::info!("收到 {sig}，关闭代理");
+    tracing::info!("[engine] 收到 {sig}，关闭代理");
     state.shutdown_all().await;
     Ok(())
 }
@@ -419,7 +419,7 @@ fn spawn_watchdog(parent_arg: Option<i32>) {
             None => {
                 let snap = unsafe { libc::getppid() };
                 if snap <= 1 {
-                    tracing::info!("无 --parent 且父进程为 init，跳过跟随退出检测");
+                    tracing::info!("[engine] 无 --parent 且父进程为 init，跳过跟随退出检测");
                     return;
                 }
                 snap
@@ -428,7 +428,7 @@ fn spawn_watchdog(parent_arg: Option<i32>) {
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(2));
             if unsafe { libc::getppid() } != parent {
-                tracing::info!("检测到父进程已退出，代理自动关闭");
+                tracing::info!("[engine] 检测到父进程已退出，代理自动关闭");
                 std::process::exit(0);
             }
         });

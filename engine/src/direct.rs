@@ -80,7 +80,7 @@ pub async fn direct_stream(
 ) -> Response {
     let target = build_target_with_path(svc, path, query);
     tracing::info!(
-        "[FWD][direct] forwarding stream url={target} bytes={}",
+        "[direct][stream] forwarding url={target} bytes={}",
         body.len()
     );
 
@@ -96,7 +96,7 @@ pub async fn direct_stream(
         &st,
         svc,
         Forward {
-            tag: "[direct]",
+            tag: "[direct][stream]",
             shape: ErrorShape::Anthropic,
             classify: o2a_retry::classify,
             model: &svc.model,
@@ -140,7 +140,7 @@ pub async fn direct_stream(
                     if !saw_data {
                         // 200 + 零数据行：上游没产出任何东西，不能当成功
                         let msg = "upstream returned 200 with empty stream".to_string();
-                        tracing::error!("[direct] {msg}");
+                        tracing::error!("[direct][stream] {msg}");
                         send_stream_error(&tx, &msg).await;
                         pump_error = Some(msg);
                     }
@@ -148,7 +148,7 @@ pub async fn direct_stream(
                 }
                 Err(fail) => {
                     let msg = fail.message();
-                    tracing::error!("[direct] upstream failed: {msg}");
+                    tracing::error!("[direct][stream] upstream failed: {msg}");
                     send_stream_error(&tx, &msg).await;
                     pump_error = Some(msg);
                     break 'pump;
@@ -273,7 +273,7 @@ pub async fn direct_non_stream(
 ) -> Response {
     let target = build_target_with_path(svc, path, query);
     tracing::info!(
-        "[FWD][direct] forwarding(non-stream) url={target} bytes={} elapsed={:.3}s",
+        "[direct][nonstream] forwarding url={target} bytes={} elapsed={:.3}s",
         body.len(),
         req_start.elapsed().as_secs_f64()
     );
@@ -290,7 +290,7 @@ pub async fn direct_non_stream(
         &st,
         svc,
         Forward {
-            tag: "[direct]",
+            tag: "[direct][nonstream]",
             shape: ErrorShape::Anthropic,
             classify: o2a_retry::classify,
             model: &svc.model,
@@ -310,7 +310,7 @@ pub async fn direct_non_stream(
         Ok(b) => b,
         Err(fail) => {
             let msg = fail.message();
-            tracing::error!("[direct] {msg}");
+            tracing::error!("[direct][nonstream] {msg}");
             st.stats.record(
                 svc,
                 &svc.model,
@@ -358,7 +358,7 @@ pub async fn direct_non_stream(
         // stats_sink 短路），否则整条请求在统计里完全不存在。
         let snippet = String::from_utf8_lossy(&raw);
         tracing::error!(
-            "[direct] upstream returned {up_status} but response body is not JSON: \
+            "[direct][nonstream] upstream returned {up_status} but response body is not JSON: \
              model={} url={target} body={}",
             svc.model,
             clip(&snippet, 500)

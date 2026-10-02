@@ -177,7 +177,7 @@ fn acquire_file_lock(path: &Path) -> Option<SummaryLock> {
     if let Some(dir) = path.parent() {
         if let Err(e) = fs::create_dir_all(dir) {
             tracing::warn!(
-                "[CACHE] Failed to create summary dir: {} {e}",
+                "[cache] Failed to create summary dir: {} {e}",
                 dir.display()
             );
         }
@@ -193,7 +193,7 @@ fn acquire_file_lock(path: &Path) -> Option<SummaryLock> {
         Ok(f) => f,
         Err(e) => {
             tracing::warn!(
-                "[CACHE] Failed to open summary lock: {} {e}，退化为尽力写入",
+                "[cache] Failed to open summary lock: {} {e}，退化为尽力写入",
                 path.display()
             );
             return None;
@@ -206,7 +206,7 @@ fn acquire_file_lock(path: &Path) -> Option<SummaryLock> {
             Err(TryLockError::WouldBlock) => {
                 if Instant::now() >= deadline {
                     tracing::warn!(
-                        "[CACHE] Summary lock timeout after {}ms: {}，退化为尽力写入",
+                        "[cache] Summary lock timeout after {}ms: {}，退化为尽力写入",
                         SUMMARY_LOCK_WAIT_MS,
                         path.display()
                     );
@@ -216,7 +216,7 @@ fn acquire_file_lock(path: &Path) -> Option<SummaryLock> {
             }
             Err(TryLockError::Error(e)) => {
                 tracing::warn!(
-                    "[CACHE] Failed to lock summary: {} {e}，退化为尽力写入",
+                    "[cache] Failed to lock summary: {} {e}，退化为尽力写入",
                     path.display()
                 );
                 return None;
@@ -330,7 +330,7 @@ impl CacheStats {
     /// 中的更严者"；锁文件还要额外满足"至少 1 天没被访问"。
     fn cleanup_old_files(&self) {
         if self.cfg.retention_days <= 0 {
-            tracing::info!("[CACHE] retention_days<=0 已禁用清理，保留全部历史");
+            tracing::info!("[cache] retention_days<=0 已禁用清理，保留全部历史");
             return;
         }
         let now = std::time::SystemTime::now();
@@ -378,7 +378,7 @@ impl CacheStats {
                 };
                 if stale {
                     let _ = fs::remove_file(&p);
-                    tracing::info!("[CACHE] Cleaned up old file: {}", p.display());
+                    tracing::info!("[cache] Cleaned up old file: {}", p.display());
                 }
             }
         }
@@ -697,7 +697,7 @@ impl CacheStats {
         let hit = rec["cache_hit_rate"].as_f64().unwrap_or(0.0) * 100.0;
         let get = |k: &str| rec[k].as_i64().unwrap_or(0);
         format!(
-            "[CACHE] {} hit={:.1}% read={} write={} input={} out={}",
+            "[cache] {} hit={:.1}% read={} write={} input={} out={}",
             rec["model"].as_str().unwrap_or(""),
             hit,
             thousands(get("cache_read_tokens")),
@@ -752,10 +752,10 @@ impl CacheStats {
                 let mut line = rec.to_string();
                 line.push('\n');
                 if let Err(e) = f.write_all(line.as_bytes()) {
-                    tracing::warn!("[CACHE] Failed to write record: {e}");
+                    tracing::warn!("[cache] Failed to write record: {e}");
                 }
             }
-            Err(e) => tracing::warn!("[CACHE] Failed to write record: {e}"),
+            Err(e) => tracing::warn!("[cache] Failed to write record: {e}"),
         }
 
         // 懒检查：跨小时则打印上一小时汇总
@@ -777,7 +777,7 @@ impl CacheStats {
         // 更新小时聚合
         self.update_hourly_summary(&rec);
 
-        tracing::info!("{}", Self::format_log(&rec));
+        tracing::info!("[cache] {}", Self::format_log(&rec));
     }
 
     /// 小时聚合的"读 summary → 累加 → 写回"。聚合模式下有多个写方（`--entry` 与
@@ -835,7 +835,7 @@ impl CacheStats {
         // 原子替换：失败时旧 summary 原样保留，只 warn 不 panic
         if let Err(e) = atomic_write_json(&summary_path, &summary) {
             tracing::warn!(
-                "[CACHE] Failed to write summary: {} {e}",
+                "[cache] Failed to write summary: {} {e}",
                 summary_path.display()
             );
         }
@@ -909,7 +909,7 @@ impl CacheStats {
         let report = self.check_day_consistency(date_str)?;
         if !report.is_consistent() {
             tracing::warn!(
-                "[CACHE] 统计不一致 date={} service={} jsonl={} summary={} diff={}",
+                "[cache] 统计不一致 date={} service={} jsonl={} summary={} diff={}",
                 report.date,
                 report.service,
                 report.jsonl_records,

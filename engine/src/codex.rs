@@ -108,7 +108,7 @@ pub async fn passthrough(
 
     let target = target_override.unwrap_or_else(|| build_target(svc, query));
     tracing::info!(
-        "[FWD][passthrough] stream={stream} model={model} url={target} payload_bytes={}",
+        "[codex][passthrough] stream={stream} model={model} url={target} payload_bytes={}",
         body.len()
     );
 
@@ -123,7 +123,7 @@ pub async fn passthrough(
         &st,
         svc,
         Forward {
-            tag: "[codex]",
+            tag: "[codex][passthrough]",
             shape: ErrorShape::Openai,
             classify: o2a_retry::qianwen::classify,
             model: &model,
@@ -200,7 +200,7 @@ pub async fn passthrough(
                 stats_meta(req_start, None, 0),
             );
         }
-        tracing::info!("[passthrough] completed bytes={}", raw.len());
+        tracing::info!("[codex][passthrough] completed bytes={}", raw.len());
         return (
             StatusCode::OK,
             [(
@@ -459,7 +459,7 @@ pub async fn openai_stream(
 ) -> Response {
     let target = build_target(svc, query);
     tracing::info!(
-        "[FWD][codex] forwarding stream model={} url={target} payload_bytes={}",
+        "[codex][stream] forwarding model={} url={target} payload_bytes={}",
         svc.model,
         chat_body.len()
     );
@@ -480,7 +480,7 @@ pub async fn openai_stream(
         &st,
         svc,
         Forward {
-            tag: "[codex]",
+            tag: "[codex][stream]",
             shape: ErrorShape::Openai,
             classify: o2a_retry::qianwen::classify,
             model: &model,
@@ -585,7 +585,7 @@ async fn pump_openai(
                 if !produced {
                     // 200 + 零事件：上游什么都没产出
                     let msg = "upstream returned 200 with empty stream".to_string();
-                    tracing::error!("[codex] {msg}");
+                    tracing::error!("[codex][stream] {msg}");
                     send_openai_stream_error(tx, &msg).await;
                     return PumpOutcome::Error(msg);
                 }
@@ -608,7 +608,7 @@ async fn pump_openai(
             }
             Err(fail) => {
                 let msg = fail.message();
-                tracing::error!("[codex] upstream failed: {msg}");
+                tracing::error!("[codex][stream] upstream failed: {msg}");
                 send_openai_stream_error(tx, &msg).await;
                 return PumpOutcome::Error(msg);
             }
@@ -729,7 +729,7 @@ pub async fn openai_non_stream(
     let target = build_target(svc, query);
     let model = stats_model(svc, req);
     tracing::info!(
-        "[FWD][codex] forwarding(non-stream) model={model} url={target} payload_bytes={}",
+        "[codex][nonstream] forwarding model={model} url={target} payload_bytes={}",
         chat_body.len()
     );
 
@@ -744,7 +744,7 @@ pub async fn openai_non_stream(
         &st,
         svc,
         Forward {
-            tag: "[codex]",
+            tag: "[codex][nonstream]",
             shape: ErrorShape::Openai,
             classify: o2a_retry::qianwen::classify,
             model: &model,
@@ -764,7 +764,7 @@ pub async fn openai_non_stream(
         Ok(b) => b,
         Err(fail) => {
             let msg = fail.message();
-            tracing::error!("[codex] {msg}");
+            tracing::error!("[codex][nonstream] {msg}");
             st.stats.record(
                 svc,
                 &model,
@@ -848,7 +848,7 @@ pub async fn openai_non_stream(
                 // 但必须留痕——日志 + 统计，且统计带 error，否则空 usage 会被 stats_sink 短路。
                 let snippet = String::from_utf8_lossy(&raw);
                 tracing::error!(
-                    "[codex] upstream returned {up_status} but response body is not JSON: \
+                    "[codex][nonstream] upstream returned {up_status} but response body is not JSON: \
                      model={model} url={target} body={}",
                     clip(&snippet, 500)
                 );

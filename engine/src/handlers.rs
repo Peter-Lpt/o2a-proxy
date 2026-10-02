@@ -83,7 +83,7 @@ async fn handle_any(State(st): State<Arc<ServiceState>>, req: Request) -> Respon
     //    {"type":"error","error":…}。形状固定成 Anthropic 时，OpenAI 形状的客户端
     //    读不出 error.message，会把门禁错误当成无法解析的响应。
     if method != Method::POST && method != Method::GET {
-        tracing::warn!("[ENGINE] 不支持的方法 {method} {path}：仅支持 GET/POST，返回 405 不转发");
+        tracing::warn!("[engine] 不支持的方法 {method} {path}：仅支持 GET/POST，返回 405 不转发");
         let mode = st.service.read().unwrap_or_else(|e| e.into_inner()).mode();
         return if mode == o2a_config::DispatchMode::Codex {
             openai_error_response(

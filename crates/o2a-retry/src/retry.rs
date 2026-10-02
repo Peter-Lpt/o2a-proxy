@@ -412,7 +412,7 @@ where
                     .unwrap_or(""),
                 msg = body.as_str(),
                 reason = decision.reason(),
-                "upstream error NOT retryable; no more attempts, passthrough",
+                "[retry] upstream error NOT retryable; no more attempts, passthrough",
             );
             return Err(RetryExhausted { status, body });
         }
@@ -425,7 +425,7 @@ where
                 retries,
                 max = settings.max_attempts,
                 msg = body.as_str(),
-                "retry budget exhausted; passthrough final upstream error",
+                "[retry] budget exhausted; passthrough final upstream error",
             );
             return Err(RetryExhausted { status, body });
         }
@@ -438,7 +438,7 @@ where
             max = settings.max_attempts,
             retry_after = ?retry_after,
             wait_ms = wait.as_millis(),
-            "retrying upstream after retryable error",
+            "[retry] retrying upstream after retryable error",
         );
         tokio::time::sleep(wait).await;
         retries += 1;
@@ -458,7 +458,7 @@ where
                     );
                     if backoff.exhausted(retries + 1) {
                         tracing::warn!(
-                            "retry budget exhausted on send failure; passthrough last HTTP error"
+                            "[retry] budget exhausted on send failure; passthrough last HTTP error"
                         );
                         return Err(RetryExhausted { status, body });
                     }
@@ -489,7 +489,7 @@ pub fn record_retry_decision(
                 code = info.code.as_deref().unwrap_or(""),
                 msg = info.message.as_str(),
                 suggested_backoff = format!("{:?}", Backoff::default().delay(1, None)),
-                "upstream error is retryable; passed through with Retry-After if absent, downstream CLI may retry",
+                "[retry] upstream error is retryable; passed through with Retry-After if absent, downstream CLI may retry",
             );
         }
         Retry::Permanent(reason) => {
@@ -498,7 +498,7 @@ pub fn record_retry_decision(
                 code = info.code.as_deref().unwrap_or(""),
                 msg = info.message.as_str(),
                 reason,
-                "upstream error is NOT retryable; passed through as-is",
+                "[retry] upstream error is NOT retryable; passed through as-is",
             );
         }
     }

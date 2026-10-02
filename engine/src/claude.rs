@@ -63,7 +63,7 @@ pub async fn handle_stream(
     let body = serde_json::to_vec(openai_req).unwrap_or_default();
     let body_len = body.len();
     tracing::info!(
-        "[FWD] forwarding stream model={} url={target} payload_bytes={body_len} elapsed_since_req={:.3}s",
+        "[claude][stream] forwarding model={} url={target} payload_bytes={body_len} elapsed_since_req={:.3}s",
         openai_req.get("model").and_then(|v| v.as_str()).unwrap_or(""),
         req_start.elapsed().as_secs_f64()
     );
@@ -83,7 +83,7 @@ pub async fn handle_stream(
         &st,
         svc,
         Forward {
-            tag: "[claude]",
+            tag: "[claude][stream]",
             shape: ErrorShape::Anthropic,
             classify: o2a_retry::qianwen::classify,
             model,
@@ -98,7 +98,7 @@ pub async fn handle_stream(
         Forwarded::Failed(resp) => return resp,
     };
     tracing::info!(
-        "[FWD] upstream connected status=200 connect_time={:.2}s",
+        "[claude][stream] upstream connected status=200 connect_time={:.2}s",
         req_start.elapsed().as_secs_f64()
     );
 
@@ -169,7 +169,7 @@ pub async fn handle_stream(
             }
         }
         tracing::info!(
-            "[STREAM] ended finished={} total_elapsed={:.2}s",
+            "[claude][stream] ended finished={} total_elapsed={:.2}s",
             tr.is_finished(),
             pump_req_start.elapsed().as_secs_f64()
         );
@@ -200,7 +200,7 @@ async fn pump_loop(
                 if !tr.is_started() {
                     // 200 + 零事件不是「空回复」，是协议违规：不能上报成功
                     let msg = "upstream returned 200 with empty stream".to_string();
-                    tracing::error!("[STREAM] {msg}");
+                    tracing::error!("[claude][stream] {msg}");
                     for ev in tr.on_error(&msg) {
                         if !sse_send(&tx, &ev).await {
                             return PumpOutcome::ClientGone;
@@ -218,7 +218,7 @@ async fn pump_loop(
             }
             Err(fail) => {
                 let msg = fail.message();
-                tracing::error!("[STREAM] upstream failed: {msg}");
+                tracing::error!("[claude][stream] upstream failed: {msg}");
                 // 无论是否已开块都要发终止帧：未 started 时先补 message_start，
                 // 否则客户端会收到一个没有起始事件的流。
                 for ev in tr.on_error(&msg) {
@@ -235,7 +235,7 @@ async fn pump_loop(
         // 总超时：关全部开块 → 已开始则 max_tokens 停止 + message_stop（graceful 而非 error）
         if clock.total_elapsed_exceeded() {
             tracing::warn!(
-                "[STREAM] timeout after {:.1}s (limit={}s)",
+                "[claude][stream] timeout after {:.1}s (limit={}s)",
                 clock.req_start.elapsed().as_secs_f64(),
                 STREAM_TIMEOUT.as_secs()
             );
@@ -293,7 +293,7 @@ pub async fn handle_non_stream(
     let body = serde_json::to_vec(openai_req).unwrap_or_default();
     let body_len = body.len();
     tracing::info!(
-        "[FWD] forwarding(non-stream) model={} url={target} payload_bytes={body_len} elapsed_since_req={:.3}s",
+        "[claude][nonstream] forwarding model={} url={target} payload_bytes={body_len} elapsed_since_req={:.3}s",
         openai_req.get("model").and_then(|v| v.as_str()).unwrap_or(""),
         req_start.elapsed().as_secs_f64()
     );
@@ -313,7 +313,7 @@ pub async fn handle_non_stream(
         &st,
         svc,
         Forward {
-            tag: "[claude]",
+            tag: "[claude][nonstream]",
             shape: ErrorShape::Anthropic,
             classify: o2a_retry::qianwen::classify,
             model,
@@ -332,7 +332,7 @@ pub async fn handle_non_stream(
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(fail) => {
             let msg = fail.message();
-            tracing::error!("[NONSTREAM] {msg}");
+            tracing::error!("[claude][nonstream] {msg}");
             st.stats.record(
                 svc,
                 openai_req
@@ -347,7 +347,7 @@ pub async fn handle_non_stream(
         }
     };
     let Ok(raw) = serde_json::from_str::<Value>(&raw_text) else {
-        tracing::error!("[NONSTREAM] upstream 200 but body is not json");
+        tracing::error!("[claude][nonstream] upstream 200 but body is not json");
         st.stats.record(
             svc,
             openai_req
@@ -362,7 +362,7 @@ pub async fn handle_non_stream(
     };
 
     tracing::info!(
-        "[NONSTREAM] completed elapsed={:.2}s model={} usage={}",
+        "[claude][nonstream] completed elapsed={:.2}s model={} usage={}",
         req_start.elapsed().as_secs_f64(),
         raw.get("model").and_then(|v| v.as_str()).unwrap_or(""),
         raw.get("usage").map(|v| v.to_string()).unwrap_or_default()

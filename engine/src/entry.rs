@@ -344,14 +344,14 @@ fn upstream_timeout(cfg_raw: &Value) -> Duration {
     };
     let Some(ms) = raw.as_u64() else {
         tracing::warn!(
-            "[ENTRY] entry.upstream_timeout_ms={raw} 非法（需为非负整数毫秒），回退默认 {UPSTREAM_TIMEOUT_DEFAULT_MS}ms"
+            "[entry] entry.upstream_timeout_ms={raw} 非法（需为非负整数毫秒），回退默认 {UPSTREAM_TIMEOUT_DEFAULT_MS}ms"
         );
         return Duration::from_millis(UPSTREAM_TIMEOUT_DEFAULT_MS);
     };
     let clamped = ms.clamp(UPSTREAM_TIMEOUT_MIN_MS, UPSTREAM_TIMEOUT_MAX_MS);
     if clamped != ms {
         tracing::warn!(
-            "[ENTRY] entry.upstream_timeout_ms={ms} 超出 [{UPSTREAM_TIMEOUT_MIN_MS}, {UPSTREAM_TIMEOUT_MAX_MS}]，夹取为 {clamped}ms"
+            "[entry] entry.upstream_timeout_ms={ms} 超出 [{UPSTREAM_TIMEOUT_MIN_MS}, {UPSTREAM_TIMEOUT_MAX_MS}]，夹取为 {clamped}ms"
         );
     }
     Duration::from_millis(clamped)
@@ -415,16 +415,16 @@ pub async fn fetch_upstream_names(accounts: &[Account], timeout: Duration) -> Up
     for (key, label, job) in jobs {
         match job.await {
             Ok(Some(list)) => {
-                tracing::info!("[ENTRY] 账号 '{label}' 上游模型 {} 个", list.len());
+                tracing::info!("[entry] 账号 '{label}' 上游模型 {} 个", list.len());
                 names.insert(key, list);
             }
             Ok(None) => {
-                tracing::warn!("[ENTRY] 账号 '{label}' 上游模型列表拉取失败，该账号回退服务发布名");
+                tracing::warn!("[entry] 账号 '{label}' 上游模型列表拉取失败，该账号回退服务发布名");
                 failed_keys.push(key);
                 failed.push(label);
             }
             Err(e) => {
-                tracing::warn!("[ENTRY] 账号 '{label}' 上游模型任务失败: {e}");
+                tracing::warn!("[entry] 账号 '{label}' 上游模型任务失败: {e}");
                 failed_keys.push(key);
                 failed.push(label);
             }
@@ -435,12 +435,12 @@ pub async fn fetch_upstream_names(accounts: &[Account], timeout: Duration) -> Up
     let ok = names.len();
     if failed.is_empty() {
         tracing::info!(
-            "[ENTRY] 上游模型列表：成功 {ok} / 尝试 {total} 个账号，跳过 {} 个（无端点或密钥）",
+            "[entry] 上游模型列表：成功 {ok} / 尝试 {total} 个账号，跳过 {} 个（无端点或密钥）",
             skipped.len()
         );
     } else {
         tracing::warn!(
-            "[ENTRY] 上游模型列表：成功 {ok} / 失败 {} 个账号（尝试 {total}，跳过 {}），失败账号：{}",
+            "[entry] 上游模型列表：成功 {ok} / 失败 {} 个账号（尝试 {total}，跳过 {}），失败账号：{}",
             failed.len(),
             skipped.len(),
             failed.join(", ")
@@ -488,7 +488,7 @@ async fn fetch_models_once(
     };
     let resp = req.send().await.ok()?;
     if !resp.status().is_success() {
-        tracing::warn!("[ENTRY] GET {url} → {}", resp.status());
+        tracing::warn!("[entry] GET {url} → {}", resp.status());
         return None;
     }
     let body: Value = resp.json().await.ok()?;
@@ -543,7 +543,7 @@ impl EntryState {
         let token_override = &cfg.auth_token;
         if cfg.override_model && cfg.model.is_empty() {
             tracing::warn!(
-                "[ENTRY] entry.override_model=true 但 entry.model 为空：无主模型可钉，仍按客户端模型名路由"
+                "[entry] entry.override_model=true 但 entry.model 为空：无主模型可钉，仍按客户端模型名路由"
             );
         }
         let mut service_names: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -626,7 +626,7 @@ impl EntryState {
             };
             let Some(target) = passthrough.get(a).copied().flatten() else {
                 tracing::warn!(
-                    "[ENTRY] 账号 '{}' 没有可转发的服务，忽略其 {} 个上游模型",
+                    "[entry] 账号 '{}' 没有可转发的服务，忽略其 {} 个上游模型",
                     unit.display,
                     names.len()
                 );
@@ -679,7 +679,7 @@ impl EntryState {
         for (model, prov) in providers {
             let Some(slots) = acct_bare.get(model) else {
                 tracing::warn!(
-                    "[ENTRY] entry.providers 条目 '{model}' → '{prov}' 未生效：对外名 '{model}' 不在名字表里"
+                    "[entry] entry.providers 条目 '{model}' → '{prov}' 未生效：对外名 '{model}' 不在名字表里"
                 );
                 continue;
             };
@@ -700,10 +700,10 @@ impl EntryState {
                     narrowed.insert(model.clone(), o);
                 }
                 Some(_) => tracing::warn!(
-                    "[ENTRY] entry.providers 条目 '{model}' → '{prov}' 未生效：该名字只有唯一提供方，无需收窄"
+                    "[entry] entry.providers 条目 '{model}' → '{prov}' 未生效：该名字只有唯一提供方，无需收窄"
                 ),
                 None => tracing::warn!(
-                    "[ENTRY] entry.providers 条目 '{model}' → '{prov}' 未生效：提供方既不是参与账号也不是服务名（或该账号不提供这个名字）"
+                    "[entry] entry.providers 条目 '{model}' → '{prov}' 未生效：提供方既不是参与账号也不是服务名（或该账号不提供这个名字）"
                 ),
             }
         }
@@ -749,7 +749,7 @@ impl EntryState {
         if cfg.override_model && !es.model.is_empty() {
             if let Err(e) = resolve(&es, es.primary_spelling.as_str()) {
                 tracing::error!(
-                    "[ENTRY] entry.override_model=true 但主模型 '{}' 无法唯一确定（每个请求都会 400）：{}；请在 entry.models 写 `账号名/{}` 指定提供方",
+                    "[entry] entry.override_model=true 但主模型 '{}' 无法唯一确定（每个请求都会 400）：{}；请在 entry.models 写 `账号名/{}` 指定提供方",
                     es.model,
                     e.message,
                     es.model
@@ -803,7 +803,7 @@ impl EntryState {
             }
             if let Some((prefix, rest)) = name.split_once('/') {
                 if rest.is_empty() {
-                    tracing::warn!("[ENTRY] entry.models 条目 '{name}' 不可解析：模型名为空");
+                    tracing::warn!("[entry] entry.models 条目 '{name}' 不可解析：模型名为空");
                     continue;
                 }
                 // 前缀优先按**账号**认：`账号名/模型名` 是 entry.models 的主用法，而同一个
@@ -825,13 +825,13 @@ impl EntryState {
                                 wl.targets.insert((a, rest.to_string()));
                             }
                             _ => tracing::warn!(
-                                "[ENTRY] entry.models 条目 '{name}' 不可解析：服务名 '{prefix}' 由 {} 个服务共用且分属不同账号",
+                                "[entry] entry.models 条目 '{name}' 不可解析：服务名 '{prefix}' 由 {} 个服务共用且分属不同账号",
                                 idxs.len()
                             ),
                         }
                     }
                     None => tracing::warn!(
-                        "[ENTRY] entry.models 条目 '{name}' 不可解析：'{prefix}' 既不是参与账号也不是服务名"
+                        "[entry] entry.models 条目 '{name}' 不可解析：'{prefix}' 既不是参与账号也不是服务名"
                     ),
                 }
                 continue;
@@ -888,7 +888,7 @@ impl EntryState {
                 match resolve(self, name) {
                     Ok(_) => out.push(name.to_string()),
                     Err(e) => tracing::warn!(
-                        "[ENTRY] entry.models 条目 '{name}' 不可解析，已从 /v1/models 剔除：{}",
+                        "[entry] entry.models 条目 '{name}' 不可解析，已从 /v1/models 剔除：{}",
                         e.message
                     ),
                 }
@@ -906,7 +906,7 @@ impl EntryState {
                 out.push(name.clone());
             } else if idxs.len() > 1 {
                 tracing::warn!(
-                    "[ENTRY] 服务名 '{name}' 由 {} 个服务共用，无法唯一定位，不列入 /v1/models",
+                    "[entry] 服务名 '{name}' 由 {} 个服务共用，无法唯一定位，不列入 /v1/models",
                     idxs.len()
                 );
             }
@@ -956,7 +956,7 @@ impl EntryState {
         }
         if !any {
             tracing::warn!(
-                "[ENTRY] 主模型 '{}' 当前无法解析，未列入 /v1/models；请把它写进 entry.models（未发布时写 账号名/模型名 指定提供方）",
+                "[entry] 主模型 '{}' 当前无法解析，未列入 /v1/models；请把它写进 entry.models（未发布时写 账号名/模型名 指定提供方）",
                 self.model
             );
         }
@@ -1031,13 +1031,13 @@ impl EntryState {
         for name in names.iter().take(DETAIL_LIMIT) {
             let owner = self.accounts[self.acct_bare[*name][0].acct].display.clone();
             tracing::warn!(
-                "[ENTRY] 裸名 '{name}' 本次只命中账号 '{owner}'；账号 {failed} 的上游模型列表拉取失败，\
+                "[entry] 裸名 '{name}' 本次只命中账号 '{owner}'；账号 {failed} 的上游模型列表拉取失败，\
                  '{name}' 可能也由它们提供，如需明确指定请用 账号名/{name}"
             );
         }
         if total > DETAIL_LIMIT {
             tracing::warn!(
-                "[ENTRY] 另有 {} 个唯一裸名同样可能由失败账号 {failed} 提供（未逐条列出）；如需明确指定请用 账号名/模型名",
+                "[entry] 另有 {} 个唯一裸名同样可能由失败账号 {failed} 提供（未逐条列出）；如需明确指定请用 账号名/模型名",
                 total - DETAIL_LIMIT
             );
         }
@@ -1176,7 +1176,7 @@ async fn assemble_entry_state(
         states.push(engine.build_service_state(svc.clone()));
     }
     for d in directs {
-        tracing::info!("入口装载(账号直达): {}", d.name);
+        tracing::info!("[entry] 入口装载(账号直达): {}", d.name);
         states.push(engine.build_service_state(d));
     }
     // 名字表为空要给出明确结论（入口照样绑端口，但 /v1/models 空、所有请求 400）：
@@ -1193,7 +1193,7 @@ async fn assemble_entry_state(
             "参与账号都没有可用服务（缺端点或密钥），上游模型列表也没取到"
         };
         tracing::error!(
-            "[ENTRY] 入口名字表为空（{reason}）：入口仍会绑定端口，但 /v1/models 返回空、所有请求都会 400。\
+            "[entry] 入口名字表为空（{reason}）：入口仍会绑定端口，但 /v1/models 返回空、所有请求都会 400。\
              请检查 entry.accounts 参与账号勾选、账号端点（openai_url/anthropic_url）与 Key（auth.json 或 accounts[].api_key）"
         );
     }
@@ -1214,7 +1214,7 @@ async fn assemble_entry_state(
     // 与"没有账号/没有服务"同样致命，单独说清，避免只看到空 /v1/models 不知所以。
     if !es.states.is_empty() && es.candidates.is_empty() {
         tracing::error!(
-            "[ENTRY] 入口没有任何可调用的对外名（转发单元 {} 个）：/v1/models 会返回空、所有请求都会 400。\
+            "[entry] 入口没有任何可调用的对外名（转发单元 {} 个）：/v1/models 会返回空、所有请求都会 400。\
              请检查参与账号的上游 /models 是否可达（entry.upstream_timeout_ms 当前配置）、\
              以及服务是否发布了对外名或配置 entry.models 白名单",
             es.states.len()
@@ -1229,7 +1229,7 @@ async fn assemble_entry_state(
         );
     }
     tracing::info!(
-        "[ENTRY] 装配完成：{} 个转发单元 / {} 个对外名；上游模型成功拉取 {} 个名字，拉取失败 {} 个账号",
+        "[entry] 装配完成：{} 个转发单元 / {} 个对外名；上游模型成功拉取 {} 个名字，拉取失败 {} 个账号",
         es.states.len(),
         es.candidates.len(),
         es.upstream_names,
@@ -1932,7 +1932,7 @@ impl EntryApp {
         let entry_cfg = entry_settings_for(&ctx.engine, entry_svc.as_ref(), &ctx.accounts);
         if entry_cfg.port != self.port {
             tracing::warn!(
-                "[ENTRY] 端口 {} → {}：端口变更需换端口重启（本次仍监听 {}）",
+                "[entry] 端口 {} → {}：端口变更需换端口重启（本次仍监听 {}）",
                 self.port,
                 entry_cfg.port,
                 self.port
@@ -1948,7 +1948,7 @@ impl EntryApp {
                 (svc.id.clone(), svc.name.clone());
         }
         *self.inner.write().unwrap_or_else(|e| e.into_inner()) = es;
-        tracing::info!("[ENTRY] 热重载完成：{n} 个转发单元 / {names} 个对外名");
+        tracing::info!("[entry] 热重载完成：{n} 个转发单元 / {names} 个对外名");
         Ok(n)
     }
 }
@@ -2223,7 +2223,7 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Respons
     // chat/responses 打到上游（客户端只会拿到上游的怪异报错，统计里还多一条无意义记录）。
     if let Some(marker) = unsupported_endpoint(&path) {
         tracing::warn!(
-            "[ENTRY] 不支持的上游端点 POST '{path}'（命中 '{marker}'）：直接 404，不转发"
+            "[entry] 不支持的上游端点 POST '{path}'（命中 '{marker}'）：直接 404，不转发"
         );
         return entry_error(err(
             StatusCode::NOT_FOUND,
@@ -2258,7 +2258,7 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Respons
     // 并告诉客户端该用哪个端点 —— 宁可报清楚，也不要静默转发错形状。
     if payload.get("prompt").is_some() && payload.get("messages").is_none() {
         tracing::warn!(
-            "[ENTRY] 遗留文本补全请求 POST '{path}'（body 带 prompt、无 messages）：不支持，返回 404"
+            "[entry] 遗留文本补全请求 POST '{path}'（body 带 prompt、无 messages）：不支持，返回 404"
         );
         return entry_error(err(
             StatusCode::NOT_FOUND,
@@ -2285,7 +2285,7 @@ use /v1/chat/completions (or /v1/messages)"
     // 其它未知路径保持「按请求体形状判定」的兼容行为，但不再静默：记路径与判定结果。
     if !entry_known_path(&path) {
         tracing::warn!(
-            "[ENTRY] 未知 POST 路径 '{path}'：按请求体形状判定为入站协议 {}，按兼容行为转发",
+            "[entry] 未知 POST 路径 '{path}'：按请求体形状判定为入站协议 {}，按兼容行为转发",
             proto.as_str()
         );
     }
@@ -2328,7 +2328,7 @@ use /v1/chat/completions (or /v1/messages)"
     let proto_s = proto.as_str();
     match &ext {
         Some(ext) => tracing::info!(
-            "[ENTRY] {proto_s} model='{model}' → 入口 '{entry_name}' 转发单元 '{member}' 对外名 '{ext}' mode={} api={}",
+            "[entry] {proto_s} model='{model}' → 入口 '{entry_name}' 转发单元 '{member}' 对外名 '{ext}' mode={} api={}",
             adapted.mode().as_str(),
             adapted
                 .api
@@ -2340,7 +2340,7 @@ use /v1/chat/completions (or /v1/messages)"
                 .unwrap_or("auto"),
         ),
         None => tracing::info!(
-            "[ENTRY] {proto_s} model='{model}' → 入口 '{entry_name}' 转发单元 '{member}'（钉选）mode={}",
+            "[entry] {proto_s} model='{model}' → 入口 '{entry_name}' 转发单元 '{member}'（钉选）mode={}",
             adapted.mode().as_str()
         ),
     }
