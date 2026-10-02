@@ -189,74 +189,32 @@ fn load_account_aliases(stats_dir: &Path) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// 参考 pricing 模块：按当前 pricing.json 重算单次请求费用。
-/// 历史记录写入时可能缺少 cost 或定价表后补，读取时统一重算，保证口径一致。
-/// ：解析与求值委托 pricing 模块（v1 兼容映射在模块内，行为不变，
-/// 期望值由 Python 实现算好，Rust 侧跑同一份 golden fixtures）。
-/// no_cost（订阅制，如 opencode token/code plan）时直接返回 0，不按 token 计价。
-/// account_name 是记录自带的显示名快照（account 是 id）；两者都参与账号键序。
+/// 按当前 pricing.json 重算单次请求费用。
+///
+/// 口径实现收敛在 `o2a-stats` 的 `replay` 模块（账号键序、`upstream_model` 优先、
+/// `no_cost` 快照优先、ctx 三个字段）——那套组装曾经两端各写一遍并真的分叉过一次
+/// （桌面端漏了记录里的账号显示名快照，账号改名后两端金额不一致）。这里只解析
+/// 「记录快照优先、配置兜底」的差异项：显示名缺失时回退 config.json 的当前名。
 fn recalc_cost(
-    model: &str,
-    input: i64,
-    read: i64,
-    write: i64,
-    output: i64,
+    rec: &Value,
     pricing: &Value,
-    account: &str,
-    account_name: &str,
     aliases: &BTreeMap<String, String>,
     no_cost: bool,
-    ts: &str,
     cum: f64,
-    service_id: &str,
-    batch: bool,
 ) -> f64 {
-    if no_cost {
-        return 0.0;
-    }
-    // 账号键序：id 优先，显示名兜底（v1 accounts 段两种键都合法）。
-    // 显示名必须先取记录里的快照：配置里的名字是"当前名"，账号改名或删号后
-    // 就对不上按显示名配的覆盖价，桌面统计会与引擎 /stats 算出不同金额。
-    let mut keys: Vec<String> = Vec::new();
-    if !account.is_empty() {
-        keys.push(account.to_string());
-        let name = if !account_name.is_empty() {
-            account_name
-        } else {
-            aliases.get(account).map(String::as_str).unwrap_or("")
-        };
-        if !name.is_empty() {
-            keys.push(name.to_string());
-        }
-    }
-    // 历史正确性：schedule 判定用记录自身的 timestamp，改价不改写历史口径；
-    // context_tokens = 输入侧 prompt 总量（input+read+write，双端口径一致）；
-    // cumulative = 本账号当月早于本记录的 tokens（free_quota 冲抵）；
-    // batch = 记录写入时的批量价上下文（JSONL 快照字段 batch=true）
-    let mut meta_map = serde_json::Map::new();
-    meta_map.insert("context_tokens".to_string(), json!(input + read + write));
-    if batch {
-        meta_map.insert("batch".to_string(), json!(true));
-    }
-    let ctx = if ts.is_empty() {
-        None
-    } else {
-        Some(serde_json::json!({
-            "timestamp": ts,
-            "meta": meta_map,
-            "cumulative": {"tokens": cum}
-        }))
-    };
-    crate::pricing::resolve_cost(
-        pricing,
-        model,
-        input,
-        read,
-        write,
-        output,
-        &keys,
-        service_id,
-        ctx.as_ref(),
+    let account = rec["account"].as_str().unwrap_or("");
+    let account_name = aliases.get(account).map(String::as_str).unwrap_or("");
+    o2a_stats::replay_cost(
+        rec,
+        &o2a_stats::ReplayCtx {
+            pricing,
+            account,
+            account_name,
+            // 空 = 用记录自带的 service_id（桌面要认历史记录里的合成单元）
+            service_id: "",
+            no_cost,
+            cumulative_tokens: cum.round() as i64,
+        },
     )
 }
 
@@ -456,26 +414,11 @@ fn read_records(
                 }
             }
             //  别名：计价用上游名（记录层携带 upstream_model），展示用对外名
-            let model = rec["model"].as_str().unwrap_or("").to_string();
-            let price_model = rec
-                .get("upstream_model")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&model)
-                .to_string();
             let input = rec["input_tokens"].as_i64().unwrap_or(0);
             let read = rec["cache_read_tokens"].as_i64().unwrap_or(0);
             let write = rec["cache_write_tokens"].as_i64().unwrap_or(0);
             let output = rec["output_tokens"].as_i64().unwrap_or(0);
             let account = rec["account"].as_str().unwrap_or("").to_string();
-            // 记录自带的账号显示名快照：配置里的名字可能已经被改名/删除，
-            // 快照不会变，价目表按显示名配的覆盖价据此命中（与引擎写侧同口径）。
-            let account_name = rec
-                .get("account_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let ts = rec["timestamp"].as_str().unwrap_or("").to_string();
             // 计价口径：记录里的快照优先（账号直达等合成单元不在 services[] 里，
             // 只按服务名判定会把订阅制账号的费用按量重算），缺失时回退旧口径。
             let no_cost = rec
@@ -505,24 +448,9 @@ fn read_records(
             if in_month {
                 *running.entry(account.clone()).or_default() += rec_tokens;
             }
-            let sid = rec.get("service_id").and_then(|v| v.as_str()).unwrap_or("");
-            let batch = rec.get("batch").and_then(|v| v.as_bool()).unwrap_or(false);
-            rec["cost"] = json!(recalc_cost(
-                &price_model,
-                input,
-                read,
-                write,
-                output,
-                pricing,
-                &account,
-                &account_name,
-                aliases,
-                no_cost,
-                &ts,
-                cum,
-                sid,
-                batch,
-            ));
+            // 计价口径（模型取 upstream_model 优先、账号键序、ctx 三字段）都在
+            // o2a-stats::replay 里，这里只传"快照优先、配置兜底"解析出来的差异项。
+            rec["cost"] = json!(recalc_cost(&rec, pricing, aliases, no_cost, cum));
             rec
         })
         .collect()

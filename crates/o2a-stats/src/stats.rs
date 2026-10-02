@@ -1019,78 +1019,30 @@ impl CacheStats {
             .get("no_cost")
             .and_then(|v| v.as_bool())
             .unwrap_or(self.cfg.no_cost);
-        if no_cost {
-            return 0.0;
-        }
-        let model = rec
-            .get("upstream_model")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .or_else(|| rec.get("model").and_then(|v| v.as_str()))
-            .unwrap_or("");
+        // 账号：实例配了就用它，否则用记录自带的历史账号
         let account = if self.cfg.account.is_empty() {
             rec.get("account").and_then(|v| v.as_str()).unwrap_or("")
         } else {
-            &self.cfg.account
+            self.cfg.account.as_str()
         };
-        let get = |k: &str| rec.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
-        let usage = Usage {
-            input_tokens: get("input_tokens"),
-            cache_read_input_tokens: get("cache_read_tokens"),
-            cache_creation_input_tokens: get("cache_write_tokens"),
-            output_tokens: get("output_tokens"),
+        // 显示名兜底只在"记录就是本实例账号"时给出（query::instance 建的实例不带名字，
+        // 记录里的快照优先，历史记录照样准）；其余情况留空，交给记录快照。
+        let account_name = if account == self.cfg.account {
+            self.cfg.account_name.as_str()
+        } else {
+            ""
         };
-        let ts = rec.get("timestamp").and_then(|v| v.as_str()).unwrap_or("");
-        let batch = rec.get("batch").and_then(|v| v.as_bool()).unwrap_or(false);
-        // 与 self.calc_cost 相同的 ctx，但 account 可能来自历史记录
         let pricing = self.load_pricing();
-        if pricing.as_object().map(|o| o.is_empty()).unwrap_or(true) {
-            return 0.0;
-        }
-        let mut keys: Vec<String> = Vec::new();
-        if !account.is_empty() {
-            keys.push(account.to_string());
-            // 价目表的 `accounts` 段可以用账号 id 或**显示名**做键，读取重放必须两个都带：
-            // 记录里有显示名快照就直接用（历史记录也准），否则退回实例配置里的名字
-            // （`query::instance` 建的实例不带名字，所以不能只靠它）。
-            let rec_name = rec
-                .get("account_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if !rec_name.is_empty() {
-                keys.push(rec_name.to_string());
-            } else if account == self.cfg.account && !self.cfg.account_name.is_empty() {
-                keys.push(self.cfg.account_name.clone());
-            }
-        }
-        let mut meta = Map::new();
-        meta.insert(
-            "context_tokens".into(),
-            json!(
-                usage.input_tokens
-                    + usage.cache_read_input_tokens
-                    + usage.cache_creation_input_tokens
-            ),
-        );
-        if batch {
-            meta.insert("batch".into(), json!(true));
-        }
-        let mut ctx = Map::new();
-        if !ts.is_empty() {
-            ctx.insert("timestamp".into(), json!(ts));
-        }
-        ctx.insert("meta".into(), Value::Object(meta));
-        ctx.insert("cumulative".into(), json!({ "tokens": cumulative }));
-        resolve_cost(
-            &pricing,
-            model,
-            usage.input_tokens,
-            usage.cache_read_input_tokens,
-            usage.cache_creation_input_tokens,
-            usage.output_tokens,
-            &keys,
-            &self.cfg.service_id,
-            Some(&Value::Object(ctx)),
+        crate::replay::replay_cost(
+            rec,
+            &crate::replay::ReplayCtx {
+                pricing: &pricing,
+                account,
+                account_name,
+                service_id: &self.cfg.service_id,
+                no_cost,
+                cumulative_tokens: cumulative,
+            },
         )
     }
 

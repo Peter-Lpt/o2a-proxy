@@ -5,9 +5,11 @@
 pub mod pyround;
 pub mod query;
 pub mod registry;
+pub mod replay;
 pub mod stats;
 
 pub use pyround::{py_round, thousands};
 pub use query::{get_account_summary, ServiceSummaryRef, StatsEnv};
 pub use registry::{is_cache_stats_enabled, StatsRegistry};
+pub use replay::{replay_cost, ReplayCtx};
 pub use stats::{CacheStats, CacheStatsConfig, ConsistencyReport, Usage};
