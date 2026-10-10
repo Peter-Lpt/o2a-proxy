@@ -382,43 +382,54 @@ main::-webkit-scrollbar-thumb { background: var(--scrollbar); border-radius: 3px
   box-shadow: 0 1px 0 rgba(255, 255, 255, 0.03) inset;
 }
 
-/* ---------- KPI 汇总卡：请求/错误/Token/命中率/费用 ---------- */
-.kpi-grid {
-  display: grid;
-  grid-template-columns: repeat(5, 1fr);
-  gap: 7px;
-  margin-bottom: 10px;
+/* ---------- 今日·Token 总览 hero 卡：大数 + 四段堆叠条 + 图例，明细全内联 ---------- */
+.hero { display: flex; flex-direction: column; gap: 6px; }
+.hero-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.hero-title { font-weight: 700; font-size: 12.5px; flex: none; }
+.hero-chips { display: flex; gap: 5px; flex-wrap: wrap; justify-content: flex-end; min-width: 0; }
+.hero-chip {
+  font-size: 10px; color: var(--muted);
+  background: var(--bg3); border: 1px solid var(--border-soft);
+  border-radius: 999px; padding: 2px 8px; white-space: nowrap;
 }
-/* 订阅制服务（无价格）时隐藏费用卡，KPI 由 5 列变 4 列 */
-.kpi-grid.no-fee {
-  grid-template-columns: repeat(4, 1fr);
+.hero-chip b { color: var(--text); font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-weight: 600; }
+.hero-chip b.mid { color: var(--amber); }
+.hero-chip b.cost { color: var(--amber); }
+.hero-main { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.hero-total, .hero-hit { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 4px; min-width: 0; }
+.hero-hit { justify-content: flex-end; flex: none; text-align: right; }
+.hero-num {
+  font-size: 26px; font-weight: 700; line-height: 1.15;
+  font-family: var(--font-mono); font-variant-numeric: tabular-nums;
 }
-.kpi {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-  background: var(--bg2);
-  border: 1px solid var(--border-soft);
-  border-radius: var(--radius);
-  padding: 9px 10px 8px;
+.hero-hit .hero-num { font-size: 19px; }
+.hero-num.good { color: var(--green); }
+.hero-num.mid { color: var(--amber); }
+.hero-num.bad { color: var(--muted-2); }
+.hero-unit { font-size: 11px; color: var(--muted); }
+.hero-scope { flex-basis: 100%; font-size: 9.5px; color: var(--muted-2); white-space: nowrap; }
+/* 四段堆叠条：命中(绿)/未命中(琥珀)/缓存写(青)/输出(蓝)，与图例、明细行颜色一一对应 */
+.tbar { display: flex; gap: 2px; height: 8px; }
+.tbar .tseg { border-radius: 4px; min-width: 4px; transition: width 0.3s ease; }
+.seg-read { background: var(--green); }
+.seg-miss { background: var(--amber); }
+.seg-write { background: var(--cyan); }
+.seg-out { background: var(--blue); }
+.hero-legend { display: grid; grid-template-columns: 1fr 1fr; gap: 3px 12px; }
+.hl { display: inline-flex; align-items: center; gap: 4px; font-size: 10.5px; color: var(--muted); min-width: 0; }
+.hl .dotc { width: 7px; height: 7px; border-radius: 2px; flex: none; }
+.hl b { color: var(--text); font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-weight: 600; }
+.hl em {
+  font-style: normal; color: var(--muted-2); font-size: 9.5px; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; min-width: 0;
 }
-.kpi-l { font-size: 10px; color: var(--muted); }
-.kpi-v {
-  font-size: 16px; font-weight: 700;
-  font-family: var(--font-mono);
+.hero-foot {
+  display: flex; gap: 4px 10px; align-items: baseline; flex-wrap: wrap;
+  padding-top: 6px; border-top: 1px dashed var(--border-soft);
+  font-size: 10px; color: var(--muted-2);
   font-variant-numeric: tabular-nums;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.kpi-v.good { color: var(--green); }
-.kpi-v.mid { color: var(--amber); }
-.kpi-v.cost { color: var(--amber); }
-.kpi-s {
-  font-size: 9.5px; color: var(--muted-2);
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
+.hero-foot-note { color: var(--muted-2); opacity: 0.8; }
 
 /* ---------- 性能条：平均耗时 / 首字 / 输出速度 ---------- */
 .perf-row {
@@ -551,6 +562,19 @@ main::-webkit-scrollbar-thumb { background: var(--scrollbar); border-radius: 3px
 .ms-row .n { color: var(--muted); font-variant-numeric: tabular-nums; font-family: var(--font-mono); font-size: 10.5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ms-row .n.meta-sm { color: var(--muted-2); }
 .ms-row .c { color: var(--amber); min-width: 0; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; font-family: var(--font-mono); font-size: 10.5px; }
+/* 明细分解行：读/未中/写/出 内联直读（颜色与 hero 堆叠条一致），右侧 命中 + 平均耗时 */
+.ms-sub {
+  display: flex; gap: 8px; align-items: baseline; white-space: nowrap;
+  margin: -3px 0 0; font-size: 10px; font-family: var(--font-mono); font-variant-numeric: tabular-nums;
+}
+.ms-sub .seg-note { color: var(--muted-2); font-size: 9.5px; white-space: nowrap; }
+.ms-sub .seg-txt.out + .seg-note { margin-left: auto; }
+/* 四类 token 内联小字：全局复用（ms-sub / live feed 两行式） */
+.seg-txt { font-weight: 600; white-space: nowrap; }
+.seg-txt.read { color: var(--green); }
+.seg-txt.miss { color: var(--amber); }
+.seg-txt.write { color: var(--cyan); }
+.seg-txt.out { color: var(--blue); }
 .model-stats-total { font-size: 11px; color: var(--muted); font-family: var(--font-mono); }
 .empty-tip {
   padding: 14px 0; text-align: center; color: var(--muted-2); font-size: 11.5px;
@@ -576,35 +600,41 @@ main::-webkit-scrollbar-thumb { background: var(--scrollbar); border-radius: 3px
   margin-top: 7px; font-size: 10.5px; color: var(--muted);
   display: flex; flex-direction: column; gap: 1px;
   font-family: var(--font-mono);
-  max-height: 120px; overflow-y: auto;
+  max-height: 152px; overflow-y: auto; /* 两行式后行高翻倍，放宽可视高度保持约 4 条 */
 }
 .live-feed::-webkit-scrollbar { width: 5px; }
 .live-feed::-webkit-scrollbar-thumb { background: var(--scrollbar); border-radius: 3px; }
 .live-feed::-webkit-scrollbar-track { background: transparent; }
-.lf-row {
-  display: flex; gap: 8px; white-space: nowrap;
-  padding: 1.5px 0; animation: feed-in 0.25s ease-out;
-  flex: none;
+.lf-item {
+  padding: 3px 0; animation: feed-in 0.25s ease-out; flex: none;
+  border-bottom: 1px dashed var(--border-soft);
 }
+.lf-item:last-child { border-bottom: none; }
 @keyframes feed-in {
   from { opacity: 0; transform: translateY(3px); }
   to { opacity: 1; transform: translateY(0); }
 }
-.lf-row .t { color: var(--muted-2); }
-.lf-row .svc { color: var(--green); font-size: 9.5px; }
-.lf-row .k { flex: 1; overflow: hidden; text-overflow: ellipsis; }
-.lf-row .meta { color: var(--muted-2); font-size: 9.5px; flex: none; white-space: nowrap; }
-.lf-row .err-lbl {
-  flex: 1; overflow: hidden; text-overflow: ellipsis;
+/* 两行式：上行 时间·服务·命中率，下行 读/未中/写/出 + 总/耗时/首字/速度 */
+.lf-l1, .lf-l2 { display: flex; gap: 8px; align-items: baseline; white-space: nowrap; }
+.lf-l2 { margin-top: 1px; }
+.lf-l1 .t { color: var(--muted-2); }
+.lf-l1 .svc { color: var(--green); font-size: 9.5px; }
+.lf-l1 .err-lbl {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
   color: var(--red); display: inline-flex; align-items: center; gap: 3px;
 }
-.lf-row.err { color: var(--red); }
-.lf-row.err .t { color: var(--red); }
-.lf-row.err svg { flex: none; }
-.lf-row .h { font-weight: 600; }
-.lf-row .h.good { color: var(--green); }
-.lf-row .h.mid { color: var(--amber); }
-.lf-row .h.bad { color: var(--muted-2); }
+.lf-l1 .h { margin-left: auto; font-weight: 600; flex: none; }
+.lf-item.err { color: var(--red); }
+.lf-item.err .t { color: var(--red); }
+.lf-item.err svg { flex: none; }
+.lf-l1 .h.good { color: var(--green); }
+.lf-l1 .h.mid { color: var(--amber); }
+.lf-l1 .h.bad { color: var(--muted-2); }
+.lf-l2 .seg-txt { font-size: 10px; }
+.lf-m {
+  margin-left: auto; flex: none; color: var(--muted-2);
+  font-size: 9.5px; white-space: nowrap; font-variant-numeric: tabular-nums;
+}
 
 /* ---------- 配置页 ---------- */
 .fc-h { font-weight: 700; font-size: 12.5px; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: baseline; }
@@ -739,8 +769,10 @@ form input[type="checkbox"], .acc-edit input[type="checkbox"] { accent-color: va
   .svc-bar { padding-bottom: 6px; }
   .bar { margin-bottom: 6px; padding: 6px 12px; }
   .card { padding: 8px 12px; margin-bottom: 8px; }
-  .kpi-grid { gap: 6px; margin-bottom: 8px; }
-  .kpi { padding: 7px 9px 6px; }
+  .hero { gap: 4px; }
+  .hero-num { font-size: 22px; }
+  .hero-hit .hero-num { font-size: 17px; }
+  .tbar { height: 6px; }
   .chart-head { margin: 0 0 7px; }
   .live-feed { max-height: 76px; }
   .foot { padding: 6px 14px 8px; }
@@ -753,7 +785,7 @@ form input[type="checkbox"], .acc-edit input[type="checkbox"] { accent-color: va
     column-gap: 10px;
     align-items: start;
   }
-  .stats-panel > .kpi-grid,
+  .stats-panel > .hero,
   .stats-panel > .perf-row,
   .stats-panel > .guide-card,
   .stats-panel > .chart-head,

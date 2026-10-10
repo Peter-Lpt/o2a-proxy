@@ -14,36 +14,61 @@
       <button class="x" title="关闭悬浮看板" data-tauri-drag-region="false" @click="closeFloat"><Icon name="x" :size="12" /></button>
     </div>
 
-    <div class="stats">
-      <div class="num" :title="numReqTitle">
-        <b>{{ fmtNum(min1.requests) }}</b><span>近5min 请求</span>
+    <!-- 今日总览 hero：与主面板同一视觉语言（大数 + 四段堆叠条 + 命中/未中/写/出图例），
+         近5min 降为一行小字锚点 -->
+    <div class="hero">
+      <div class="hero-main">
+        <div class="hero-total">
+          <b class="hero-num">{{ fmtNum(today.total) }}</b>
+          <span class="hero-unit">tok</span>
+          <span class="hero-cap">今日总消耗</span>
+        </div>
+        <div class="hero-hit">
+          <b class="hero-num" :class="todayHitCls">{{ fmtPct(today.hitRate) }}</b>
+          <span class="hero-cap">命中</span>
+        </div>
       </div>
-      <div class="num" :title="numTokTitle">
-        <b>{{ fmtNum(min1.tokens) }}</b><span>近5min Token</span>
+      <div class="tbar">
+        <i
+          v-for="s in today.segs"
+          :key="s.cls"
+          v-show="s.share > 0"
+          class="tseg"
+          :class="s.cls"
+          :style="{ width: s.sharePct }"
+          :title="`${s.label} ${fmtNum(s.v)}（${s.sharePct}）`"
+        ></i>
       </div>
-      <div class="num" :title="numHitTitle">
-        <b :class="hitCls">{{ now1min.length ? fmtPct(min1.hitRate) : "—" }}</b><span>近5min 命中</span>
+      <div class="hero-legend">
+        <span v-for="s in today.segs" :key="s.cls" class="hl">
+          <i class="dotc" :class="s.cls"></i>{{ s.label }} <b>{{ fmtNum(s.v) }}</b>
+        </span>
       </div>
-    </div>
-
-    <div class="spark-box">
-      <Spark :points="spark" :height="36" class="spark-canvas" />
-      <div class="spark-meta">
-        <span class="sm">{{ sparkRange[0] }}</span>
-        <span class="sm-lbl">缓存命中 · {{ spark.length }} 次</span>
-        <span class="sm">{{ sparkRange[1] }}</span>
+      <div class="mini-line">
+        近5min {{ fmtNum(min1.requests) }} 请求 · 命中 {{ now1min.length ? fmtPct(min1.hitRate) : "—" }} · 输出 {{ fmtNum(min1.tokens) }}
       </div>
     </div>
 
     <div class="feed-wrap" data-tauri-drag-region="false">
       <div class="feed">
         <div v-if="!liveFeed.length" class="empty">等待请求…</div>
-        <div v-for="(r, i) in liveFeed" :key="r.key" class="row" :class="{ flash: i === 0, err: r.isErr }">
-          <span class="t">{{ r.time }}</span>
-          <span v-if="r.label" class="svc">{{ r.label }}</span>
-          <span v-if="r.isErr" class="err-lbl" :title="r.err">{{ r.err }}</span>
-          <span v-else class="k">↑{{ fmtNum(r.total) }} · 读{{ fmtNum(r.cacheRead) }} · ↓{{ fmtNum(r.output) }}<span v-if="r.speed > 0" class="spd" :title="'输出 ' + r.speed + ' tok/s'">·{{ fmtSpeed(r.speed) }}</span></span>
-          <span class="h" :class="r.hitCls">{{ r.hitPct }}%</span>
+        <div v-for="(r, i) in liveFeed" :key="r.key" class="item" :class="{ flash: i === 0, err: r.isErr }">
+          <div class="l1">
+            <span class="t">{{ r.time }}</span>
+            <span v-if="r.label" class="svc">{{ r.label }}</span>
+            <span v-if="r.isErr" class="err-lbl" :title="r.err">{{ r.err }}</span>
+            <span v-else class="h" :class="r.hitCls">{{ r.hitPct }}% 命中</span>
+          </div>
+          <div v-if="!r.isErr" class="l2">
+            <span class="seg-txt read">读{{ fmtNum(r.cacheRead) }}</span>
+            <span class="seg-txt miss">未中{{ fmtNum(r.miss) }}</span>
+            <span v-if="r.cacheWrite > 0" class="seg-txt write">写{{ fmtNum(r.cacheWrite) }}</span>
+            <span class="seg-txt out">出{{ fmtNum(r.output) }}</span>
+            <span class="m">
+              <template v-if="r.duration > 0">{{ fmtDur(r.duration) }}</template>
+              <template v-if="r.speed > 0"> · {{ fmtSpeed(r.speed) }}</template>
+            </span>
+          </div>
         </div>
       </div>
     </div>
@@ -57,7 +82,6 @@ import { api, fmtNum, fmtPct } from "./api";
 import { hitTier, todayLiveRecords } from "./format";
 import Icon from "./components/Icon.vue";
 import SelectBox from "./components/SelectBox.vue";
-import Spark from "./components/Spark.vue";
 import { entryDisplayName, entryServiceId } from "./stores/services";
 import { applyTheme, getTheme, watchSystemTheme, type Theme } from "./theme";
 
@@ -232,40 +256,37 @@ const min1 = computed(() => {
   };
 });
 
-// 数字 hover 明细（近 5 分钟窗口分解）
-const numBreakdown = computed(() => {
-  const list = now1min.value;
-  let input = 0, read = 0, write = 0, output = 0;
-  list.forEach((r: any) => {
-    input += Number(r.input_tokens || 0);
-    read += Number(r.cache_read_tokens || 0);
-    write += Number(r.cache_write_tokens || 0);
-    output += Number(r.output_tokens || 0);
-  });
-  return { input, read, write, output };
+// 今日总览（与主面板 hero 同一口径：总消耗 = 未命中 + 命中 + 缓存写 + 输出）。
+// 数据来自 getStats(service,"today") 轮询；服务作用域与 getLive 一致。
+const statsToday = ref<any>(null);
+const today = computed(() => {
+  const a = statsToday.value || {};
+  const input = Number(a.input || 0);
+  const read = Number(a.read || 0);
+  const write = Number(a.write || 0);
+  const output = Number(a.output || 0);
+  const total = input + read + write + output;
+  const mk = (cls: string, label: string, v: number) => {
+    const share = total > 0 ? (v / total) * 100 : 0;
+    return { cls, label, v, share, sharePct: share.toFixed(1) + "%" };
+  };
+  return {
+    total,
+    hitRate: a.hitRate != null ? Number(a.hitRate) : 0,
+    segs: [
+      mk("seg-read", "命中", read),
+      mk("seg-miss", "未中", input),
+      mk("seg-write", "写", write),
+      mk("seg-out", "出", output),
+    ],
+  };
 });
-const numReqTitle = computed(() => `近5min 请求：${min1.value.requests} 次`);
-const numTokTitle = computed(
-  () =>
-    `近5min Token（${numBreakdown.value.output} 输出）\n输入 ${numBreakdown.value.input} · 缓存读 ${numBreakdown.value.read} · 缓存写 ${numBreakdown.value.write}`
-);
-const numHitTitle = computed(() =>
-  now1min.value.length
-    ? `近5min 命中率：${fmtPct(min1.value.hitRate)}（缓存读 ${numBreakdown.value.read} / 输入+读 ${numBreakdown.value.read + numBreakdown.value.input}）`
-    : "近5min 暂无请求"
-);
+const todayHitCls = computed(() => (statsToday.value ? hitTier(today.value.hitRate, false) : "bad"));
 
-const hitCls = computed(() => hitTier(min1.value.hitRate, false));
-
-// getLive 返回最新在前；先按当天过滤 + 时间倒序，再取最近 40 条反转为时间正序（旧→新，最新在右）
-const pending = computed(() => todayLiveRecords(records.value, 40).reverse());
-const spark = computed(() => pending.value.map((r: any) => Number(r.cache_hit_rate || 0)));
-const sparkRange = computed(() => {
-  if (!pending.value.length) return ["", ""];
-  const first = String(pending.value[0].timestamp || "").slice(11, 16);
-  const last = String(pending.value[pending.value.length - 1].timestamp || "").slice(11, 16);
-  return [first, last];
-});
+function fmtDur(ms: number): string {
+  if (!ms || ms <= 0) return "";
+  return ms >= 10000 ? (ms / 1000).toFixed(0) + "s" : (ms / 1000).toFixed(1) + "s";
+}
 
 // 严格按当天 + 完整时间戳倒序（最新在前）：跨天残留的旧记录不展示，
 // 时间列因此恒为 HH:mm:ss，不会被误读成当天时刻。
@@ -280,18 +301,15 @@ const liveFeed = computed(() =>
       key: `${ts}_${r.service}_${r.input_tokens}_${r.cache_read_tokens}_${r.cache_write_tokens}_${r.output_tokens}_${r.duration_ms}_${r.error || ""}`,
       time: ts.slice(11, 19),
       label: labelIsAccount.value ? acctName(r.account) || r.service || "" : r.service || "",
-      total:
-        Number(r.input_tokens || 0) +
-        Number(r.cache_read_tokens || 0) +
-        Number(r.cache_write_tokens || 0),
       cacheRead: Number(r.cache_read_tokens || 0),
+      miss: Number(r.input_tokens || 0),
+      cacheWrite: Number(r.cache_write_tokens || 0),
       output: Number(r.output_tokens || 0),
       hitPct: (rate * 100).toFixed(0),
       hitCls: hitTier(rate, true),
       isErr,
       err: isErr ? String(r.error || r.status || "error") : "",
       duration: Number(r.duration_ms || 0),
-      firstToken: Number(r.first_token_ms || 0),
       speed: Number(r.output_tokens_per_sec || 0),
     };
   })
@@ -300,6 +318,17 @@ const liveFeed = computed(() =>
 async function refresh() {
   try {
     status.value = await api.getStatus();
+    // 今日总览与实时列表同一服务作用域：全部=空串，聚合=入口 id，单服务=显示名
+    const scope = !floatService.value
+      ? ""
+      : floatService.value === ENTRY_NAME.value
+        ? entryServiceId.value
+        : floatService.value;
+    try {
+      statsToday.value = (await api.getStats(scope, "today"))?.today || null;
+    } catch (_) {
+      statsToday.value = null;
+    }
     if (floatService.value === ENTRY_NAME.value) {
       // 聚合视图：经入口的流量就记在入口服务名下（service=聚合 / service_id=svc-entry），
       // 所以按入口服务 id 取数即可；过滤由后端在「截断最近 80 条之前」完成 ——
@@ -473,17 +502,30 @@ onUnmounted(() => {
   background: transparent; color: var(--muted); cursor: pointer; font-size: 11px; line-height: 1;
 }
 .x:hover { background: var(--bg3); color: var(--text); }
-.stats { display: grid; grid-template-columns: repeat(3, 1fr); padding: 2px 10px 4px; gap: 4px; font-variant-numeric: tabular-nums; flex: none; }
-.num b { display: block; font-size: 15px; font-weight: 700; font-family: var(--font-mono, ui-monospace, Consolas, monospace); }
-.num b.good { color: var(--green); }
-.num b.mid { color: var(--amber); }
-.num span { font-size: 10px; color: var(--muted); }
-.spark-box { flex: none; padding: 0 10px 2px; }
-/* 悬浮窗里没有外层宽度约束（主面板用 .live-spark 的 width:100%），
-   必须给 canvas 固定 CSS 尺寸；否则画布会按 dpr 逐次放大，在高分屏下撑爆布局 */
-.spark-canvas { display: block; width: 100%; height: 36px; }
-.spark-meta { display: flex; justify-content: space-between; align-items: center; font-size: 9.5px; color: var(--muted-2); font-variant-numeric: tabular-nums; margin-top: 1px; }
-.sm-lbl { color: var(--muted); }
+/* 今日总览 hero（与主面板同一视觉语言） */
+.hero { flex: none; padding: 2px 10px 6px; font-variant-numeric: tabular-nums; }
+.hero-main { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.hero-num {
+  font-size: 21px; font-weight: 700; line-height: 1.15;
+  font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+}
+.hero-num.good { color: var(--green); }
+.hero-num.mid { color: var(--amber); }
+.hero-num.bad { color: var(--muted-2); }
+.hero-unit { font-size: 10px; color: var(--muted); margin-left: 3px; }
+.hero-cap { font-size: 9.5px; color: var(--muted-2); margin-left: 5px; }
+.hero-hit { text-align: right; flex: none; }
+.tbar { display: flex; gap: 2px; height: 7px; margin: 5px 0 4px; }
+.tbar .tseg { border-radius: 3px; min-width: 3px; }
+.seg-read { background: var(--green); }
+.seg-miss { background: var(--amber); }
+.seg-write { background: var(--cyan); }
+.seg-out { background: var(--blue); }
+.hero-legend { display: flex; flex-wrap: wrap; gap: 2px 10px; font-size: 9.5px; color: var(--muted); }
+.hero-legend .hl { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
+.hero-legend .hl b { color: var(--text); font-weight: 600; }
+.dotc { width: 6px; height: 6px; border-radius: 2px; flex: none; }
+.mini-line { margin-top: 4px; font-size: 9.5px; color: var(--muted-2); }
 .feed-wrap {
   flex: 1 1 auto; min-height: 46px;
   overflow: hidden;
@@ -495,20 +537,31 @@ onUnmounted(() => {
   overflow-x: hidden;
   padding: 3px 10px 6px; font-size: 10.5px; font-variant-numeric: tabular-nums;
 }
-.row { display: flex; gap: 6px; padding: 2px 0; white-space: nowrap; align-items: baseline; }
-.row.flash { animation: flash 1.2s ease-out; }
+/* 两行式明细：上行 时间·服务·命中率，下行 读/未中/写/出 + 耗时速度，不再截断 */
+.item { padding: 2.5px 0; animation: feed-in 0.25s ease-out; }
+.item.flash { animation: flash 1.2s ease-out, feed-in 0.25s ease-out; }
 @keyframes flash { 0% { background: rgba(45,127,249,.14); } 100% { background: transparent; } }
+@keyframes feed-in {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.l1 { display: flex; gap: 6px; align-items: baseline; white-space: nowrap; }
+.l2 { display: flex; gap: 7px; align-items: baseline; white-space: nowrap; margin-top: 1px; }
 .t { color: var(--muted); flex: none; }
 .svc { color: var(--muted); flex: none; font-size: 10px; }
-.k { flex: 1; overflow: hidden; text-overflow: ellipsis; }
-.k .spd { color: var(--muted-2); font-size: 9.5px; }
+.seg-txt { font-weight: 600; }
+.seg-txt.read { color: var(--green); }
+.seg-txt.miss { color: var(--amber); }
+.seg-txt.write { color: var(--cyan); }
+.seg-txt.out { color: var(--blue); }
+.l2 .m { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: right; color: var(--muted-2); font-size: 9.5px; font-weight: 400; }
 .err-lbl {
   flex: 1; overflow: hidden; text-overflow: ellipsis; color: var(--red);
 }
-.row.err .t { color: var(--red); }
-.row.err .svc { color: var(--red); }
-.row.err .h { color: var(--red); }
-.h { flex: none; font-weight: 700; min-width: 36px; text-align: right; }
+.item.err .t { color: var(--red); }
+.item.err .svc { color: var(--red); }
+.item.err .h { color: var(--red); }
+.h { flex: none; font-weight: 700; margin-left: auto; }
 .h.good { color: var(--green); }
 .h.mid { color: var(--amber); }
 .h.bad { color: var(--muted-2); }

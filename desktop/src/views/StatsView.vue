@@ -17,44 +17,63 @@
         </div>
 
         <!--  骨架屏：首次统计加载未就绪时占位，避免 5s 轮询闪白 -->
-        <div v-if="statsLoading && !stats.updatedAt" class="kpi-grid" aria-hidden="true">
-          <div v-for="i in 5" :key="i" class="kpi skel">
-            <span class="skel-line"></span><b class="skel-bar"></b><span class="skel-line short"></span>
-          </div>
+        <div v-if="statsLoading && !stats.updatedAt" class="card hero skel" aria-hidden="true">
+          <span class="skel-line"></span><b class="skel-bar"></b><span class="skel-line short"></span>
+          <span class="skel-bar wide"></span>
         </div>
         <div v-if="statsLoading && !stats.updatedAt" class="card chart-box skel" aria-hidden="true">
           <span class="skel-bar wide"></span>
         </div>
 
-        <!-- KPI 汇总：默认当前小时/今日/本月锚点；历史/自定义区间时切换到所选区间 -->
-        <div v-if="!statsLoading || stats.updatedAt" class="kpi-grid" :class="{ 'no-fee': !showCost, historical: isHistoricalRange }">
-          <div class="kpi">
-            <span class="kpi-l">请求数</span>
-            <b class="kpi-v" :title="`请求 ${fmtNum(kpiMain.requests)} 次（今日/区间）`">{{ fmtNum(kpiMain.requests) }}</b>
-            <span class="kpi-s" :title="kpiSub.requests">{{ kpiSub.requests }}</span>
+        <!-- 今日·Token 总览 hero 卡：总消耗大数 + 命中/未命中/缓存写/输出 四段堆叠条，
+             明细全部内联（原五张 KPI 的 hover 明细归零）。
+             历史/自定义区间时口径跟随所选区间（rangeAgg），标题同步 rangeLabel。 -->
+        <div v-if="!statsLoading || stats.updatedAt" class="card hero">
+          <div class="hero-head">
+            <span class="hero-title">{{ heroTitle }} · Token 总览</span>
+            <span class="hero-chips">
+              <span class="hero-chip" :title="`请求 ${fmtNum(kpiMain.requests)} 次（${heroTitle}）`">请求 <b>{{ fmtNum(kpiMain.requests) }}</b></span>
+              <span class="hero-chip" :title="`错误 ${fmtNum(kpiMain.errors)} 次（${heroTitle}）`">错误 <b :class="errCls(kpiMain.errors)">{{ fmtNum(kpiMain.errors) }}</b></span>
+              <span
+                v-if="showCost"
+                class="hero-chip"
+                title="费用按当前 pricing.json 重算（记录里的 cost 是写入当时的快照）"
+              >费用 <b class="cost">¥{{ fmtCost(kpiMain.cost) }}</b></span>
+            </span>
           </div>
-          <div class="kpi">
-            <span class="kpi-l">错误</span>
-            <b class="kpi-v" :class="errCls(kpiMain.errors)" :title="`错误 ${fmtNum(kpiMain.errors)} 次（今日/区间）`">{{ fmtNum(kpiMain.errors) }}</b>
-            <span class="kpi-s" :title="kpiSub.errors">{{ kpiSub.errors }}</span>
+          <div class="hero-main">
+            <div class="hero-total">
+              <b class="hero-num">{{ fmtNum(hero.total) }}</b>
+              <span class="hero-unit">tok</span>
+              <span class="hero-scope">总消耗 = 命中 + 未命中 + 缓存写 + 输出</span>
+            </div>
+            <div class="hero-hit">
+              <b class="hero-num" :class="hitClass(kpiMain.hitRate)">{{ fmtPct(kpiMain.hitRate) }}</b>
+              <span class="hero-scope">命中率（读 / 输入+读）</span>
+            </div>
           </div>
-          <div class="kpi">
-            <span class="kpi-l">Token</span>
-            <b class="kpi-v" :title="`Token ${fmtNum(kpiMain.tokens)}（输入+缓存读+输出）`">{{ fmtNum(kpiMain.tokens) }}</b>
-            <span class="kpi-s" :title="kpiSub.tokens">{{ kpiSub.tokens }}</span>
+          <div class="tbar">
+            <i
+              v-for="s in hero.segs"
+              :key="s.cls"
+              v-show="s.share > 0"
+              class="tseg"
+              :class="s.cls"
+              :style="{ width: s.sharePct }"
+              :title="`${s.label} ${fmtNum(s.v)}（${s.sharePct}）`"
+            ></i>
           </div>
-          <div class="kpi">
-            <span class="kpi-l">命中率</span>
-            <b class="kpi-v" :class="hitClass(kpiMain.hitRate)" :title="`命中率 ${fmtPct(kpiMain.hitRate)}（缓存读 / 输入+读）`">{{ fmtPct(kpiMain.hitRate) }}</b>
-            <span class="kpi-s" :title="kpiSub.hitRate">{{ kpiSub.hitRate }}</span>
+          <div class="hero-legend">
+            <span v-for="s in hero.segs" :key="s.cls" class="hl">
+              <i class="dotc" :class="s.cls"></i>{{ s.label }}
+              <b>{{ fmtNum(s.v) }}</b>
+              <em>{{ s.sharePct }}{{ s.note ? " " + s.note : "" }}</em>
+            </span>
           </div>
-          <div v-if="showCost" class="kpi">
-            <span class="kpi-l">费用</span>
-            <b
-              class="kpi-v cost"
-              :title="`费用 ¥${fmtCost(kpiMain.cost)}；按当前 pricing.json 重算（记录里的 cost 是写入当时的快照）`"
-            >¥{{ fmtCost(kpiMain.cost) }}</b>
-            <span class="kpi-s" :title="kpiSub.cost">{{ kpiSub.cost }}</span>
+          <div class="hero-foot">
+            本小时 {{ fmtNum(totalOf(stats.current)) }} · 本月 {{ fmtNum(totalOf(stats.month)) }} ·
+            覆盖率 {{ fmtPct(hero.coverage) }}
+            <span class="hero-foot-note">覆盖率 = 读 /（读 + 输入 + 写）</span>
           </div>
         </div>
 
@@ -174,11 +193,20 @@
             >总费用 ¥{{ fmtCost(modelStats.reduce((a, m) => a + (m.cost || 0), 0)) }}</span>
           </div>
           <div class="model-stats-list">
-            <div v-for="m in modelStats" :key="m.model" class="ms-row">
-              <span class="m" :title="m.model">{{ m.model }}</span>
-              <span class="n" :title="`${fmtNum(m.requests)} 次请求`">{{ fmtNum(m.requests) }} 次</span>
-              <span class="n" :title="`${fmtNum(m.input + m.read + m.output)} tok（输入+缓存读+输出）`">{{ fmtNum(m.input + m.read + m.output) }} tok</span>
-              <span v-if="showCost" class="c" :title="`费用 ¥${fmtCost(m.cost)}`">¥{{ fmtCost(m.cost) }}</span>
+            <div v-for="m in modelStats" :key="m.model" class="ms-item">
+              <div class="ms-row">
+                <span class="m" :title="m.model">{{ m.model }}</span>
+                <span class="n" :title="`${fmtNum(m.requests)} 次请求`">{{ fmtNum(m.requests) }} 次</span>
+                <span class="n" :title="`总消耗 ${fmtNum(m.input + m.read + m.write + m.output)} tok（未命中+命中+缓存写+输出）`">{{ fmtNum(m.input + m.read + m.write + m.output) }} tok</span>
+                <span v-if="showCost" class="c" :title="`费用 ¥${fmtCost(m.cost)}`">¥{{ fmtCost(m.cost) }}</span>
+              </div>
+              <div class="ms-sub">
+                <span class="seg-txt read">读{{ fmtNum(m.read) }}</span>
+                <span class="seg-txt miss">未中{{ fmtNum(m.input) }}</span>
+                <span v-if="m.write > 0" class="seg-txt write">写{{ fmtNum(m.write) }}</span>
+                <span class="seg-txt out">出{{ fmtNum(m.output) }}</span>
+                <span class="seg-note">命中 {{ fmtPct(m.hitRate) }}</span>
+              </div>
             </div>
           </div>
         </div>
@@ -199,30 +227,46 @@
           <div class="model-stats-list">
             <!-- 聚合视图：聚合单位是账号，同一入口下的账号各一行 -->
             <template v-if="accountMode">
-              <div v-for="a in accountStats" :key="a.account" class="ms-row">
-                <span class="m svc" :title="a.accountName">{{ a.accountName }}</span>
-                <span class="n" :title="`${fmtNum(a.requests)} 次请求`">{{ fmtNum(a.requests) }} 次</span>
-                <span class="n" :title="`错误 ${fmtNum(a.errors)} 次`">{{ fmtNum(a.errors) }} 错</span>
-                <span class="n" :title="`${fmtNum(a.input + a.read + a.output)} tok（输入+缓存读+输出）`">{{ fmtNum(a.input + a.read + a.output) }} tok</span>
-                <span class="n meta-sm" :title="`命中率 ${fmtPct(a.hitRate)}`">命中 {{ fmtPct(a.hitRate) }}</span>
-                <span v-if="a.avgDurationMs" class="n meta-sm" :title="`平均耗时 ${fmtMs(a.avgDurationMs)}`">{{ fmtMs(a.avgDurationMs) }}</span>
-                <span v-if="showCost" class="c" :title="`费用 ¥${fmtCost(a.cost)}`">¥{{ fmtCost(a.cost) }}</span>
+              <div v-for="a in accountStats" :key="a.account" class="ms-item">
+                <div class="ms-row">
+                  <span class="m svc" :title="a.accountName">{{ a.accountName }}</span>
+                  <span class="n" :title="`${fmtNum(a.requests)} 次请求`">{{ fmtNum(a.requests) }} 次</span>
+                  <span class="n" :title="`错误 ${fmtNum(a.errors)} 次`">{{ fmtNum(a.errors) }} 错</span>
+                  <span class="n" :title="`总消耗 ${fmtNum(a.input + a.read + a.write + a.output)} tok（未命中+命中+缓存写+输出）`">{{ fmtNum(a.input + a.read + a.write + a.output) }} tok</span>
+                  <span v-if="showCost" class="c" :title="`费用 ¥${fmtCost(a.cost)}`">¥{{ fmtCost(a.cost) }}</span>
+                </div>
+                <div class="ms-sub">
+                  <span class="seg-txt read">读{{ fmtNum(a.read) }}</span>
+                  <span class="seg-txt miss">未中{{ fmtNum(a.input) }}</span>
+                  <span v-if="a.write > 0" class="seg-txt write">写{{ fmtNum(a.write) }}</span>
+                  <span class="seg-txt out">出{{ fmtNum(a.output) }}</span>
+                  <span class="seg-note">命中 {{ fmtPct(a.hitRate) }}</span>
+                  <span v-if="a.avgDurationMs" class="seg-note" :title="`平均耗时 ${fmtMs(a.avgDurationMs)}`">· {{ fmtMs(a.avgDurationMs) }}</span>
+                </div>
               </div>
             </template>
             <template v-else>
               <!-- 按服务：入口（聚合）与直连服务同为普通行，不再有父子/子集标注 -->
-              <div v-for="s in serviceRows" :key="s.service" class="ms-row">
-                <!-- 行首归因三态：当前配置/运行态里的服务 → 显示监听端口；
-                     参与账号（引擎合成的账号直达转发，记录挂在账号显示名下）→ 「账号直达」；
-                     两者都不是 → 已从配置移除的历史服务名，不能再显示成「账号直达」，
-                     否则用户会去找一个并不存在的入口转发 -->
-                <span class="m svc" :title="s.attr.tip">{{ s.service }}<template v-if="s.attr.kind === 'service'"><span class="svc-port" title="监听端口">:{{ s.attr.port }}</span></template><span v-else-if="s.attr.kind === 'account'" class="svc-port" title="账号直达：没有独立监听端口，经聚合入口直转">·账号直达</span><span v-else class="svc-port" title="该服务已从配置中移除，历史记录保留原名（当前没有同名服务或账号）">·历史（已不在配置中）</span></span>
-                <span class="n" :title="`${fmtNum(s.requests)} 次请求`">{{ fmtNum(s.requests) }} 次</span>
-                <span class="n" :title="`错误 ${fmtNum(s.errors)} 次`">{{ fmtNum(s.errors) }} 错</span>
-                <span class="n" :title="`${fmtNum(s.input + s.read + s.output)} tok（输入+缓存读+输出）`">{{ fmtNum(s.input + s.read + s.output) }} tok</span>
-                <span class="n meta-sm" :title="`命中率 ${fmtPct(s.hitRate)}`">命中 {{ fmtPct(s.hitRate) }}</span>
-                <span v-if="s.avgDurationMs" class="n meta-sm" :title="`平均耗时 ${fmtMs(s.avgDurationMs)}`">{{ fmtMs(s.avgDurationMs) }}</span>
-                <span v-if="showCost" class="c" :title="`费用 ¥${fmtCost(s.cost)}`">¥{{ fmtCost(s.cost) }}</span>
+              <div v-for="s in serviceRows" :key="s.service" class="ms-item">
+                <div class="ms-row">
+                  <!-- 行首归因三态：当前配置/运行态里的服务 → 显示监听端口；
+                       参与账号（引擎合成的账号直达转发，记录挂在账号显示名下）→ 「账号直达」；
+                       两者都不是 → 已从配置移除的历史服务名，不能再显示成「账号直达」，
+                       否则用户会去找一个并不存在的入口转发 -->
+                  <span class="m svc" :title="s.attr.tip">{{ s.service }}<template v-if="s.attr.kind === 'service'"><span class="svc-port" title="监听端口">:{{ s.attr.port }}</span></template><span v-else-if="s.attr.kind === 'account'" class="svc-port" title="账号直达：没有独立监听端口，经聚合入口直转">·账号直达</span><span v-else class="svc-port" title="该服务已从配置中移除，历史记录保留原名（当前没有同名服务或账号）">·历史（已不在配置中）</span></span>
+                  <span class="n" :title="`${fmtNum(s.requests)} 次请求`">{{ fmtNum(s.requests) }} 次</span>
+                  <span class="n" :title="`错误 ${fmtNum(s.errors)} 次`">{{ fmtNum(s.errors) }} 错</span>
+                  <span class="n" :title="`总消耗 ${fmtNum(s.input + s.read + s.write + s.output)} tok（未命中+命中+缓存写+输出）`">{{ fmtNum(s.input + s.read + s.write + s.output) }} tok</span>
+                  <span v-if="showCost" class="c" :title="`费用 ¥${fmtCost(s.cost)}`">¥{{ fmtCost(s.cost) }}</span>
+                </div>
+                <div class="ms-sub">
+                  <span class="seg-txt read">读{{ fmtNum(s.read) }}</span>
+                  <span class="seg-txt miss">未中{{ fmtNum(s.input) }}</span>
+                  <span v-if="s.write > 0" class="seg-txt write">写{{ fmtNum(s.write) }}</span>
+                  <span class="seg-txt out">出{{ fmtNum(s.output) }}</span>
+                  <span class="seg-note">命中 {{ fmtPct(s.hitRate) }}</span>
+                  <span v-if="s.avgDurationMs" class="seg-note" :title="`平均耗时 ${fmtMs(s.avgDurationMs)}`">· {{ fmtMs(s.avgDurationMs) }}</span>
+                </div>
               </div>
             </template>
           </div>
@@ -237,18 +281,23 @@
           </div>
           <Spark :points="liveSpark" :height="40" class="live-spark" />
           <div class="live-feed">
-            <div v-for="r in liveFeed" :key="r.key" class="lf-row" :class="{ err: r.isErr }">
-              <span class="t">{{ r.time }}</span>
-              <span v-if="r.label" class="svc">{{ r.label }}</span>
-              <span v-if="r.isErr" class="err-lbl">
-                <Icon name="alert" :size="10" />{{ r.err }}
-              </span>
-              <span v-else class="k" :title="`输入+缓存读+缓存写 ${fmtNum(r.total)} tok · 缓存读 ${fmtNum(r.cacheRead)} · 输出 ${fmtNum(r.output)}`">↑{{ fmtNum(r.total) }} · 读{{ fmtNum(r.cacheRead) }} · ↓{{ fmtNum(r.output) }}</span>
-              <span v-if="!r.isErr && r.duration > 0" class="meta" :title="'耗时 ' + r.duration + 'ms'">
-                {{ fmtMs(r.duration) }}<span v-if="r.firstToken > 0" :title="'首 token ' + r.firstToken + 'ms'">·首{{ fmtMs(r.firstToken) }}</span>
-                <span v-if="r.speed > 0" :title="'输出速度 ' + r.speed + ' tok/s'">·{{ fmtSpeed(r.speed) }}</span>
-              </span>
-              <span class="h" :class="r.hitCls" :title="`命中率 ${r.hitPctFull}`">{{ r.hitPct }}%</span>
+            <!-- 两行式：上行 时间·服务·命中率，下行 读/未中/写/出 + 总/耗时/速度，全部内联不再挤单行 -->
+            <div v-for="r in liveFeed" :key="r.key" class="lf-item" :class="{ err: r.isErr }">
+              <div class="lf-l1">
+                <span class="t">{{ r.time }}</span>
+                <span v-if="r.label" class="svc">{{ r.label }}</span>
+                <span v-if="r.isErr" class="err-lbl">
+                  <Icon name="alert" :size="10" />{{ r.err }}
+                </span>
+                <span v-else class="h" :class="r.hitCls" :title="`命中率 ${r.hitPctFull}`">{{ r.hitPct }}% 命中</span>
+              </div>
+              <div v-if="!r.isErr" class="lf-l2">
+                <span class="seg-txt read">读{{ fmtNum(r.cacheRead) }}</span>
+                <span class="seg-txt miss">未中{{ fmtNum(r.miss) }}</span>
+                <span v-if="r.cacheWrite > 0" class="seg-txt write">写{{ fmtNum(r.cacheWrite) }}</span>
+                <span class="seg-txt out">出{{ fmtNum(r.output) }}</span>
+                <span class="lf-m">总{{ fmtNum(r.total) }}<template v-if="r.duration > 0"> · {{ fmtMs(r.duration) }}</template><template v-if="r.firstToken > 0"> · 首{{ fmtMs(r.firstToken) }}</template><template v-if="r.speed > 0"> · {{ fmtSpeed(r.speed) }}</template></span>
+              </div>
             </div>
           </div>
         </div>
@@ -334,7 +383,9 @@ const guide = computed(() => {
 });
 
 function totalOf(o: any): number {
-  return Number(o?.input || 0) + Number(o?.read || 0) + Number(o?.output || 0);
+  // 总消耗口径：输入(未命中) + 缓存读(命中) + 缓存写 + 输出 —— 与「全部消耗」语义一致。
+  // 历史 bug：原先漏了 write（cache_creation），已随 hero 卡改版修正。
+  return Number(o?.input || 0) + Number(o?.read || 0) + Number(o?.write || 0) + Number(o?.output || 0);
 }
 
 // 当前所选区间是否属于历史/自定义（今日之外）。历史/自定义时顶部 KPI 行
@@ -342,13 +393,13 @@ function totalOf(o: any): number {
 const isHistoricalRange = computed(
   () => range.value === "custom" || ["yesterday", "week", "lastweek", "month", "lastmonth"].includes(range.value)
 );
-// 顶部 KPI 主值：默认今日锚点；历史/自定义区间改用所选区间汇总（rangeAgg）
+// 顶部 hero 主值：默认今日锚点；历史/自定义区间改用所选区间汇总（rangeAgg）。
+// 请求/错误/命中率/费用进 hero 卡 chips 与大数，token 分解见下方 hero。
 const kpiMain = computed(() => {
   if (!isHistoricalRange.value) {
     return {
       requests: Number(stats.today?.requests || 0),
       errors: Number(stats.today?.errors || 0),
-      tokens: totalOf(stats.today),
       hitRate: stats.today?.hitRate || 0,
       cost: Number(stats.today?.cost || 0),
     };
@@ -357,30 +408,40 @@ const kpiMain = computed(() => {
   return {
     requests: Number(ra.requests || 0),
     errors: Number(ra.errors || 0),
-    tokens: totalOf(ra),
     hitRate: ra.hitRate || 0,
     cost: Number(ra.cost || 0),
   };
 });
-// 顶部 KPI 副标签
-const kpiSub = computed(() => {
-  const fmtN = (v: any) => fmtNum(v || 0);
-  if (!isHistoricalRange.value) {
-    return {
-      requests: `时 ${fmtN(stats.current?.requests)} · 月 ${fmtN(stats.month?.requests)}`,
-      errors: `时 ${fmtN(stats.current?.errors)} · 月 ${fmtN(stats.month?.errors)}`,
-      tokens: `时 ${fmtN(totalOf(stats.current))} · 月 ${fmtN(totalOf(stats.month))}`,
-      hitRate: `时 ${fmtPct(stats.current?.hitRate)} · 月 ${fmtPct(stats.month?.hitRate)}`,
-      cost: `时 ¥${fmtCost(stats.current?.cost)} · 月 ¥${fmtCost(stats.month?.cost)}`,
-    };
-  }
-  const pa = stats.prevAgg || {};
+
+// hero 卡标题：非历史档恒为「今日」（KPI 锚点就是 today），历史档跟随所选区间
+const heroTitle = computed(() => (isHistoricalRange.value ? rangeLabel.value : "今日"));
+
+// hero 卡数据：四类 token 分解 + 占比（堆叠条与图例共用同一份 segs，颜色一一对应）。
+// 命中 = read（缓存读）· 未命中 = input（新输入）· 缓存写 = write（cache_creation）· 输出 = output
+const hero = computed(() => {
+  const a: any = isHistoricalRange.value ? stats.rangeAgg || {} : stats.today || {};
+  const input = Number(a.input || 0);
+  const read = Number(a.read || 0);
+  const write = Number(a.write || 0);
+  const output = Number(a.output || 0);
+  const total = input + read + write + output;
+  const mk = (cls: string, label: string, note: string, v: number) => {
+    const share = total > 0 ? (v / total) * 100 : 0;
+    return { cls, label, note, v, share, sharePct: share.toFixed(1) + "%" };
+  };
   return {
-    requests: `${rangeLabel.value} · 较${prevLabel.value} ${fmtN(pa.requests)}`,
-    errors: `${rangeLabel.value} 错误 ${fmtN(kpiMain.value.errors)}`,
-    tokens: `${rangeLabel.value} · 较${prevLabel.value} ${fmtN(totalOf(pa))}`,
-    hitRate: `${rangeLabel.value} · 较${prevLabel.value} ${fmtPct(pa.hitRate)}`,
-    cost: `${rangeLabel.value} · 较${prevLabel.value} ¥${fmtCost(pa.cost)}`,
+    input,
+    read,
+    write,
+    output,
+    total,
+    coverage: Number(a.coverage || 0),
+    segs: [
+      mk("seg-read", "命中", "缓存读", read),
+      mk("seg-miss", "未命中", "新输入", input),
+      mk("seg-write", "缓存写", "", write),
+      mk("seg-out", "输出", "", output),
+    ],
   };
 });
 
@@ -543,8 +604,12 @@ const liveFeed = computed(() => {
       total:
         Number(r.input_tokens || 0) +
         Number(r.cache_read_tokens || 0) +
-        Number(r.cache_write_tokens || 0),
+        Number(r.cache_write_tokens || 0) +
+        Number(r.output_tokens || 0),
+      // 四类 token 全内联（两行式明细行用，颜色与 hero 堆叠条一一对应）
       cacheRead: Number(r.cache_read_tokens || 0),
+      miss: Number(r.input_tokens || 0),
+      cacheWrite: Number(r.cache_write_tokens || 0),
       output: Number(r.output_tokens || 0),
       hitPct: (rate * 100).toFixed(0),
       hitPctFull: (rate * 100).toFixed(2) + "%",
