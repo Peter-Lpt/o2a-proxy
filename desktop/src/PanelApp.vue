@@ -1340,7 +1340,7 @@ function heartbeatTick() {
   if (!panelVisible.value || document.hidden) return;
   const now = Date.now();
   if (now - lastStatus >= 3000) { lastStatus = now; loadStatus(); }
-  if (now - lastLive >= 3000) { lastLive = now; loadLive(); }
+  if (now - lastLive >= 5000) { lastLive = now; loadLive(); }
   if (now - lastStats >= statsInterval()) {
     lastStats = now;
     const before = stats.today;

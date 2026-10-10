@@ -279,26 +279,35 @@
             <span class="live-title"><span class="live-dot"></span>实时调用</span>
             <span>{{ liveSum }}</span>
           </div>
-          <Spark :points="liveSpark" :height="40" class="live-spark" />
+          <ActivityBars :records="livePool" :height="26" show-axis show-legend />
           <div class="live-feed">
-            <!-- 两行式：上行 时间·服务·命中率，下行 读/未中/写/出 + 总/耗时/速度，全部内联不再挤单行 -->
-            <div v-for="r in liveFeed" :key="r.key" class="lf-item" :class="{ err: r.isErr }">
-              <div class="lf-l1">
-                <span class="t">{{ r.time }}</span>
-                <span v-if="r.label" class="svc">{{ r.label }}</span>
-                <span v-if="r.isErr" class="err-lbl">
-                  <Icon name="alert" :size="10" />{{ r.err }}
-                </span>
-                <span v-else class="h" :class="r.hitCls" :title="`命中率 ${r.hitPctFull}`">{{ r.hitPct }}% 命中</span>
-              </div>
-              <div v-if="!r.isErr" class="lf-l2">
-                <span class="seg-txt read">读{{ fmtNum(r.cacheRead) }}</span>
-                <span class="seg-txt miss">未中{{ fmtNum(r.miss) }}</span>
-                <span v-if="r.cacheWrite > 0" class="seg-txt write">写{{ fmtNum(r.cacheWrite) }}</span>
-                <span class="seg-txt out">出{{ fmtNum(r.output) }}</span>
-                <span class="lf-m">总{{ fmtNum(r.total) }}<template v-if="r.duration > 0"> · {{ fmtMs(r.duration) }}</template><template v-if="r.firstToken > 0"> · 首{{ fmtMs(r.firstToken) }}</template><template v-if="r.speed > 0"> · {{ fmtSpeed(r.speed) }}</template></span>
-              </div>
-            </div>
+            <!-- 无表头 9 列定宽表：行内彩色单字标签自解释，列列对齐可竖向扫读；
+                 总/首字 收进整行 title。错误行合并 token 四列内联显示原因（不悬停也可读），
+                 耗时保留（长耗时=超时线索），速度列留白 -->
+            <table class="lf-grid">
+              <colgroup>
+                <col class="c-t" /><col class="c-s" /><col class="c-rd" /><col class="c-ms" /><col class="c-wr" /><col class="c-ou" /><col class="c-du" /><col class="c-sp" /><col class="c-h" />
+              </colgroup>
+              <tr v-for="r in liveFeed" :key="r.key" :class="{ err: r.isErr }" :title="r.isErr ? r.err : `总 ${fmtNum(r.total)} tok · 命中率 ${r.hitPctFull} · 首字 ${fmtMs(r.firstToken)}`">
+                <td class="t">{{ r.time }}</td>
+                <td class="svc">{{ r.label }}</td>
+                <template v-if="r.isErr">
+                  <td class="emsg" colspan="4">{{ r.err }}</td>
+                  <td class="du">{{ r.duration > 0 ? fmtMs(r.duration) : "" }}</td>
+                  <td class="sp"></td>
+                  <td class="h hb">✗</td>
+                </template>
+                <template v-else>
+                  <td class="rd">读{{ fmtNum(r.cacheRead) }}</td>
+                  <td class="ms">未{{ fmtNum(r.miss) }}</td>
+                  <td class="wr">{{ r.cacheWrite > 0 ? "写" + fmtNum(r.cacheWrite) : "" }}</td>
+                  <td class="ou">出{{ fmtNum(r.output) }}</td>
+                  <td class="du">{{ r.duration > 0 ? fmtMs(r.duration) : "—" }}</td>
+                  <td class="sp">{{ r.speed > 0 ? fmtSpeed(r.speed) : "—" }}</td>
+                  <td class="h" :class="r.hitCls">{{ r.hitPct + "%" }}</td>
+                </template>
+              </tr>
+            </table>
           </div>
         </div>
 
@@ -354,7 +363,7 @@ import LineChart from "../components/LineChart.vue";
 import ModelShare from "../components/ModelShare.vue";
 import QuotaCard from "../components/QuotaCard.vue";
 import SelectBox from "../components/SelectBox.vue";
-import Spark from "../components/Spark.vue";
+import ActivityBars from "../components/ActivityBars.vue";
 
 const quotaOpen = ref(true);
 const quotaRefreshing = ref(false);
@@ -584,10 +593,6 @@ const chartHit = computed(() => chartData.value.hit);
 // 完成（stores/stats.ts 的 loadLive 把 modelFilter 与当前服务传给后端），
 // 这里只保留当天过滤这一层展示兜底（跨天残留的旧记录不渲染成当天时刻）。
 const livePool = computed(() => todayLiveRecords(liveRecords.value));
-
-const liveSpark = computed(() =>
-  livePool.value.slice(-40).map((r: any) => Number(r.cache_hit_rate || 0))
-);
 const liveFeed = computed(() => {
   // livePool 已按时间倒序，直接取最近 30 条
   return livePool.value.slice(0, 30).map((r: any) => {

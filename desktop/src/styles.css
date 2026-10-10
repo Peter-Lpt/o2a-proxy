@@ -595,46 +595,64 @@ main::-webkit-scrollbar-thumb { background: var(--scrollbar); border-radius: 3px
   border-radius: 4px; padding: 0 4px;
 }
 .live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--green); animation: blink 1.2s infinite; }
-.live-spark { width: 100%; height: 40px; margin-top: 7px; }
+.live-card .act { margin-top: 6px; }
 .live-feed {
-  margin-top: 7px; font-size: 10.5px; color: var(--muted);
-  display: flex; flex-direction: column; gap: 1px;
+  margin-top: 6px; font-size: 10.5px; color: var(--muted);
   font-family: var(--font-mono);
-  max-height: 152px; overflow-y: auto; /* 两行式后行高翻倍，放宽可视高度保持约 4 条 */
+  max-height: 176px; overflow-y: auto; /* 单行式约 6 条同屏（原两行式 4 条） */
 }
 .live-feed::-webkit-scrollbar { width: 5px; }
 .live-feed::-webkit-scrollbar-thumb { background: var(--scrollbar); border-radius: 3px; }
 .live-feed::-webkit-scrollbar-track { background: transparent; }
-.lf-item {
-  padding: 3px 0; animation: feed-in 0.25s ease-out; flex: none;
-  border-bottom: 1px dashed var(--border-soft);
-}
-.lf-item:last-child { border-bottom: none; }
 @keyframes feed-in {
   from { opacity: 0; transform: translateY(3px); }
   to { opacity: 1; transform: translateY(0); }
 }
-/* 两行式：上行 时间·服务·命中率，下行 读/未中/写/出 + 总/耗时/首字/速度 */
-.lf-l1, .lf-l2 { display: flex; gap: 8px; align-items: baseline; white-space: nowrap; }
-.lf-l2 { margin-top: 1px; }
-.lf-l1 .t { color: var(--muted-2); }
-.lf-l1 .svc { color: var(--green); font-size: 9.5px; }
-.lf-l1 .err-lbl {
-  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
-  color: var(--red); display: inline-flex; align-items: center; gap: 3px;
+/* ---------- 实时调用：无表头定宽表 ----------
+   行内彩色单字标签（读/未/写/出）自解释，table-layout:fixed 逐列写死宽度，
+   数字右对齐 + tabular-nums → 竖向成列可直接扫读。
+   列宽为 CDP 实测值（等宽 10.5px：ASCII≈6.3px/字符、CJK≈10.5px/字）：
+   主面板 .live-feed 可用宽 ≈360（430 视口−卡片内边距−滚动条），9 列合计 352；
+   悬浮窗 .feed 可用宽 ≈322（360−12 外距−20 内边距−滚动条），8 列合计 318。 */
+.lf-grid { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.lf-grid td {
+  font-size: 10.5px; text-align: right; padding: 5px 0;
+  border-bottom: 1px solid var(--border-soft); white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
-.lf-l1 .h { margin-left: auto; font-weight: 600; flex: none; }
-.lf-item.err { color: var(--red); }
-.lf-item.err .t { color: var(--red); }
-.lf-item.err svg { flex: none; }
-.lf-l1 .h.good { color: var(--green); }
-.lf-l1 .h.mid { color: var(--amber); }
-.lf-l1 .h.bad { color: var(--muted-2); }
-.lf-l2 .seg-txt { font-size: 10px; }
-.lf-m {
-  margin-left: auto; flex: none; color: var(--muted-2);
-  font-size: 9.5px; white-space: nowrap; font-variant-numeric: tabular-nums;
+.lf-grid tr:last-child td { border-bottom: none; }
+.lf-grid tr { animation: feed-in 0.25s ease-out; }
+.lf-grid tr:hover { background: var(--hover); }
+.lf-grid td.t, .lf-grid td.svc { text-align: left; }
+.lf-grid td.t { color: var(--muted-2); padding-left: 2px; }
+.lf-grid td.svc { color: var(--green); font-weight: 600; font-size: 10px; overflow: hidden; text-overflow: ellipsis; }
+.lf-grid td.rd { color: var(--green); font-weight: 600; }
+.lf-grid td.ms { color: var(--amber); font-weight: 600; }
+.lf-grid td.wr { color: var(--cyan); font-weight: 600; }
+.lf-grid td.ou { color: var(--blue); font-weight: 600; }
+.lf-grid td.du, .lf-grid td.sp { color: var(--muted-2); font-weight: 400; font-size: 9.5px; }
+.lf-grid td.h { font-weight: 700; padding-right: 2px; }
+.lf-grid td.h.good { color: var(--green); }
+.lf-grid td.h.mid { color: var(--amber); }
+.lf-grid td.h.bad, .lf-grid td.h.hb { color: var(--red); }
+/* 错误行：合并 token 四列内联显示原因，只有原因和 ✗ 是红的，其余列安静（整行标红太吵） */
+.lf-grid td.emsg {
+  text-align: left; color: var(--red); font-weight: 600; font-size: 10px;
+  overflow: hidden; text-overflow: ellipsis; padding-left: 2px;
 }
+/* 主面板列宽：时间 服务 读 未 写 出 耗时 速度 命中 = 352 */
+.lf-grid .c-t { width: 60px; } .lf-grid .c-s { width: 38px; }
+.lf-grid .c-rd { width: 44px; } .lf-grid .c-ms { width: 44px; }
+.lf-grid .c-wr { width: 38px; } .lf-grid .c-ou { width: 38px; }
+.lf-grid .c-du { width: 30px; } .lf-grid .c-sp { width: 30px; }
+.lf-grid .c-h { width: 30px; }
+/* 悬浮窗列宽：去「速度」= 318（类名不能用 .float，会撞 FloatApp 根节点 .float 的 scoped 样式） */
+.lf-grid.lf-float .c-t { width: 54px; } .lf-grid.lf-float .c-s { width: 36px; }
+.lf-grid.lf-float .c-rd { width: 44px; } .lf-grid.lf-float .c-ms { width: 44px; }
+.lf-grid.lf-float .c-wr { width: 36px; } .lf-grid.lf-float .c-ou { width: 36px; }
+.lf-grid.lf-float .c-du { width: 40px; } .lf-grid.lf-float .c-h { width: 30px; }
+/* 悬浮窗表格占比放大：行更松（耗时列现显示 tok/s 速度，需 40px 容 1.4k/s） */
+.lf-grid.lf-float td { padding: 3.5px 0; }
 
 /* ---------- 配置页 ---------- */
 .fc-h { font-weight: 700; font-size: 12.5px; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: baseline; }

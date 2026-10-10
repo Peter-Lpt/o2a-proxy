@@ -14,62 +14,52 @@
       <button class="x" title="关闭悬浮看板" data-tauri-drag-region="false" @click="closeFloat"><Icon name="x" :size="12" /></button>
     </div>
 
-    <!-- 今日总览 hero：与主面板同一视觉语言（大数 + 四段堆叠条 + 命中/未中/写/出图例），
-         近5min 降为一行小字锚点 -->
+    <!-- 近5min 为主信息：大数 + 活动时间轴；今日总览一行（只留总量+命中）放在活动条下方、表格上方 -->
     <div class="hero">
       <div class="hero-main">
         <div class="hero-total">
-          <b class="hero-num">{{ fmtNum(today.total) }}</b>
+          <b class="hero-num">{{ fmtNum(min1.total) }}</b>
           <span class="hero-unit">tok</span>
-          <span class="hero-cap">今日总消耗</span>
+          <span class="hero-cap">近5min</span>
         </div>
         <div class="hero-hit">
-          <b class="hero-num" :class="todayHitCls">{{ fmtPct(today.hitRate) }}</b>
+          <b class="hero-num" :class="minHitCls">{{ min1.requests ? fmtPct(min1.hitRate) : "—" }}</b>
           <span class="hero-cap">命中</span>
         </div>
       </div>
-      <div class="tbar">
-        <i
-          v-for="s in today.segs"
-          :key="s.cls"
-          v-show="s.share > 0"
-          class="tseg"
-          :class="s.cls"
-          :style="{ width: s.sharePct }"
-          :title="`${s.label} ${fmtNum(s.v)}（${s.sharePct}）`"
-        ></i>
-      </div>
-      <div class="hero-legend">
-        <span v-for="s in today.segs" :key="s.cls" class="hl">
-          <i class="dotc" :class="s.cls"></i>{{ s.label }} <b>{{ fmtNum(s.v) }}</b>
-        </span>
-      </div>
-      <div class="mini-line">
-        近5min {{ fmtNum(min1.requests) }} 请求 · 命中 {{ now1min.length ? fmtPct(min1.hitRate) : "—" }} · 输出 {{ fmtNum(min1.tokens) }}
+      <ActivityBars :records="records" :height="40" />
+      <!-- 活动条下方一行：左=近5min 锚点，右=今日总览（靠右对齐） -->
+      <div class="bars-foot">
+        <span class="mini-line">{{ min1.requests }} 请求 · 输出 {{ fmtNum(min1.tokens) }}</span>
+        <span class="today-line">今日 {{ fmtNum(today.total) }} tok · 命中 <b :class="todayHitCls">{{ fmtPct(today.hitRate) }}</b></span>
       </div>
     </div>
 
     <div class="feed-wrap" data-tauri-drag-region="false">
       <div class="feed">
         <div v-if="!liveFeed.length" class="empty">等待请求…</div>
-        <div v-for="(r, i) in liveFeed" :key="r.key" class="item" :class="{ flash: i === 0, err: r.isErr }">
-          <div class="l1">
-            <span class="t">{{ r.time }}</span>
-            <span v-if="r.label" class="svc">{{ r.label }}</span>
-            <span v-if="r.isErr" class="err-lbl" :title="r.err">{{ r.err }}</span>
-            <span v-else class="h" :class="r.hitCls">{{ r.hitPct }}% 命中</span>
-          </div>
-          <div v-if="!r.isErr" class="l2">
-            <span class="seg-txt read">读{{ fmtNum(r.cacheRead) }}</span>
-            <span class="seg-txt miss">未中{{ fmtNum(r.miss) }}</span>
-            <span v-if="r.cacheWrite > 0" class="seg-txt write">写{{ fmtNum(r.cacheWrite) }}</span>
-            <span class="seg-txt out">出{{ fmtNum(r.output) }}</span>
-            <span class="m">
-              <template v-if="r.duration > 0">{{ fmtDur(r.duration) }}</template>
-              <template v-if="r.speed > 0"> · {{ fmtSpeed(r.speed) }}</template>
-            </span>
-          </div>
-        </div>
+        <table v-else class="lf-grid lf-float">
+          <colgroup>
+            <col class="c-t" /><col class="c-s" /><col class="c-rd" /><col class="c-ms" /><col class="c-wr" /><col class="c-ou" /><col class="c-du" /><col class="c-h" />
+          </colgroup>
+          <tr v-for="(r, i) in liveFeed" :key="r.key" :class="{ err: r.isErr, flash: i === 0 }" :title="r.isErr ? r.err : `总 ${fmtNum(r.cacheRead + r.miss + r.cacheWrite + r.output)} tok · 耗时 ${r.duration > 0 ? fmtDur(r.duration) : '—'} · ${r.speed > 0 ? fmtSpeed(r.speed) : '—'}`">
+            <td class="t">{{ r.time }}</td>
+            <td class="svc">{{ r.label }}</td>
+            <template v-if="r.isErr">
+              <td class="emsg" colspan="4">{{ r.err }}</td>
+              <td class="du">{{ r.duration > 0 ? fmtDur(r.duration) : "" }}</td>
+              <td class="h hb">✗</td>
+            </template>
+            <template v-else>
+              <td class="rd">读{{ fmtNum(r.cacheRead) }}</td>
+              <td class="ms">未{{ fmtNum(r.miss) }}</td>
+              <td class="wr">{{ r.cacheWrite > 0 ? "写" + fmtNum(r.cacheWrite) : "" }}</td>
+              <td class="ou">出{{ fmtNum(r.output) }}</td>
+              <td class="du">{{ r.speed > 0 ? fmtSpeed(r.speed) : "—" }}</td>
+              <td class="h" :class="r.hitCls">{{ r.hitPct + "%" }}</td>
+            </template>
+          </tr>
+        </table>
       </div>
     </div>
   </div>
@@ -81,6 +71,7 @@ import { emit, listen } from "@tauri-apps/api/event";
 import { api, fmtNum, fmtPct } from "./api";
 import { hitTier, todayLiveRecords } from "./format";
 import Icon from "./components/Icon.vue";
+import ActivityBars from "./components/ActivityBars.vue";
 import SelectBox from "./components/SelectBox.vue";
 import { entryDisplayName, entryServiceId } from "./stores/services";
 import { applyTheme, getTheme, watchSystemTheme, type Theme } from "./theme";
@@ -90,11 +81,6 @@ const records = ref<any[]>([]);
 const theme = ref<Theme>(getTheme());
 let timers: any[] = [];
 let resizeTimer: any = null;
-
-function fmtSpeed(s: number): string {
-  if (!s || isNaN(s) || s <= 0) return "";
-  return s >= 1000 ? (s / 1000).toFixed(1) + "k/s" : s.toFixed(0) + "/s";
-}
 
 // 初始服务从 URL 解析（#/float?service=xxx；共享窗口初始为全部）；
 // 由 Rust 发 float-switch 事件在共享窗口内切换服务。
@@ -242,16 +228,19 @@ const now1min = computed(() => {
 
 const min1 = computed(() => {
   const list = now1min.value;
-  let input = 0, read = 0, output = 0;
+  let input = 0, read = 0, write = 0, output = 0;
   list.forEach((r: any) => {
     input += Number(r.input_tokens || 0);
     read += Number(r.cache_read_tokens || 0);
+    write += Number(r.cache_creation_tokens || 0);
     output += Number(r.output_tokens || 0);
   });
   const denom = read + input;
   return {
     requests: list.length,
     tokens: output,
+    // 与今日 hero 同口径：未命中(input) + 命中(read) + 缓存写(write) + 输出(output)
+    total: input + read + write + output,
     hitRate: denom > 0 ? read / denom : 0,
   };
 });
@@ -261,31 +250,25 @@ const min1 = computed(() => {
 const statsToday = ref<any>(null);
 const today = computed(() => {
   const a = statsToday.value || {};
-  const input = Number(a.input || 0);
-  const read = Number(a.read || 0);
-  const write = Number(a.write || 0);
-  const output = Number(a.output || 0);
-  const total = input + read + write + output;
-  const mk = (cls: string, label: string, v: number) => {
-    const share = total > 0 ? (v / total) * 100 : 0;
-    return { cls, label, v, share, sharePct: share.toFixed(1) + "%" };
-  };
+  // 悬浮窗今日只展示「总量 + 命中率」一行；口径与主面板 hero 一致：
+  // 总消耗 = 未命中(input) + 命中(read) + 缓存写(write) + 输出(output)
+  const total = Number(a.input || 0) + Number(a.read || 0) + Number(a.write || 0) + Number(a.output || 0);
   return {
     total,
     hitRate: a.hitRate != null ? Number(a.hitRate) : 0,
-    segs: [
-      mk("seg-read", "命中", read),
-      mk("seg-miss", "未中", input),
-      mk("seg-write", "写", write),
-      mk("seg-out", "出", output),
-    ],
   };
 });
+const minHitCls = computed(() => hitTier(min1.value.hitRate, false));
 const todayHitCls = computed(() => (statsToday.value ? hitTier(today.value.hitRate, false) : "bad"));
 
 function fmtDur(ms: number): string {
   if (!ms || ms <= 0) return "";
   return ms >= 10000 ? (ms / 1000).toFixed(0) + "s" : (ms / 1000).toFixed(1) + "s";
+}
+
+function fmtSpeed(s: number): string {
+  if (!s || isNaN(s) || s <= 0) return "";
+  return s >= 1000 ? (s / 1000).toFixed(1) + "k/s" : s.toFixed(0) + "/s";
 }
 
 // 严格按当天 + 完整时间戳倒序（最新在前）：跨天残留的旧记录不展示，
@@ -417,11 +400,12 @@ onMounted(() => {
     }
   }).then((f) => (unlistenSwitch = f));
   refresh();
-  // 悬浮窗隐藏时暂停轮询，可见时才拉数据，避免空转
+  // 悬浮窗隐藏时暂停轮询，可见时才拉数据，避免空转；
+  // 5s 一次：活动条/表格的刷新节奏放慢，减少无意义重绘
   timers.push(
     setInterval(() => {
       if (floatVisible.value) refresh();
-    }, 2000)
+    }, 5000)
   );
 });
 onUnmounted(() => {
@@ -503,29 +487,26 @@ onUnmounted(() => {
 }
 .x:hover { background: var(--bg3); color: var(--text); }
 /* 今日总览 hero（与主面板同一视觉语言） */
-.hero { flex: none; padding: 2px 10px 6px; font-variant-numeric: tabular-nums; }
+.hero { flex: none; padding: 2px 10px 4px; font-variant-numeric: tabular-nums; }
 .hero-main { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .hero-num {
-  font-size: 21px; font-weight: 700; line-height: 1.15;
+  font-size: 18px; font-weight: 700; line-height: 1.15;
   font-family: var(--font-mono, ui-monospace, Consolas, monospace);
 }
 .hero-num.good { color: var(--green); }
 .hero-num.mid { color: var(--amber); }
 .hero-num.bad { color: var(--muted-2); }
-.hero-unit { font-size: 10px; color: var(--muted); margin-left: 3px; }
-.hero-cap { font-size: 9.5px; color: var(--muted-2); margin-left: 5px; }
+.hero-unit { font-size: 9px; color: var(--muted); margin-left: 3px; }
+.hero-cap { font-size: 9px; color: var(--muted-2); margin-left: 5px; }
 .hero-hit { text-align: right; flex: none; }
-.tbar { display: flex; gap: 2px; height: 7px; margin: 5px 0 4px; }
-.tbar .tseg { border-radius: 3px; min-width: 3px; }
-.seg-read { background: var(--green); }
-.seg-miss { background: var(--amber); }
-.seg-write { background: var(--cyan); }
-.seg-out { background: var(--blue); }
-.hero-legend { display: flex; flex-wrap: wrap; gap: 2px 10px; font-size: 9.5px; color: var(--muted); }
-.hero-legend .hl { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
-.hero-legend .hl b { color: var(--text); font-weight: 600; }
-.dotc { width: 6px; height: 6px; border-radius: 2px; flex: none; }
-.mini-line { margin-top: 4px; font-size: 9.5px; color: var(--muted-2); }
+/* 活动条下方脚注行：左近5min锚点、右今日总览（靠右） */
+.bars-foot { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-top: 3px; }
+.mini-line { font-size: 9px; color: var(--muted-2); white-space: nowrap; }
+.today-line { font-size: 9.5px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.today-line b { font-weight: 600; }
+.today-line b.good { color: var(--green); }
+.today-line b.mid { color: var(--amber); }
+.today-line b.bad { color: var(--muted-2); }
 .feed-wrap {
   flex: 1 1 auto; min-height: 46px;
   overflow: hidden;
@@ -537,34 +518,14 @@ onUnmounted(() => {
   overflow-x: hidden;
   padding: 3px 10px 6px; font-size: 10.5px; font-variant-numeric: tabular-nums;
 }
-/* 两行式明细：上行 时间·服务·命中率，下行 读/未中/写/出 + 耗时速度，不再截断 */
-.item { padding: 2.5px 0; animation: feed-in 0.25s ease-out; }
-.item.flash { animation: flash 1.2s ease-out, feed-in 0.25s ease-out; }
+/* feed 表格样式走全局 .lf-grid（styles.css），这里只留容器与动效 */
 @keyframes flash { 0% { background: rgba(45,127,249,.14); } 100% { background: transparent; } }
 @keyframes feed-in {
   from { opacity: 0; transform: translateY(3px); }
   to { opacity: 1; transform: translateY(0); }
 }
-.l1 { display: flex; gap: 6px; align-items: baseline; white-space: nowrap; }
-.l2 { display: flex; gap: 7px; align-items: baseline; white-space: nowrap; margin-top: 1px; }
-.t { color: var(--muted); flex: none; }
-.svc { color: var(--muted); flex: none; font-size: 10px; }
-.seg-txt { font-weight: 600; }
-.seg-txt.read { color: var(--green); }
-.seg-txt.miss { color: var(--amber); }
-.seg-txt.write { color: var(--cyan); }
-.seg-txt.out { color: var(--blue); }
-.l2 .m { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: right; color: var(--muted-2); font-size: 9.5px; font-weight: 400; }
-.err-lbl {
-  flex: 1; overflow: hidden; text-overflow: ellipsis; color: var(--red);
-}
-.item.err .t { color: var(--red); }
-.item.err .svc { color: var(--red); }
-.item.err .h { color: var(--red); }
-.h { flex: none; font-weight: 700; margin-left: auto; }
-.h.good { color: var(--green); }
-.h.mid { color: var(--amber); }
-.h.bad { color: var(--muted-2); }
+.lf-grid.lf-float tr { animation: feed-in 0.25s ease-out; }
+.lf-grid.lf-float tr.flash { animation: flash 1.2s ease-out, feed-in 0.25s ease-out; }
 .empty { text-align: center; color: var(--muted); padding: 5px 0; font-size: 10.5px; }
 ::-webkit-scrollbar { width: 4px; }
 ::-webkit-scrollbar-thumb { background: var(--scrollbar); border-radius: 2px; }

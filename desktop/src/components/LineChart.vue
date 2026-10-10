@@ -280,21 +280,26 @@ function render() {
     }
   }
 
-  // x labels：按标签实际宽度自适应步长，避免数据点多时标签重叠
   g.fillStyle = cssVar("--chart-text", "#9aa3b2");
   g.textAlign = "center";
   g.textBaseline = "top";
-  const maxLabelW = visLabels.reduce(
-    (m, l) => Math.max(m, String(l).length * 6),
-    0
-  ) + 8;
+  // x labels：按 measureText 实测宽度自适应步长（估算字符宽不可靠），
+  // 相邻标签至少留 12px 间距；首尾标签中心向内夹取，避免越界压到 y 轴刻度。
+  const labelW = (l: unknown) => g.measureText(String(l)).width;
+  const maxLabelW = visLabels.reduce((m: number, l) => Math.max(m, labelW(l)), 0);
   const pxPerSlot = plotW / Math.max(1, visLabels.length);
-  const step = Math.max(1, Math.ceil((maxLabelW + 4) / Math.max(1, pxPerSlot)));
-  for (let i = 0; i < visLabels.length; i += step) {
-    g.fillText(String(visLabels[i]), xCenter(si + i), PADT + plotH + 6);
-  }
-  if ((visLabels.length - 1) % step !== 0) {
-    g.fillText(String(visLabels[visLabels.length - 1]), xCenter(ei - 1), PADT + plotH + 6);
+  const step = Math.max(1, Math.ceil((maxLabelW + 12) / Math.max(0.01, pxPerSlot)));
+  // 末尾时间必画；若上一个刻度与末尾距离不足一个步长，则让位给末尾（否则两标签挤叠）
+  const last = visLabels.length - 1;
+  if (last < 0) return;
+  const idxs: number[] = [];
+  for (let i = 0; i < last; i += step) idxs.push(i);
+  if (idxs.length && last - idxs[idxs.length - 1] < step) idxs.pop();
+  idxs.push(last);
+  for (const i of idxs) {
+    const half = labelW(visLabels[i]) / 2;
+    const x = Math.min(Math.max(xCenter(si + i), half + 2), W - half - 2);
+    g.fillText(String(visLabels[i]), x, PADT + plotH + 6);
   }
 }
 
