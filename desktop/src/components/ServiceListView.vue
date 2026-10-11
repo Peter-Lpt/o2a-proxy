@@ -24,14 +24,19 @@
         </span>
         <span class="dot" :class="{ on: r.running, busy: r.busy }"></span>
         <span class="slv-name" :title="r.comment">{{ r.comment }}</span>
+        <!-- 账号列：普通服务 = 绑定账号（未绑定则显式提示），聚合 = 参与账号合集或「全部账号」 -->
+        <span class="slv-acct" :title="r.accountLabel">{{ r.accountLabel }}</span>
         <span class="slv-meta mono">:{{ r.port }}</span>
         <span class="slv-model" :class="{ empty: !r.model }" :title="r.model || '未配置模型'">{{ r.model || "未配置模型" }}</span>
         <span class="slv-acts" @click.stop>
           <button class="icon-btn" :title="r.running ? '停止' : '启动'" @click="$emit('toggle', r.id)">
             <Icon :name="r.running ? 'stop' : 'play'" :size="11" />
           </button>
-          <button class="icon-btn" title="克隆" @click="$emit('clone', r.id)"><Icon name="copy" :size="11" /></button>
-          <button class="icon-btn" title="删除" @click="$emit('remove', r.id)"><Icon name="trash" :size="11" /></button>
+          <!-- 构造行（聚合，pinned）：没有克隆/删除语义，直接不渲染按钮（后端会拒绝） -->
+          <template v-if="!r.pinned">
+            <button class="icon-btn" title="克隆" @click="$emit('clone', r.id)"><Icon name="copy" :size="11" /></button>
+            <button class="icon-btn" title="删除" @click="$emit('remove', r.id)"><Icon name="trash" :size="11" /></button>
+          </template>
         </span>
       </div>
     </TransitionGroup>
@@ -238,6 +243,16 @@ function onDragMove(ev: PointerEvent) {
   white-space: nowrap;
   font-weight: 600;
   font-size: 12px;
+}
+/* 账号列：弱于服务名、强于端口，长账号名（聚合的参与账号合集）省略号收尾 */
+.slv-acct {
+  flex: 0.9;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--muted);
 }
 .slv-meta {
   flex: none;
