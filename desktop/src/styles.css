@@ -384,14 +384,22 @@ main::-webkit-scrollbar-thumb { background: var(--scrollbar); border-radius: 3px
 
 /* ---------- 今日·Token 总览 hero 卡：大数 + 四段堆叠条 + 图例，明细全内联 ---------- */
 .hero { display: flex; flex-direction: column; gap: 6px; }
-.hero-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.hero-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px 8px; }
 .hero-title { font-weight: 700; font-size: 12.5px; flex: none; }
-.hero-chips { display: flex; gap: 5px; flex-wrap: wrap; justify-content: flex-end; min-width: 0; }
-.hero-chip {
-  font-size: 10px; color: var(--muted);
+/* KPI 组：一个分段胶囊（与性能条 .perf-row 同语言），整组右对齐；
+   窄窗时整组换到第二行、组内不折裂——旧版三枚独立胶囊在 396px 卡片下会折成参差两行 */
+.hero-chips {
+  display: flex; flex-wrap: nowrap; align-items: center; gap: 0;
+  margin-left: auto; min-width: 0;
   background: var(--bg3); border: 1px solid var(--border-soft);
-  border-radius: 999px; padding: 2px 8px; white-space: nowrap;
+  border-radius: 999px; padding: 1px 2px;
 }
+.hero-chip {
+  display: inline-flex; align-items: baseline; gap: 3px;
+  font-size: 10px; line-height: 15px; color: var(--muted);
+  padding: 1px 7px; white-space: nowrap;
+}
+.hero-chip + .hero-chip { border-left: 1px solid var(--border-soft); }
 .hero-chip b { color: var(--text); font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-weight: 600; }
 .hero-chip b.mid { color: var(--amber); }
 .hero-chip b.cost { color: var(--amber); }
