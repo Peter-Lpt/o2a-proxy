@@ -12,6 +12,7 @@ import {
   DEFAULT_ENTRY_PORT,
   ENTRY_SERVICE_ID_FALLBACK,
   MIRROR_FIELDS,
+  RESERVED_SERVICE_KEYS,
   applyMirrorToService,
   applyServiceToMirror,
   ensureEntryMirror,
@@ -20,6 +21,7 @@ import {
   entryServiceIdOf,
   findEntryService,
   isEntryService,
+  isReservedServiceKey,
   listableServices,
   mirrorFromService,
 } from "./entryShape.ts";
@@ -54,6 +56,23 @@ eq(entryServiceIdOf([{ id: "custom-entry", kind: "entry" }], {}), "custom-entry"
 eq(entryServiceIdOf([], { id: "block-id" }), "block-id", "没有显式服务时用块里的 id");
 eq(entryServiceIdOf([], {}), ENTRY_SERVICE_ID_FALLBACK, "都没有时用固定回退 id");
 eq(entryServiceIdOf([{ id: "svc-entry", kind: "entry" }], { id: "block-id" }), "svc-entry", "服务 id 压过块里的 id");
+
+// 前端选择键不是服务 id：状态行里聚合的 `id` 就是 `__entry__`，被回写进服务身份后
+// 统计会按一个不存在的 service_id 查，聚合视图恒为 0 请求（回归用例）。
+ok(isReservedServiceKey("__entry__") && isReservedServiceKey(" __all__ "), "选择键被认出来");
+ok(!isReservedServiceKey("svc-entry") && !isReservedServiceKey(""), "真实 id 与空串不算选择键");
+eq(RESERVED_SERVICE_KEYS.length, 2, "保留串只有聚合与全部两个");
+eq(
+  entryServiceIdOf([{ id: "__entry__", kind: "entry" }], {}),
+  ENTRY_SERVICE_ID_FALLBACK,
+  "服务行 id 被写成选择键时回退到固定 id"
+);
+eq(
+  entryServiceIdOf([{ id: "__entry__", kind: "entry" }], { id: "svc-9f3a2b1c" }),
+  "svc-9f3a2b1c",
+  "服务行是选择键时继续用块里的 id"
+);
+eq(entryServiceIdOf([], { id: "__entry__" }), ENTRY_SERVICE_ID_FALLBACK, "块里的 id 是选择键也回退");
 
 eq(entryDisplayNameOf([{ id: "e", kind: "entry", comment: "我的聚合" }], {}), "我的聚合", "显示名跟随入口服务");
 eq(entryDisplayNameOf([], { comment: "块里的名字" }), "块里的名字", "没有显式服务时用镜像/块里的名字");

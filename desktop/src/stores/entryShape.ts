@@ -13,6 +13,18 @@ export const DEFAULT_ENTRY_NAME = "聚合";
 /** 入口默认监听端口。 */
 export const DEFAULT_ENTRY_PORT = 11010;
 
+/**
+ * 前端选择键（**不是**服务 id）：聚合标签用 `__entry__`，「全部」作用域用 `__all__`。
+ * 桌面端状态行里聚合那条伪服务的 `id` 就是 `__entry__`（真实服务 id 另在 `serviceId`），
+ * 任何把状态行 id 回写进服务身份的地方都必须先挡掉这两个串。
+ */
+export const RESERVED_SERVICE_KEYS = ["__entry__", "__all__"];
+
+/** 这个串是不是前端选择键（不能当服务 id 用）。 */
+export function isReservedServiceKey(id: unknown): boolean {
+  return RESERVED_SERVICE_KEYS.includes(String(id ?? "").trim());
+}
+
 /** 这条服务是不是"聚合"（显式声明的入口服务）。 */
 export function isEntryService(s: any): boolean {
   return String(s?.kind || "").trim() === "entry";
@@ -23,14 +35,18 @@ export function findEntryService(services: any[] | null | undefined): any | null
   return (services || []).find(isEntryService) || null;
 }
 
-/** 入口服务的稳定 id：显式服务 id 优先，其次镜像/块里的 id，最后固定回退值。 */
+/** 入口服务的稳定 id：显式服务 id 优先，其次镜像/块里的 id，最后固定回退值。
+ *  前端选择键（`__entry__`/`__all__`）不是 id：状态行回写、旧版本误写都可能把它带进来，
+ *  这里一律当作"没有 id"往下回退，否则统计取数会按一个不存在的 service_id 查空。 */
 export function entryServiceIdOf(
   services: any[] | null | undefined,
   entry?: any
 ): string {
   const explicit = String(findEntryService(services)?.id || "").trim();
-  if (explicit) return explicit;
-  return String(entry?.id || "").trim() || ENTRY_SERVICE_ID_FALLBACK;
+  if (explicit && !isReservedServiceKey(explicit)) return explicit;
+  const block = String(entry?.id || "").trim();
+  if (block && !isReservedServiceKey(block)) return block;
+  return ENTRY_SERVICE_ID_FALLBACK;
 }
 
 /** 聚合的显示名：入口服务 comment 优先，其次镜像，最后默认「聚合」。 */

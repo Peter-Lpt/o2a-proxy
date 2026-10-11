@@ -36,15 +36,16 @@ export function newSvcId(): string {
 export function ensureSvcIds(c: any) {
   const used = new Set<string>();
   for (const s of c.services || []) {
-    if (s.id && !used.has(s.id)) used.add(s.id);
-  }
-  for (const s of c.services || []) {
-    if (!s.id || used.has(s.id)) {
-      let id = newSvcId();
-      while (used.has(id)) id = newSvcId();
-      s.id = id;
-      used.add(id);
+    // 已有且唯一的 id 一律保留（id 是稳定身份：统计记录按它归属，重造会让
+    // 「聚合」这类按 id 取数的视图查不到自己的历史记录）；只补缺失/重复的。
+    if (s.id && !used.has(s.id)) {
+      used.add(s.id);
+      continue;
     }
+    let id = newSvcId();
+    while (used.has(id)) id = newSvcId();
+    s.id = id;
+    used.add(id);
   }
 }
 

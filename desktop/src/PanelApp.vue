@@ -205,6 +205,7 @@ import {
   entryServiceIdOf,
   findEntryService,
   isEntryService,
+  isReservedServiceKey,
 } from "./stores/entryShape";
 import { normalizeAccountDefaults } from "./stores/accountDefaults";
 import EntryView from "./views/EntryView.vue";
@@ -797,14 +798,18 @@ function syncServiceIdsFromStatus() {
   const statusServices: any[] = (status as any).services || [];
   let healed = false;
   for (const ss of statusServices) {
-    if (!ss.id) continue;
+    // 聚合那条伪服务行的 `id` 是前端选择键（ENTRY_KEY），真实服务 id 在 `serviceId`；
+    // 普通服务行的 `id` 才是磁盘上的服务 id。这里若照抄 `ss.id`，聚合的取数 id 会被
+    // 写成 `__entry__`，统计按一个不存在的 service_id 查 → 聚合视图永远是 0 请求。
+    const sid = String((ss?.kind === "entry" ? ss?.serviceId : ss?.id) || "").trim();
+    if (!sid || isReservedServiceKey(sid)) continue;
     const svc = (cfg.services || []).find(
       (s: any) =>
         (ss.name && ss.name === s.comment) ||
         (ss.port && String(ss.port) === String(s.listen_address))
     );
-    if (svc && svc.id !== ss.id) {
-      svc.id = ss.id;
+    if (svc && svc.id !== sid) {
+      svc.id = sid;
       healed = true;
     }
   }
