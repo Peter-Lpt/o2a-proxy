@@ -2092,6 +2092,7 @@ fn toggle_float_shared(app: &tauri::AppHandle, service: &str) -> Result<bool, St
         // 兜底：正常不会走到（setup 已预创建共享悬浮窗）
         let w = create_float_window(app, label, service).map_err(|e| e.to_string())?;
         w.show().map_err(|e| e.to_string())?;
+        ensure_on_screen(&w);
         w.set_focus().map_err(|e| e.to_string())?;
         emit_float_visible(app, label, true);
         return Ok(true);
@@ -2108,6 +2109,7 @@ fn toggle_float_shared(app: &tauri::AppHandle, service: &str) -> Result<bool, St
             return Ok(false);
         }
         w.show().map_err(|e| e.to_string())?;
+        ensure_on_screen(&w);
         w.set_focus().map_err(|e| e.to_string())?;
         emit_float_visible(app, label, true);
         return Ok(true);
@@ -2121,10 +2123,31 @@ fn toggle_float_shared(app: &tauri::AppHandle, service: &str) -> Result<bool, St
     );
     if !is_visible {
         w.show().map_err(|e| e.to_string())?;
+        ensure_on_screen(&w);
     }
     w.set_focus().map_err(|e| e.to_string())?;
     emit_float_visible(app, label, true);
     Ok(true)
+}
+
+/// 窗口若完全落在所有显示器工作区之外（拔掉副屏/历史位置失效/被拖出屏幕），
+/// show 之后用户既看不见也点不到，表现为「点击悬浮没反应、窗口找不到」。
+/// 检测到完全离屏时拉回居中。
+fn ensure_on_screen(w: &tauri::WebviewWindow) {
+    let Ok(pos) = w.outer_position() else { return };
+    let Ok(size) = w.outer_size() else { return };
+    let Ok(monitors) = w.available_monitors() else { return };
+    let (x, y, rw, rh) = (pos.x, pos.y, size.width as i32, size.height as i32);
+    // 与任一工作区至少有 60×60 的可见交集才算「找得到」
+    let inside = monitors.iter().any(|m| {
+        let wa = m.work_area();
+        let (mx, my) = (wa.position.x, wa.position.y);
+        let (mw, mh) = (wa.size.width as i32, wa.size.height as i32);
+        x + rw > mx + 60 && x < mx + mw - 60 && y + rh > my + 60 && y < my + mh - 60
+    });
+    if !inside {
+        let _ = w.center();
+    }
 }
 
 // macOS/Linux 旧实现（每服务独立窗口）已移除：需求统一为单共享悬浮窗，

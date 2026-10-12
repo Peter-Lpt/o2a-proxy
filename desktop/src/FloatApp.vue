@@ -106,6 +106,7 @@ function onFloatVisible(visible: boolean) {
   floatVisible.value = visible;
   if (visible && !was) {
     refresh();
+    scheduleFit(900);
   }
 }
 
@@ -349,6 +350,7 @@ function onVisibility() {
 
 // 记忆悬浮窗尺寸：用户缩放后写入 localStorage，下次启动恢复
 function onWinResize() {
+  if (!autoFitting) lastUserResize = Date.now();
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => {
     try {
@@ -368,12 +370,40 @@ function restoreFloatSize() {
   } catch (_) {}
 }
 
+// —— 内容自适应高度：feed 行少时窗口下方大片空白，自动收缩到内容高（只缩不涨）。
+// 用户手动拖拽后 5s 内不抢高度；自身 set_size 触发的 resize 不算手动。
+let autoFitting = false;
+let lastUserResize = 0;
+let fitTimer: any = null;
+function scheduleFit(delay = 700) {
+  clearTimeout(fitTimer);
+  fitTimer = setTimeout(fitToContent, delay);
+}
+function fitToContent() {
+  if (autoFitting || document.hidden || !floatVisible.value) return;
+  if (Date.now() - lastUserResize < 5000) return;
+  const root = document.querySelector(".float");
+  const head = root?.querySelector(".head") as HTMLElement | null;
+  const hero = root?.querySelector(".hero") as HTMLElement | null;
+  const feed = root?.querySelector(".feed") as HTMLElement | null;
+  if (!head || !hero || !feed) return;
+  // 26 = .float 上下 inset 12 + 边框/呼吸 14
+  const need = Math.ceil(head.offsetHeight + hero.offsetHeight + feed.scrollHeight + 26);
+  if (window.innerHeight - need > 40) {
+    autoFitting = true;
+    api.setFloatSize(window.innerWidth, Math.max(170, need)).catch(() => {});
+    setTimeout(() => { autoFitting = false; }, 800);
+  }
+}
+
 onMounted(() => {
   theme.value = applyTheme();
   window.addEventListener("storage", onStorage);
   document.addEventListener("visibilitychange", onVisibility);
   window.addEventListener("resize", onWinResize);
   restoreFloatSize();
+  scheduleFit(1500);
+  watch(records, () => scheduleFit());
   // 主题跨窗口同步：面板/悬浮窗任一侧切换，另一侧立即跟随
   listen<string>("o2a-theme", (e) => {
     const t = e.payload as Theme;
@@ -413,6 +443,7 @@ onUnmounted(() => {
   document.removeEventListener("visibilitychange", onVisibility);
   window.removeEventListener("resize", onWinResize);
   clearTimeout(resizeTimer);
+  clearTimeout(fitTimer);
   unlistenFloat?.();
   unlistenSwitch?.();
   timers.forEach(clearInterval);
@@ -487,7 +518,7 @@ onUnmounted(() => {
 }
 .x:hover { background: var(--bg3); color: var(--text); }
 /* 今日总览 hero（与主面板同一视觉语言） */
-.hero { flex: none; padding: 2px 10px 4px; font-variant-numeric: tabular-nums; }
+.hero { flex: none; padding: 5px 10px 4px; font-variant-numeric: tabular-nums; }
 .hero-main { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .hero-num {
   font-size: 18px; font-weight: 700; line-height: 1.15;

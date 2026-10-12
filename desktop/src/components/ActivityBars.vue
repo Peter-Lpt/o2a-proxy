@@ -48,11 +48,15 @@ function bucketize(): { count: number; sumRate: number }[] {
   const n = nBuckets.value;
   const bs = bucketSec.value * 1000;
   const buckets = Array.from({ length: n }, () => ({ count: 0, sumRate: 0 }));
-  const now = Date.now();
+  // 桶边界对齐墙上时钟（epoch 的 15s 整数倍 = :00/:15/:30/:45），而不是「绘制时刻」的相对分桶。
+  // 相对分桶的坑：now 每次重绘都在走，5s 轮询一旦跨过 15s 边界，所有记录整体换桶，
+  // 中间桶的颜色/高度会突然跳变（用户看到的「错位异常」）。绝对分桶下，
+  // 同一条记录在桶边界前无论重绘多少次都落在同一桶、像素完全一致，整排只在边界处左移一格。
+  const nowSlot = Math.floor(Date.now() / bs);
   for (const r of props.records || []) {
     const ts = Date.parse(String(r.timestamp || "").replace(" ", "T"));
     if (!Number.isFinite(ts)) continue;
-    const idx = Math.floor((now - ts) / bs);
+    const idx = nowSlot - Math.floor(ts / bs);
     if (idx < 0 || idx >= n) continue; // 窗口外（含未来时钟偏差）丢弃
     const b = buckets[n - 1 - idx]; // 右端 = 最新
     b.count += 1;
@@ -79,6 +83,16 @@ function draw() {
   ctx.clearRect(0, 0, w, h);
 
   const buckets = bucketize();
+  // 空窗期（窗口内无任何请求）：整排 2px 灰点既难看又像渲染故障，
+  // 改为一行居中提示，明确表达「静默」而非「坏了」。
+  if (!buckets.some((b) => b.count > 0)) {
+    ctx.fillStyle = cssVar("--muted-2", "#8b93a3");
+    ctx.font = "9.5px ui-monospace, Menlo, monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(`近${spanLabel.value}无调用`, w / 2, h / 2);
+    return;
+  }
   const colors: Record<string, string> = {
     good: cssVar("--green", "#1fab6b"),
     mid: cssVar("--amber", "#f5a623"),
