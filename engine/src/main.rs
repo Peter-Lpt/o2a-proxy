@@ -19,6 +19,7 @@ mod handlers;
 #[cfg(test)]
 mod m4_tests;
 mod m5_quota;
+mod net;
 mod proxy;
 #[cfg(test)]
 mod proxy_tests;

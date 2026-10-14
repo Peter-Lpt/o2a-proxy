@@ -45,7 +45,7 @@ pub(super) async fn assemble_entry_state(
             .filter(|s| !s.is_entry())
             .collect();
     let members = crate::pick_by_accounts(services, &cfg.accounts);
-    let upstream = fetch_upstream_names(&accounts, timeout).await;
+    let upstream = fetch_upstream_names(&accounts, timeout, &engine.proxy).await;
     let directs = account_direct_services(&accounts, &members, &top_token);
 
     let mut states: Vec<Arc<ServiceState>> = Vec::new();

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use o2a_config::Account;
+use o2a_config::{Account, ProxySettings};
 
 use super::state::{account_display, account_key};
 
@@ -61,7 +61,13 @@ pub struct UpstreamFetch {
 ///
 /// `timeout` 由 [`upstream_timeout`] 从 `entry.upstream_timeout_ms` 解析；拉取结束后按账号
 /// 汇总一条结论（成功 N / 失败 M，失败时列出显示名），失败可见性不靠调用方拼装。
-pub async fn fetch_upstream_names(accounts: &[Account], timeout: Duration) -> UpstreamFetch {
+/// `proxy` 是引擎启动时解析的出网代理（顶层 `proxy` 块）：拉起时若所需上游在墙外，
+/// 这一处漏了代理会在入口装配阶段静默少一批模型名。
+pub async fn fetch_upstream_names(
+    accounts: &[Account],
+    timeout: Duration,
+    proxy: &ProxySettings,
+) -> UpstreamFetch {
     let mut jobs = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
     for a in accounts {
@@ -85,10 +91,10 @@ pub async fn fetch_upstream_names(accounts: &[Account], timeout: Duration) -> Up
             continue;
         }
         let api_key = a.api_key.clone();
-        let job =
-            tokio::spawn(
-                async move { fetch_models_once(&url, &api_key, timeout, anthropic).await },
-            );
+        let proxy = proxy.clone();
+        let job = tokio::spawn(async move {
+            fetch_models_once(&url, &api_key, timeout, anthropic, &proxy).await
+        });
         jobs.push((key, label, job));
     }
     let total = jobs.len();
@@ -160,8 +166,10 @@ async fn fetch_models_once(
     api_key: &str,
     timeout: Duration,
     anthropic: bool,
+    proxy: &ProxySettings,
 ) -> Option<Vec<String>> {
-    let client = reqwest::Client::builder().timeout(timeout).build().ok()?;
+    // 一次性 client 也要挂代理：墙外网关的模型列表拉不到，入口会静默少一批可选模型名
+    let client = crate::net::one_shot_client(proxy, timeout)?;
     let mut req = client.get(url);
     req = if anthropic {
         req.header("x-api-key", api_key.trim())

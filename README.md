@@ -45,7 +45,7 @@ flowchart LR
 |---|---|
 | `engine/` | **引擎二进制 `o2a-engine`**：单进程 tokio 事件循环承载所有服务端口，reqwest 连接池复用上游连接，客户端断开立即取消上游 |
 | `crates/o2a-convert` | **协议转换**：Anthropic ↔ OpenAI Chat / Responses 互转、整包透传、思考深度映射、流式翻译器 |
-| `crates/o2a-config` | **配置模型**：账号/服务体系、config.json / auth.json 加载与旧格式迁移、路径解析、`retry` 块解析 |
+| `crates/o2a-config` | **配置模型**：账号/服务体系、config.json / auth.json 加载与旧格式迁移、路径解析、`retry` / `proxy` 块解析 |
 | `crates/o2a-retry` | **上游重试**：厂商无关的判定/退避/重放核心 + 千问 429 判据表（按需注入） |
 | `crates/o2a-stats` | **缓存统计**：JSONL 记录 + 小时聚合 + 计费重放 + 账号归并 |
 | `crates/o2a-quota` | **订阅额度**：适配器注册表（codex / openrouter / opencode-go / zai / local 等 8 个） |
@@ -209,6 +209,37 @@ o2a-engine                      # 读 /etc/o2a-proxy/config.json
 > **账号级默认值的作用范围**：`max_tokens` / `context_1m` / `thinking_mode` / `pricing` 是**账号自身**的属性，
 > 作用于「账号下没有可用服务」时由聚合入口合成的**账号直达**转发单元；账号下已有服务时以该服务的同名字段为准（服务级优先）。
 > 类型不合法（例如 `pricing` 写成数组）只会被忽略并告警，不会改变其它字段的行为。
+
+### 出网代理（顶层 `proxy`）
+
+**背景**：代理软件不开 TUN 模式时，只有「认系统代理」（Windows WinHTTP/IE、macOS 系统代理）或「认 `*_PROXY` 环境变量」的进程才走代理。
+reqwest 属于后者，而它**不读** Windows 的 WinHTTP/IE 设置；代理软件默认也不写环境变量——于是引擎静默直连，
+墙外上游必然失败（实测 `opencode.ai` 直连 504 不可达，经代理则可达）。这个块给出的是一条显式、可复现、启动时能打日志的路径。
+
+```json
+{
+  "_readme_proxy": "可选。开启后所有上游请求（含统一入口拉 /models）都经该代理发出。",
+  "proxy": {
+    "enabled": true,
+    "url": "http://127.0.0.1:6789",
+    "no_proxy": []
+  }
+}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `proxy.enabled` | 缺省 `false`：完全不参与 reqwest 的代理决策（保留原生 `*_PROXY` 语义，老配置行为一字不变） |
+| `proxy.url` | 代理地址，`http://` 与 `socks5://` 都支持（Clash 的 mixed-port 两种协议都吃）；漏写 scheme 会被补成 `http://` |
+| `proxy.no_proxy` | 不走代理的目标（域名/后缀/IP/CIDR）；缺省沿用 `NO_PROXY` 环境变量，且**恒**自动补 `127.0.0.1` / `localhost` / `::1`（本地上游不能被代理吞掉） |
+
+- **环境变量优先**：`O2A_PROXY_URL` > `HTTPS_PROXY` > `HTTP_PROXY` > `ALL_PROXY`（含小写写法）——任一命中即视同启用，`proxy.url` 可留空。
+- **生效范围**：各服务转发的上游 client + 统一入口拉 `/models` 的一次性 client；启动日志固定打印一行结论
+  （`[proxy] 上游出网代理: …` / `未配置上游出网代理：直连` / 非法地址按直连处理）。
+- **非法地址**（如 `http://`）只告警并按直连处理，不会让服务起不来；**改动需重启进程**。
+
+> 与 Clash 的关系：TUN 开启时流量本来就被路由进内核（引擎走不走代理端口都可达）；关掉 TUN 只留 mixed-port 时，
+> 才必须靠这个块——此时 `proxy.url` 填 Clash 的 `mixed-port`（Clash 默认 7890，本机配置为 6789）。
 
 > **兼容**：旧格式（`services[].openai_base_url` / `openai_api_key` 内嵌，`mode` 字段）读取时自动迁移为账号结构，无需手动改配置。
 
@@ -425,6 +456,7 @@ export ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-haiku-4-5   # 指向某个别名键
 | `entry.*`（参与账号、白名单、主模型、重名收窄、凭证） | 热加载 | 入口名字表整体重建 |
 | `entry.port` / `services[].listen_address` / `listen_host` | 换端口重启 | 入口与普通服务同一套 diff：先在新端口起、再停旧端口，短暂双监听 |
 | 顶层 `retry`（重试设置） | 重启进程 | 启动时解析一次并注入各服务实例 |
+| 顶层 `proxy`（出网代理） | 重启进程 | 启动时解析一次并注入各服务与统一入口的上游 client |
 | `cache_stats_*` | 重启进程 | 统计目录与保留期在进程启动时确定 |
 | `pricing.json` / `plans.json` | 热加载 | 保存后一并触发定价缓存清理 |
 

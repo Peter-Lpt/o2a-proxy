@@ -23,6 +23,9 @@ pub const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(120);
 /// 非流式响应体整体读取上限。
 pub const BODY_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// error chain 拼接深度上限（防病态自引用链把日志打爆）。
+const ERROR_CHAIN_DEPTH: usize = 8;
+
 /// 上游调用失败（请求级统一分类）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpstreamFailure {
@@ -35,7 +38,12 @@ pub enum UpstreamFailure {
     /// 响应体读取失败（连接被重置、压缩流损坏等）。
     Read(String),
     /// 建连/发送阶段失败（DNS、TLS、连接被拒等）。
-    Send(String),
+    ///
+    /// 分两段是因为它们服务不同读者：`msg` 是 reqwest 顶层文案（客户端与统计沿用旧口径，不变），
+    /// `chain` 是 `.source()` 递归链（只进日志）。只留顶层文案时，
+    /// 「error sending request for url (…)」看不出是 DNS、TLS 还是连接被拒——本次线上失败
+    /// 正是因此只能靠外部抓包才定位。
+    Send { msg: String, chain: String },
 }
 
 impl UpstreamFailure {
@@ -46,7 +54,31 @@ impl UpstreamFailure {
             Self::Body => "upstream body read timeout (300s)".to_string(),
             Self::FirstByte => "upstream stream first byte timeout (120s)".to_string(),
             Self::Read(e) => format!("upstream read failed: {e}"),
-            Self::Send(e) => format!("upstream request failed: {e}"),
+            Self::Send { msg, .. } => format!("upstream request failed: {msg}"),
+        }
+    }
+
+    /// 日志文案：比 [`Self::message`] 更详细（带 error chain），客户端与统计不占用这份细节。
+    pub fn detail(&self) -> String {
+        match self {
+            Self::Send { chain, .. } => format!("upstream request failed: {chain}"),
+            other => other.message(),
+        }
+    }
+
+    /// 是否属于连接层瞬态失败（可安全重放）。
+    ///
+    /// 只认 [`Self::Send`]：它发生在请求尚未得到任何响应时。`Headers` 超时的重放会把下游等待
+    /// 翻倍（上游已经卡了 120s），`Read`/`FirstByte`/`Body` 都发生在响应头到达之后，语义不同。
+    pub fn transient(&self) -> bool {
+        matches!(self, Self::Send { .. })
+    }
+
+    /// 从 reqwest 错误构造：顶层文案进 `msg`，递归 source 链进 `chain`。
+    pub fn from_send(e: &reqwest::Error) -> Self {
+        Self::Send {
+            msg: e.to_string(),
+            chain: error_chain(e),
         }
     }
 
@@ -56,11 +88,35 @@ impl UpstreamFailure {
     }
 }
 
+/// 递归 `.source()` 拼出完整错误链（`: ` 连接，重复层去重，深度封顶 [`ERROR_CHAIN_DEPTH`]）。
+pub fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    let mut depth = 0;
+    while let Some(e) = cur {
+        if depth >= ERROR_CHAIN_DEPTH {
+            parts.push("...".to_string());
+            break;
+        }
+        let text = e.to_string();
+        // reqwest 的 Display 常已包含 source 文案，重复层不再堆叠
+        if parts.last().map(|p| *p == text).unwrap_or(false) {
+            cur = e.source();
+            depth += 1;
+            continue;
+        }
+        parts.push(text);
+        cur = e.source();
+        depth += 1;
+    }
+    parts.join(": ")
+}
+
 /// 发出上游请求，带响应头超时。不覆盖响应体（流式由各自的读间隔/首字节上限约束）。
 pub async fn send_timed(rb: reqwest::RequestBuilder) -> Result<reqwest::Response, UpstreamFailure> {
     match tokio::time::timeout(HEADERS_TIMEOUT, rb.send()).await {
         Ok(Ok(resp)) => Ok(resp),
-        Ok(Err(e)) => Err(UpstreamFailure::Send(e.to_string())),
+        Ok(Err(e)) => Err(UpstreamFailure::from_send(&e)),
         Err(_) => Err(UpstreamFailure::Headers),
     }
 }
@@ -134,5 +190,53 @@ mod tests {
             UpstreamFailure::Read("reset".into()).message(),
             "upstream read failed: reset"
         );
+        // Send 的客户端文案口径保持不变（只换了内部结构）
+        let send = UpstreamFailure::Send {
+            msg: "error sending request for url (https://example.com)".into(),
+            chain: "error sending request for url (https://example.com): tls handshake eof".into(),
+        };
+        assert_eq!(
+            send.message(),
+            "upstream request failed: error sending request for url (https://example.com)"
+        );
+        // 只有 Send 算连接层瞬态，可重放
+        assert!(send.transient());
+        assert!(!UpstreamFailure::Headers.transient());
+        assert!(!UpstreamFailure::Read("reset".into()).transient());
+        assert!(!UpstreamFailure::FirstByte.transient());
+    }
+
+    /// error chain 递归拼接：顶层 → 最深 source，重复层去重
+    #[test]
+    fn error_chain_walks_sources() {
+        #[derive(Debug)]
+        struct E {
+            msg: &'static str,
+            src: Option<Box<E>>,
+        }
+        impl std::fmt::Display for E {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.msg)
+            }
+        }
+        impl std::error::Error for E {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.src
+                    .as_ref()
+                    .map(|b| b.as_ref() as &(dyn std::error::Error + 'static))
+            }
+        }
+
+        let err = E {
+            msg: "outer",
+            src: Some(Box::new(E {
+                msg: "mid",
+                src: Some(Box::new(E {
+                    msg: "root",
+                    src: None,
+                })),
+            })),
+        };
+        assert_eq!(error_chain(&err), "outer: mid: root");
     }
 }

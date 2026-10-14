@@ -266,6 +266,9 @@ pub struct EngineState {
     pub quota_cache: o2a_quota::base::TTLCache,
     /// 引擎侧自动重试设置（顶层 `retry` 块；缺省关闭 = 保持透传语义）。
     pub retry: o2a_config::RetrySettings,
+    /// 上游出网代理（顶层 `proxy` 块，env 优先；缺省关闭 = 直连）。
+    /// 启动时解析一次并注入各服务实例的出网 client，与 `retry` 同生命周期。
+    pub proxy: o2a_config::ProxySettings,
     /// 启动参数 `--entry-accounts`：仅在配置未指定参与账号时作为兜底。
     pub entry_cli_members: Vec<String>,
 }
@@ -288,6 +291,10 @@ impl EngineState {
         } else {
             None
         };
+        let proxy = o2a_config::resolve_proxy_settings(&cfg_raw);
+        // 生效代理在启动日志里必须有一行结论（关闭 / 生效 / 非法回退都明说）：
+        // 「以为走了代理」这种静默是本次故障排查最大的成本。
+        crate::net::log_effective_proxy(&proxy);
         Ok(Self {
             config_path,
             filter,
@@ -296,22 +303,28 @@ impl EngineState {
             stats,
             quota_cache: o2a_quota::base::TTLCache::new(60),
             retry: o2a_config::resolve_retry_settings(&cfg_raw),
+            proxy,
             entry_cli_members: Vec::new(),
         })
     }
 
     /// 构造服务状态（不绑定端口；统一入口装载用）。
+    ///
+    /// 出网 client 在这里被换成带代理的一份：`with_sink` 建的是「无代理默认客户端」
+    /// （测试路径直接用它，不该被机器上的代理配置影响），生产路径由引擎统一注入。
     pub fn build_service_state(self: &Arc<Self>, svc: Service) -> Arc<ServiceState> {
         match &self.stats {
             Some(reg) => {
                 let mut s =
                     ServiceState::with_stats_registry(svc, Some(Arc::downgrade(self)), reg.clone());
                 s.retry = self.retry.clone();
+                s.client = crate::net::upstream_client(&self.proxy);
                 Arc::new(s)
             }
             None => {
                 let mut s = ServiceState::new(svc, Some(Arc::downgrade(self)));
                 s.retry = self.retry.clone();
+                s.client = crate::net::upstream_client(&self.proxy);
                 Arc::new(s)
             }
         }

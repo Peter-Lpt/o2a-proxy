@@ -15,7 +15,7 @@ use serde_json::json;
 use crate::handlers::{error_response, openai_error_response};
 use crate::proxy::stats_meta;
 use crate::state::ServiceState;
-use crate::upstream::{clip, send_timed};
+use crate::upstream::{clip, send_timed, UpstreamFailure};
 
 /// 失败响应的形状：三条链路各自的错误体风格。
 #[derive(Clone, Copy)]
@@ -70,11 +70,12 @@ pub enum Forwarded {
 ///
 /// 首字节下发前的两类失败（发送失败、重试耗尽）都在这里落账，任何一条链路都不会漏统计。
 pub async fn forward_with_retry(st: &ServiceState, svc: &Service, f: Forward<'_>) -> Forwarded {
-    let up = match send_timed((f.rebuild)()).await {
+    let up = match send_with_connection_retry(st, &f).await {
         Ok(r) => r,
         Err(fail) => {
             let msg = fail.message();
-            tracing::error!("{} {msg}", f.tag);
+            // 日志打完整 error chain（DNS/TLS/reset 分得清）；客户端文案与统计口径不变
+            tracing::error!("{} {}", f.tag, fail.detail());
             log_extra(&f);
             // 响应头尚未发出，按失败分类回 502
             st.stats.record(
@@ -133,5 +134,204 @@ pub async fn forward_with_retry(st: &ServiceState, svc: &Service, f: Forward<'_>
 fn log_extra(f: &Forward<'_>) {
     if let Some(summary) = &f.extra_log {
         tracing::error!("Sent request: {summary}");
+    }
+}
+
+/// 发一次上游请求：连接层瞬态失败按 `retry` 预算退避重放。
+///
+/// 与 [`o2a_retry::retry_upstream`]（面向 HTTP 状态码）互补：那条路径的前提是「已经拿到响应」，
+/// 而连接层失败（DNS / TLS / 连接被拒 / 对端 reset）此前是**直接 502、不重试**的——今天线上
+/// 那 10 次 `error sending request` 全部落在这条无重试路径上。两者共用同一份 `RetrySettings`
+/// 与同一套退避口径（[`o2a_retry::Backoff`]），但各自独立计算预算：HTTP 级重放意味着上游已经
+/// 答复过，连接层重放意味着连答复都没有，混在一起计数会掩盖各自的真实次数。
+///
+/// 只重放连接层失败：`Headers` 重放会把下游等待翻倍（上游已经卡满 120s），`Read` / `FirstByte`
+/// / `Body` 均发生在响应头到达之后，重放语义不同。重放的前提也仍是「尚未向客户端下发任何字节」
+/// （本函数返回前不写响应体），符合 `docs/retry-design.md` 的 POST 重放约定。
+async fn send_with_connection_retry(
+    st: &ServiceState,
+    f: &Forward<'_>,
+) -> Result<reqwest::Response, UpstreamFailure> {
+    let settings = st.retry.clone();
+    let backoff = o2a_retry::Backoff::from_settings(&settings);
+    let mut retries = 0usize;
+    loop {
+        match send_timed((f.rebuild)()).await {
+            Ok(resp) => return Ok(resp),
+            Err(fail) => {
+                if !settings.enabled || !fail.transient() {
+                    return Err(fail);
+                }
+                // 与 retry_upstream 同口径：next_attempt = retries + 1，exhausted 即放弃
+                let next_attempt = retries + 1;
+                if backoff.exhausted(next_attempt) {
+                    tracing::warn!(
+                        "{} 连接层失败，重试预算已耗尽（max_attempts={}）：{}",
+                        f.tag,
+                        settings.max_attempts,
+                        fail.detail()
+                    );
+                    return Err(fail);
+                }
+                let wait = backoff.delay(next_attempt, None);
+                tracing::warn!(
+                    "{} 连接层失败，{}ms 后重放（第 {}/{} 次）：{}",
+                    f.tag,
+                    wait.as_millis(),
+                    next_attempt,
+                    settings.max_attempts,
+                    fail.detail()
+                );
+                tokio::time::sleep(wait).await;
+                retries += 1;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// 桩上游：前 `fail_first` 个连接建立后立即断开（制造连接层失败），其后回 200 空 JSON。
+    /// 返回 (base_url, accept 计数)——计数即「上游看到的发送次数」，是重放行为的直接证据。
+    async fn spawn_flaky_upstream(fail_first: usize) -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let counter = accepts.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                if n < fail_first {
+                    // 立刻断开：客户端在发送阶段拿到连接层错误（UpstreamFailure::Send）
+                    drop(sock);
+                    continue;
+                }
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                          Content-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await;
+            }
+        });
+        (format!("http://{addr}"), accepts)
+    }
+
+    /// 退避取最小档（1ms），让重放用例毫秒级跑完。
+    fn tiny_retry(enabled: bool, max_attempts: usize) -> o2a_config::RetrySettings {
+        o2a_config::RetrySettings {
+            enabled,
+            max_attempts,
+            base_ms: 1,
+            max_ms: 2,
+        }
+    }
+
+    fn fixture_state(retry: o2a_config::RetrySettings) -> (Arc<ServiceState>, Service) {
+        let svc = crate::testutil::service_fixture(
+            "svc-fwd",
+            o2a_config::ClientKind::Openai,
+            Some(o2a_config::OpenaiApi::OpenaiCompletions),
+            String::new(),
+            String::new(),
+        );
+        let st = Arc::new(ServiceState::with_retry(svc.clone(), None, retry));
+        (st, svc)
+    }
+
+    /// 直连（不吃环境变量里的代理）：测试目标恒为回环。
+    fn direct_client() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
+    /// 连接层瞬态失败 → 退避重放 → 成功：下游拿到 200，上游共收到 3 次（2 失败 + 1 成功）。
+    #[tokio::test]
+    async fn connection_failure_is_replayed_and_succeeds() {
+        let (addr, accepts) = spawn_flaky_upstream(2).await;
+        let (st, svc) = fixture_state(tiny_retry(true, 3));
+        let client = direct_client();
+        let url = format!("{addr}/v1/chat/completions");
+        let rebuild = move || client.get(&url);
+        let f = Forward {
+            tag: "[test]",
+            shape: ErrorShape::Openai,
+            classify: o2a_retry::classify,
+            model: "m",
+            req_start: Instant::now(),
+            extra_log: None,
+            rebuild: &rebuild,
+        };
+        match forward_with_retry(&st, &svc, f).await {
+            Forwarded::Upstream(r) => assert_eq!(r.status(), StatusCode::OK),
+            Forwarded::Failed(r) => panic!("重放后应成功，实际 {}", r.status()),
+        }
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            3,
+            "上游应收到 2 次失败 + 1 次成功"
+        );
+    }
+
+    /// 重试关闭（缺省语义）：连接层失败仍是单发 502，不改变透传行为。
+    #[tokio::test]
+    async fn connection_failure_without_retry_is_single_shot_502() {
+        let (addr, accepts) = spawn_flaky_upstream(1).await;
+        let (st, svc) = fixture_state(tiny_retry(false, 3));
+        let client = direct_client();
+        let url = format!("{addr}/v1/chat/completions");
+        let rebuild = move || client.get(&url);
+        let f = Forward {
+            tag: "[test]",
+            shape: ErrorShape::Openai,
+            classify: o2a_retry::classify,
+            model: "m",
+            req_start: Instant::now(),
+            extra_log: None,
+            rebuild: &rebuild,
+        };
+        match forward_with_retry(&st, &svc, f).await {
+            Forwarded::Failed(r) => assert_eq!(r.status(), StatusCode::BAD_GATEWAY),
+            Forwarded::Upstream(_) => panic!("连接层失败不该被当成成功"),
+        }
+        assert_eq!(accepts.load(Ordering::SeqCst), 1, "重试关闭时只发一次");
+    }
+
+    /// 预算耗尽：一直连接层失败时，总发送次数 = 1 + max_attempts（与 HTTP 级重试同口径），
+    /// 不无限重放。
+    #[tokio::test]
+    async fn connection_retry_budget_is_bounded() {
+        let (addr, accepts) = spawn_flaky_upstream(usize::MAX).await;
+        let (st, svc) = fixture_state(tiny_retry(true, 3));
+        let client = direct_client();
+        let url = format!("{addr}/v1/chat/completions");
+        let rebuild = move || client.get(&url);
+        let f = Forward {
+            tag: "[test]",
+            shape: ErrorShape::Openai,
+            classify: o2a_retry::classify,
+            model: "m",
+            req_start: Instant::now(),
+            extra_log: None,
+            rebuild: &rebuild,
+        };
+        match forward_with_retry(&st, &svc, f).await {
+            Forwarded::Failed(r) => assert_eq!(r.status(), StatusCode::BAD_GATEWAY),
+            Forwarded::Upstream(_) => panic!("桩上游从不回 200"),
+        }
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            4,
+            "1 次首发 + max_attempts=3 次重放"
+        );
     }
 }

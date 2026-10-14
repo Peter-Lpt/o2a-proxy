@@ -316,3 +316,106 @@ fn parse_account_defaults_all_fields_together() {
         Some(json!({"mode": "subscription", "plan": "glm"}))
     );
 }
+
+/// 无 `proxy` 块、无环境变量 → 缺省关闭（老配置语义一字不变），但回环恒在 no_proxy 里。
+#[test]
+fn resolve_proxy_settings_defaults_off_with_loopback_no_proxy() {
+    let cfg = serde_json::json!({"services": []});
+    let p = super::settings::resolve_proxy_settings_with(&cfg, |_| None);
+    assert!(!p.enabled);
+    assert!(p.url.is_empty());
+    assert_eq!(p.no_proxy, vec!["127.0.0.1", "localhost", "::1"]);
+}
+
+/// 合法配置块：地址 trim、no_proxy 去重且回环自动补齐（用户写漏也不会把本地上游代理掉）。
+#[test]
+fn resolve_proxy_settings_parses_block_and_fills_loopback() {
+    let cfg = serde_json::json!({
+        "proxy": {
+            "enabled": true,
+            "url": "  http://127.0.0.1:6789  ",
+            "no_proxy": ["api.internal", " 10.0.0.0/8 ", "", "127.0.0.1"]
+        }
+    });
+    let p = super::settings::resolve_proxy_settings_with(&cfg, |_| None);
+    assert!(p.enabled);
+    assert_eq!(p.url, "http://127.0.0.1:6789");
+    // 空项丢弃、重复项不出现；缺的 localhost / ::1 补在尾部
+    assert_eq!(
+        p.no_proxy,
+        vec![
+            "api.internal",
+            "10.0.0.0/8",
+            "127.0.0.1",
+            "localhost",
+            "::1"
+        ]
+    );
+}
+
+/// 非法值回退默认：类型错的字段告警后按未配置处理，不 panic、不半启用。
+#[test]
+fn resolve_proxy_settings_invalid_fields_fall_back() {
+    // enabled 类型错 → false；url 类型错 → 空
+    let cfg = serde_json::json!({"proxy": {"enabled": "yes", "url": 6789}});
+    let p = super::settings::resolve_proxy_settings_with(&cfg, |_| None);
+    assert!(!p.enabled);
+    assert!(p.url.is_empty());
+
+    // enabled=true 但 url 缺失/为空 → 按直连处理（半启用比没配更难排查）
+    let cfg = serde_json::json!({"proxy": {"enabled": true, "url": "   "}});
+    let p = super::settings::resolve_proxy_settings_with(&cfg, |_| None);
+    assert!(!p.enabled);
+}
+
+/// 环境变量优先于配置块：`O2A_PROXY_URL` > `HTTPS_PROXY`，命中即启用。
+#[test]
+fn resolve_proxy_settings_env_url_wins() {
+    let cfg = serde_json::json!({
+        "proxy": {"enabled": true, "url": "http://from-config:1"}
+    });
+    let p = super::settings::resolve_proxy_settings_with(&cfg, |k| match k {
+        "O2A_PROXY_URL" => Some("http://from-o2a:2".to_string()),
+        "HTTPS_PROXY" => Some("http://from-https:3".to_string()),
+        _ => None,
+    });
+    assert!(p.enabled);
+    assert_eq!(p.url, "http://from-o2a:2");
+
+    // 只有 HTTPS_PROXY 时也启用（代理软件常用 env 派发，配置块可以留空）
+    let cfg = serde_json::json!({"proxy": {"enabled": false}});
+    let p = super::settings::resolve_proxy_settings_with(&cfg, |k| match k {
+        "HTTPS_PROXY" => Some("http://from-https:3".to_string()),
+        _ => None,
+    });
+    assert!(p.enabled);
+    assert_eq!(p.url, "http://from-https:3");
+}
+
+/// 配置块里没写 no_proxy 时沿用 NO_PROXY 环境变量（显式 .proxy 会丢 reqwest 自带的 env 解析），
+/// 逗号切分 + 去空 + 补回环。
+#[test]
+fn resolve_proxy_settings_no_proxy_from_env() {
+    let cfg = serde_json::json!({"proxy": {"enabled": true, "url": "http://p:1"}});
+    let p = super::settings::resolve_proxy_settings_with(&cfg, |k| match k {
+        "NO_PROXY" => Some("a.com, b.com ,, ::1".to_string()),
+        _ => None,
+    });
+    assert_eq!(
+        p.no_proxy,
+        vec!["a.com", "b.com", "::1", "127.0.0.1", "localhost"]
+    );
+
+    // 配置块显式写了 no_proxy → 环境变量不参与（本地覆盖明确写下的意图）
+    let cfg = serde_json::json!({
+        "proxy": {"enabled": true, "url": "http://p:1", "no_proxy": ["only.local"]}
+    });
+    let p = super::settings::resolve_proxy_settings_with(&cfg, |k| match k {
+        "NO_PROXY" => Some("a.com".to_string()),
+        _ => None,
+    });
+    assert_eq!(
+        p.no_proxy,
+        vec!["only.local", "127.0.0.1", "localhost", "::1"]
+    );
+}

@@ -132,6 +132,123 @@ pub fn resolve_retry_settings(config: &Value) -> RetrySettings {
     }
 }
 
+/// 回环目标：代理本机地址没有意义。
+///
+/// 缺省恒直连，且用户写的 `no_proxy` 里缺了也自动补上——本地上游（如 wb 的
+/// `http://127.0.0.1:8788`）被代理吞掉时表现为「本地服务明明在跑却一直 502」，
+/// 比代理没生效更难排查。
+const LOOPBACK_NO_PROXY: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
+
+/// 顶层可选 `proxy` 块：引擎出网代理（缺省关闭 = 不碰 reqwest 的代理决策）。
+///
+/// 为什么需要它：不开 TUN 时，只有认系统代理 / `*_PROXY` 环境变量的进程才走代理，而 reqwest
+/// **不读** Windows WinHTTP / IE 设置（`Internet Settings\ProxyServer`），代理软件默认也不写
+/// 环境变量——引擎于是直连。对墙外上游（opencode.ai 实测直连 504 不可达）必然失败。
+/// 这里给出一个显式、可复现、启动时能打日志的代理入口。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxySettings {
+    /// 是否启用（缺省 false：完全不碰 builder，保留 reqwest 原生 `*_PROXY` 语义）。
+    pub enabled: bool,
+    /// 代理地址；`http://` 与 `socks5://` 都支持（Clash 的 mixed-port 两种协议都吃）。
+    pub url: String,
+    /// 不走代理的目标（NO_PROXY 语义：域名 / 后缀 / IP / CIDR）；回环地址恒在列。
+    pub no_proxy: Vec<String>,
+}
+
+impl Default for ProxySettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: String::new(),
+            no_proxy: LOOPBACK_NO_PROXY.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+}
+
+/// 解析顶层 `proxy` 块：环境变量优先于 config（与 [`resolve_stats_settings`] 同语义）。
+///
+/// - 地址：`O2A_PROXY_URL` > `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`（含小写写法）> `proxy.url`；
+///   任一环境变量命中即视为启用（代理软件常用 env 派发，配置块可留空）。
+/// - `no_proxy`：`proxy.no_proxy` 优先，缺省沿用 `NO_PROXY` 环境变量；两者都会补上回环地址。
+///   （必须由我们解析：显式 `.proxy(...)` 会让 reqwest 关掉系统代理探测，连 env 的 NO_PROXY 一起丢。）
+/// - 非法值（类型错 / 启用但地址为空）一律告警 + 按直连处理，对齐本项目「非法字段回退默认」风格。
+pub fn resolve_proxy_settings(config: &Value) -> ProxySettings {
+    resolve_proxy_settings_with(config, crate::paths::env_value)
+}
+
+/// [`resolve_proxy_settings`] 的实现体，环境变量查询走参数以便单测（读进程环境在并行测试里是竞争源）。
+pub(super) fn resolve_proxy_settings_with(
+    config: &Value,
+    env: impl Fn(&str) -> Option<String>,
+) -> ProxySettings {
+    let block = config.get("proxy").and_then(Value::as_object);
+
+    let env_url = [
+        "O2A_PROXY_URL",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .find_map(|key| env(key));
+
+    let (enabled, url) = match env_url {
+        Some(u) => (true, u),
+        None => {
+            let enabled = block
+                .and_then(|b| b.get("enabled"))
+                .map(|v| {
+                    v.as_bool().unwrap_or_else(|| {
+                        tracing::warn!("[config] proxy.enabled 非法（需为布尔），回退默认 false");
+                        false
+                    })
+                })
+                .unwrap_or(false);
+            let url = match block.and_then(|b| b.get("url")) {
+                Some(v) => v.as_str().map(|s| s.trim().to_string()).unwrap_or_else(|| {
+                    tracing::warn!("[config] proxy.url 非法（需为字符串），按未配置处理");
+                    String::new()
+                }),
+                None => String::new(),
+            };
+            (enabled, url)
+        }
+    };
+    let enabled = if enabled && url.is_empty() {
+        tracing::warn!("[config] proxy.enabled=true 但 proxy.url 为空，按直连处理");
+        false
+    } else {
+        enabled
+    };
+
+    let mut no_proxy = match block.and_then(|b| b.get("no_proxy")) {
+        Some(v) => string_list(Some(v)),
+        None => env("NO_PROXY")
+            .or_else(|| env("no_proxy"))
+            .map(|s| {
+                s.split(',')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default(),
+    };
+    for lb in LOOPBACK_NO_PROXY {
+        if !no_proxy.iter().any(|x| x == lb) {
+            no_proxy.push(lb.to_string());
+        }
+    }
+
+    ProxySettings {
+        enabled,
+        url,
+        no_proxy,
+    }
+}
+
 /// 统一入口缺省监听端口（handover §0：http://127.0.0.1:11010）。
 pub const DEFAULT_ENTRY_PORT: u16 = 11010;
 

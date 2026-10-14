@@ -25,6 +25,7 @@ pub use parse::{
 };
 pub use registry::ensure_service_ids;
 pub use settings::{
-    resolve_entry_settings, resolve_retry_settings, resolve_stats_settings, EntrySettings,
-    RetrySettings, StatsSettings, DEFAULT_ENTRY_PORT, ENTRY_SERVICE_ID,
+    resolve_entry_settings, resolve_proxy_settings, resolve_retry_settings, resolve_stats_settings,
+    EntrySettings, ProxySettings, RetrySettings, StatsSettings, DEFAULT_ENTRY_PORT,
+    ENTRY_SERVICE_ID,
 };

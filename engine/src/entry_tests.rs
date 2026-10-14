@@ -2401,7 +2401,12 @@ async fn fetch_upstream_names_parses_list_and_fails_soft() {
     ok.openai_url = format!("http://{addr}/v1");
     let mut bad = acct_entry("acc-2", "bad");
     bad.openai_url = "http://127.0.0.1:1/v1".to_string();
-    let out = crate::entry::fetch_upstream_names(&[ok, bad], Duration::from_secs(5)).await;
+    let out = crate::entry::fetch_upstream_names(
+        &[ok, bad],
+        Duration::from_secs(5),
+        &o2a_config::ProxySettings::default(),
+    )
+    .await;
     assert_eq!(
         out.names.get("acc-1").cloned().unwrap_or_default(),
         vec!["a-model".to_string(), "b-model".to_string()]
