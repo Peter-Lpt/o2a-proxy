@@ -31,6 +31,21 @@
           <div class="model-hint">关闭 = 透传（下游自带退避）；缺省 5 次 / 1s 起 / 30s 封顶。</div>
         </div>
         <div class="card form-card">
+          <div class="fc-h">出网代理 proxy <span class="fc-sub">作用于所有服务（需重启生效）</span></div>
+          <label class="inline"><input v-model="proxyCfg.enabled" type="checkbox" :disabled="anyRunning" /><span>启用出网代理（关掉 TUN 时必需）</span></label>
+          <label>代理地址 url
+            <input v-model="proxyCfg.url" type="text" spellcheck="false" placeholder="http://127.0.0.1:6789（也支持 socks5://）" :disabled="anyRunning" />
+          </label>
+          <label>不走代理 no_proxy <span class="fc-sub" style="font-weight:400">逗号分隔，留空 = 仅回环直连</span>
+            <input v-model="proxyNoProxy" type="text" spellcheck="false" placeholder="例如 api.internal, 10.0.0.0/8" :disabled="anyRunning" />
+          </label>
+          <div class="model-hint">
+            reqwest 不读 Windows 系统代理，关掉 TUN 后必须在此显式指定。环境变量优先：
+            <code>O2A_PROXY_URL</code> &gt; <code>HTTPS_PROXY</code> &gt; <code>HTTP_PROXY</code> &gt; <code>ALL_PROXY</code>
+            （命中即启用，url 可留空）；<code>127.0.0.1</code> / <code>localhost</code> / <code>::1</code> 恒直连。
+          </div>
+        </div>
+        <div class="card form-card">
           <div class="fc-h">统一位置 <span class="fc-sub">配置 / 密钥 / 定价 / 套餐 / 统计 / 日志的共同目录</span></div>
           <label>位置目录
             <div class="field-row">
@@ -277,6 +292,26 @@ const retryCfg = computed<any>(() => {
     cfg.retry = { enabled: false, max_attempts: 5, base_ms: 1000, max_ms: 30000 };
   }
   return cfg.retry;
+});
+
+// proxy 块 UI 兜底：配置缺省/非法时显示默认态（保存时由 PanelApp normalizeConfig 定形）
+const proxyCfg = computed<any>(() => {
+  if (!cfg.proxy || typeof cfg.proxy !== "object" || Array.isArray(cfg.proxy)) {
+    cfg.proxy = { enabled: false, url: "", no_proxy: [] };
+  }
+  if (!Array.isArray(cfg.proxy.no_proxy)) cfg.proxy.no_proxy = [];
+  return cfg.proxy;
+});
+
+// no_proxy 用逗号分隔的文本框编辑：数组 ⇄ 文本双向同步（保存时由 normalizeConfig 去空/去重）
+const proxyNoProxy = computed<string>({
+  get: () => proxyCfg.value.no_proxy.join(", "),
+  set: (v: string) => {
+    proxyCfg.value.no_proxy = String(v || "")
+      .split(",")
+      .map((x: string) => x.trim())
+      .filter(Boolean);
+  },
 });
 const runningCount = computed(() => Object.values(runningMap.value).filter(Boolean).length);
 const stoppedCount = computed(() => Math.max(0, serviceList.value.length - runningCount.value));

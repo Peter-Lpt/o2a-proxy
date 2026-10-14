@@ -1147,6 +1147,17 @@ function normalizeConfig() {
     };
     if (!cfg.retry.enabled) delete cfg.retry;
   }
+  // proxy 块：url 是用户输入，不该因为临时关闭被清掉 —— 只有「关闭 + 无 url + 无 no_proxy」
+  // 才整块删除（引擎缺省即直连），否则保留定形后的三字段。
+  if (cfg.proxy !== undefined) {
+    const p = cfg.proxy && typeof cfg.proxy === "object" && !Array.isArray(cfg.proxy) ? cfg.proxy : {};
+    const list = Array.isArray(p.no_proxy) ? p.no_proxy : [];
+    const no_proxy = [...new Set(list.map((x: any) => String(x || "").trim()).filter(Boolean))];
+    const url = String(p.url || "").trim();
+    const enabled = !!p.enabled;
+    if (!enabled && !url && !no_proxy.length) delete cfg.proxy;
+    else cfg.proxy = { enabled, url, no_proxy };
+  }
 }
 
 function computeRemovedServices(oldList: any[], newList: any[]): string[] {
@@ -1189,13 +1200,14 @@ async function precheckPorts(): Promise<string[]> {
 }
 
 // 只能靠重启生效的字段（与 ServicesView 的「需重启生效」标注同一份名单）：
-// 全局/服务级 auth_token、上游重试 retry、可见模型白名单 models。
+// 全局/服务级 auth_token、上游重试 retry、上游出网代理 proxy、可见模型白名单 models。
 // 热加载成功不代表这些字段生效了，提示必须说实话。
 function restartOnlySignature(): string {
   const c: any = cfg;
   return JSON.stringify({
     auth_token: c?.auth_token ?? "",
     retry: c?.retry ?? {},
+    proxy: c?.proxy ?? {},
     services: (c?.services || []).map((s: any) => [s.id, s.auth_token ?? "", s.models ?? []]),
   });
 }
