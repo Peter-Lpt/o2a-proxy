@@ -2,12 +2,14 @@
 //! 口径基准：本 crate 写入侧产出的记录格式与聚合结构（`build_record` /
 //! `update_hourly_summary`）就是唯一事实来源，读侧（本 crate 的读路径与桌面端）都遵循它。
 
+pub mod aggregate;
 pub mod pyround;
 pub mod query;
 pub mod registry;
 pub mod replay;
 pub mod stats;
 
+pub use aggregate::{get_daily, get_live, get_stats, MonthCum, StatsQuery};
 pub use pyround::{py_round, thousands};
 pub use query::{get_account_summary, ServiceSummaryRef, StatsEnv};
 pub use registry::{is_cache_stats_enabled, StatsRegistry};

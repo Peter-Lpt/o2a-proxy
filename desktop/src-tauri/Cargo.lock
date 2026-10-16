@@ -1924,6 +1924,7 @@ name = "o2a-stats"
 version = "0.4.0"
 dependencies = [
  "chrono",
+ "o2a-config",
  "o2a-pricing",
  "serde_json",
  "tracing",

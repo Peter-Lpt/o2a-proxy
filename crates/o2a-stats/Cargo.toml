@@ -8,6 +8,7 @@ license.workspace = true
 serde_json = { workspace = true }
 chrono = { workspace = true }
 tracing = { workspace = true }
+o2a-config = { workspace = true }
 o2a-pricing = { workspace = true }
 
 [dev-dependencies]

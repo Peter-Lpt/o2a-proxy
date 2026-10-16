@@ -886,6 +886,7 @@ version = "0.4.0"
 dependencies = [
  "chrono",
  "filetime",
+ "o2a-config",
  "o2a-pricing",
  "serde_json",
  "tempfile",
