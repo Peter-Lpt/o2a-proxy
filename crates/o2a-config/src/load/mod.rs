@@ -17,8 +17,8 @@ mod tests;
 
 pub use auth::{load_auth_from, resolve_api_key};
 pub use config::{
-    entry_service_from_block, load_accounts_at, load_config, load_config_at,
-    load_config_readonly_at,
+    entry_service, entry_service_from_block, load_accounts_at, load_config, load_config_at,
+    load_config_readonly_at, normalize_entry_service,
 };
 pub use parse::{
     new_service_id, parse_account_defaults, parse_accounts, parse_openai_api, parse_service_enabled,

@@ -516,6 +516,95 @@ pub fn entry_service_from_block(config: &Value) -> Option<Service> {
     })
 }
 
+/// 入口（聚合）统一按“服务形状”派生：桌面端与统计口径读的是同一份字段，故放在配置 crate。
+///
+/// 两种配置形状都认：
+/// - `services[]` 里已有 `kind: "entry"`（引擎在加载期会把顶层 `entry` 块编译成这种服务，
+///   用户也可以手写成服务）→ 直接用那一条；
+/// - 只有顶层 `entry` 块 → 按同一字段名派生成服务对象（id 固定 `svc-entry`）。
+///
+/// 返回对象字段：`id` / `kind` / `comment` / `listen_address` / `listen_host` /
+/// `members`（参与账号）/ `models` / `model` / `override_model` / `providers` /
+/// `auth_token` / `enabled` / `autostart`（= 顶层 `listen`）。
+///
+/// 与 [`entry_service_from_block`] 的关系：后者产出强类型 [`Service`] 供引擎装载，
+/// 本函数产出 JSON 形状供桌面端直接读写配置（启动/热重载/账号直达）与统计口径使用。
+/// 形状识别只此一份，避免“两处各写一遍必然漂移”。
+pub fn entry_service(cfg: &Value) -> Option<Value> {
+    let from_services = cfg
+        .get("services")
+        .and_then(|v| v.as_array())
+        .and_then(|list| {
+            list.iter()
+                .find(|s| s.get("kind").and_then(|k| k.as_str()) == Some("entry"))
+        });
+    if let Some(svc) = from_services {
+        let mut out = svc.clone();
+        normalize_entry_service(&mut out, None);
+        return Some(out);
+    }
+    let e = cfg.get("entry")?.as_object()?;
+    let mut out = serde_json::json!({
+        "id": ENTRY_SERVICE_ID,
+        "kind": "entry",
+        "comment": e.get("comment").and_then(|v| v.as_str()).unwrap_or("聚合"),
+        "listen_address": e.get("port").cloned().unwrap_or(serde_json::json!(DEFAULT_ENTRY_PORT)),
+        "listen_host": "127.0.0.1",
+        "members": e.get("accounts").cloned().unwrap_or(serde_json::json!([])),
+        "models": e.get("models").cloned().unwrap_or(serde_json::json!([])),
+        "model": e.get("model").cloned().unwrap_or(serde_json::json!("")),
+        "override_model": e.get("override_model").cloned().unwrap_or(serde_json::json!(false)),
+        "providers": e.get("providers").cloned().unwrap_or(serde_json::json!({})),
+        "auth_token": e.get("auth_token").cloned().unwrap_or(serde_json::json!("")),
+        "enabled": e.get("enabled").cloned().unwrap_or(serde_json::json!(false)),
+        // 顶层 `listen` 的语义 = 随应用自动监听，对应服务的 autostart
+        "autostart": e.get("listen").cloned().unwrap_or(serde_json::json!(true)),
+    });
+    normalize_entry_service(&mut out, Some(e));
+    Some(out)
+}
+
+/// 统一入口服务对象的字段兜底（缺 id/comment/端口时给默认值，端口非法时回退缺省）。
+pub fn normalize_entry_service(svc: &mut Value, entry_block: Option<&Map<String, Value>>) {
+    let Some(obj) = svc.as_object_mut() else {
+        return;
+    };
+    let id = obj
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| ENTRY_SERVICE_ID.to_string());
+    obj.insert("id".into(), serde_json::json!(id));
+    obj.insert("kind".into(), serde_json::json!("entry"));
+    if !obj
+        .get("comment")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        obj.insert("comment".into(), serde_json::json!("聚合"));
+    }
+    let port_ok = obj
+        .get("listen_address")
+        .and_then(|p| p.as_u64())
+        .map(|p| p > 0 && p <= 65535)
+        .unwrap_or(false);
+    if !port_ok {
+        // 旧写法可能把端口放在顶层 entry.port（这里已由派生逻辑带入），非法就回退缺省
+        let fallback = entry_block
+            .and_then(|e| e.get("port"))
+            .and_then(|p| p.as_u64())
+            .filter(|p| *p > 0 && *p <= 65535)
+            .unwrap_or(DEFAULT_ENTRY_PORT as u64);
+        obj.insert("listen_address".into(), serde_json::json!(fallback));
+    }
+    if obj.get("members").is_none() {
+        obj.insert("members".into(), serde_json::json!([]));
+    }
+}
+
 /// 生产入口：按 O2A_CONFIG（缺省 cwd/config.json）加载。
 pub fn load_config() -> Vec<Service> {
     load_config_at(&resolve_config_path())
