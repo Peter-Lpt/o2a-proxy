@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Local;
 use serde_json::{json, Value};
@@ -87,8 +87,13 @@ fn cleanup_during_writes_keeps_today_and_fresh_tmp() {
     });
 
     // 主线程在写入进行中反复构造实例（每次构造都会跑一遍 cleanup_old_files）：
-    // 多来几轮，保证清理确实落在写入过程中（而不是写完之后）
-    for _ in 0..10 {
+    // 多来几轮，保证清理确实落在写入过程中（而不是写完之后）。
+    //
+    // 轮转条件按"写入量"而不是固定墙钟轮数：并行跑整个 crate 的测试时写入线程会被
+    // 饿到，固定 10×20ms 就退化成吞吐断言（曾出现"实际 1"的假失败）。这里改成
+    // 写到足够多、或超时才收手，断言只兜底"真的写了"。
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while *written.lock().unwrap() < 20 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
         let _probe = CacheStats::new(cfg(&dir, 1));
         // 构造完顺手读一次当天汇总：清理不该让当天文件变得不可读
