@@ -456,18 +456,26 @@ impl Engine {
 
     /// 当天 JSONL 里的全部记录。
     fn records(&self) -> Vec<Value> {
+        self.records_at_least(1)
+    }
+
+    /// 等到至少 `want` 条记录再返回（最多等约 3 秒）。
+    ///
+    /// 记录是**逐条异步落盘**的：只等到「读到第一条」就返回，多请求用例会拿到半截数据
+    /// （两笔请求第一笔落盘、第二笔还在队列里 → 断言 2 条却只读到 1 条）。
+    /// 这条历史 flaky 只在机器负载高时冒出来，单跑又总是过，排查成本很高。
+    fn records_at_least(&self, want: usize) -> Vec<Value> {
         let date = chrono::Local::now().format("%Y-%m-%d").to_string();
         let path = self.stats_dir().join(format!("{date}.jsonl"));
         let mut out = Vec::new();
-        // 记录由引擎异步落盘，给一点时间
-        for _ in 0..50 {
+        for _ in 0..75 {
             if let Ok(text) = std::fs::read_to_string(&path) {
                 out = text
                     .lines()
                     .filter(|l| !l.trim().is_empty())
                     .filter_map(|l| serde_json::from_str::<Value>(l).ok())
                     .collect();
-                if !out.is_empty() {
+                if out.len() >= want {
                     break;
                 }
             }
@@ -779,7 +787,8 @@ fn entry_records_two_accounts_under_one_service() {
     }
 
     // 读侧直接按 JSONL 的 account 分组：两笔记录分属两个账号。
-    let recs = engine.records();
+    // 用 records_at_least(2)：两笔记录是异步逐条落盘的，只等「有记录」会读到半截。
+    let recs = engine.records_at_least(2);
     assert_eq!(recs.len(), 2, "两笔请求应落两条记录: {recs:?}");
     let mut by_account: std::collections::BTreeMap<String, Vec<&Value>> = Default::default();
     for rec in &recs {
