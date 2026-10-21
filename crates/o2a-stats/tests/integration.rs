@@ -1231,3 +1231,70 @@ fn month_cache_keeps_multiple_months() {
     assert_eq!(stats.cached_month_count(), 2);
     let _ = fs::remove_dir_all(&dir);
 }
+
+// ---------- 入口（聚合）记录的历史 id 兼容 ----------
+
+/// 线上真实配置里入口服务的 id 被旧版本写成了前端选择键（`__entry__`），那批记录的
+/// service_id 也是 `__entry__`。前端传回退 id `svc-entry`、后端翻译成当前显示名后，
+/// 聚合统计必须仍能命中这些记录（否则聚合页恒为"暂无数据"，历史 36 天也一起丢）。
+#[test]
+fn entry_stats_match_legacy_reserved_service_id() {
+    let dir = tmp_dir("entry-legacy-id");
+    fs::write(
+        dir.join("config.json"),
+        serde_json::to_string(&json!({
+            "services": [{"id": "__entry__", "kind": "entry", "comment": "聚合",
+                          "listen_address": 11010}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let stats = CacheStats::new(cfg(&dir, "聚合", "__entry__", "acc-1"));
+    stats.record("m", &usage(100, 0, 0, 10), None, None, None, false);
+
+    let out = o2a_stats::get_stats(&o2a_stats::StatsQuery {
+        dir: &dir,
+        service: "聚合",
+        service_id: "svc-entry",
+        primary: "聚合",
+        range: "today",
+        start: None,
+        end: None,
+        model: "",
+    })
+    .unwrap();
+    assert_eq!(out["today"]["requests"], 1, "{out}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 入口改名后，历史里以 `__entry__` 为 service_id 的记录仍要归到新名下：
+/// 读取层把保留串别名到入口当前显示名，改名不会让历史统计失联。
+#[test]
+fn entry_stats_follow_renamed_entry_for_legacy_id_records() {
+    let dir = tmp_dir("entry-legacy-rename");
+    fs::write(
+        dir.join("config.json"),
+        serde_json::to_string(&json!({
+            "services": [{"id": "__entry__", "kind": "entry", "comment": "我的聚合",
+                          "listen_address": 11010}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let stats = CacheStats::new(cfg(&dir, "聚合", "__entry__", "acc-1"));
+    stats.record("m", &usage(100, 0, 0, 10), None, None, None, false);
+
+    let out = o2a_stats::get_stats(&o2a_stats::StatsQuery {
+        dir: &dir,
+        service: "我的聚合",
+        service_id: "svc-entry",
+        primary: "我的聚合",
+        range: "today",
+        start: None,
+        end: None,
+        model: "",
+    })
+    .unwrap();
+    assert_eq!(out["today"]["requests"], 1, "{out}");
+    let _ = fs::remove_dir_all(&dir);
+}

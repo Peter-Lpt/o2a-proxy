@@ -373,3 +373,62 @@ fn retry_settings_max_lt_base_clamped() {
     assert_eq!(s.max_ms, s.base_ms);
     assert_eq!(s.max_ms, 5000);
 }
+
+// ---------- 入口服务 id 与前端选择键 ----------
+
+/// 前端选择键（`__entry__` / `__all__`）不是合法服务 id。旧版本把选择键写进了
+/// 入口服务的 id，导致前端按回退 id（`svc-entry`）查统计时按 id、按名都匹配不上，
+/// 聚合页恒为"暂无数据"。装载期必须把保留串归一到 `svc-entry`，只读加载器
+/// （统计读取路径）与写回路径保持同一口径。
+#[test]
+fn test_entry_reserved_id_normalized_on_load() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut entry = svc_min(1);
+    entry["kind"] = json!("entry");
+    entry["id"] = json!("__entry__");
+    entry["comment"] = json!("聚合");
+    let p = write_cfg(tmp.path(), &cfg_with_services(json!([entry])));
+
+    for services in [load_config_at(&p), o2a_config::load_config_readonly_at(&p)] {
+        assert_eq!(services.len(), 1);
+        assert!(services[0].is_entry());
+        assert_eq!(
+            services[0].id,
+            o2a_config::ENTRY_SERVICE_ID,
+            "入口服务 id 是选择键时必须归一"
+        );
+    }
+
+    // normalize_entry_service：保留串回退缺省 id，合法 id 原样保留
+    let mut svc = json!({"id": " __all__ ", "kind": "entry"});
+    o2a_config::normalize_entry_service(&mut svc, None);
+    assert_eq!(svc["id"], o2a_config::ENTRY_SERVICE_ID);
+    let mut svc = json!({"id": "svc-entry-x", "kind": "entry"});
+    o2a_config::normalize_entry_service(&mut svc, None);
+    assert_eq!(svc["id"], "svc-entry-x");
+
+    // 普通服务不受影响：保留串只对入口是非法 id（普通服务 id 由登记表管）
+    assert!(o2a_config::is_reserved_service_id("__entry__"));
+    assert!(o2a_config::is_reserved_service_id("__all__"));
+    assert!(!o2a_config::is_reserved_service_id("svc-entry"));
+}
+
+/// 登记表（service_ids.json）里存着前端选择键时不能当成找回依据：否则入口服务
+/// 一旦丢失 id，会被"找回"成 `__entry__`，聚合统计再次按 id 对不上。
+#[test]
+fn test_reserved_registry_id_not_recovered() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(
+        tmp.path().join("service_ids.json"),
+        r#"{"聚合":"__entry__"}"#,
+    )
+    .unwrap();
+    let mut entry = svc_min(1);
+    entry["kind"] = json!("entry");
+    entry["comment"] = json!("聚合");
+    let p = write_cfg(tmp.path(), &cfg_with_services(json!([entry])));
+    let services = load_config_at(&p);
+    let id = &services[0].id;
+    assert_ne!(id, "__entry__", "选择键不得被找回");
+    assert!(id.starts_with("svc-"), "应重新生成合法 id: {id}");
+}

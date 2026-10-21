@@ -324,16 +324,33 @@ fn primary_service(state: &AppState) -> String {
 /// 统计记录按 service 名匹配；前端以 id 为身份（ id 化）后，命令层先把 id
 /// 翻译为当前名再进 stats 层；带 service_id 的新记录在 stats.rs 读取层
 /// 归一化为当前名，改名后的历史统计不丢。
+///
+/// 入口（聚合）单独先判：前端选择键 `__entry__` 会被 entryShape 回退成
+/// `svc-entry`，而磁盘上的入口服务 id 可能是任一种（旧版本甚至把选择键写了进去），
+/// 只按 id 精确匹配会翻译失败、把 `svc-entry` 当服务名，聚合统计就永远查不到。
 fn resolve_service_name(state: &AppState, service: &str) -> String {
     if service.is_empty() {
         return String::new();
     }
-    read_config_value(state)
-        .ok()
-        .and_then(|c| c.get("services").cloned())
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
-        .iter()
+    let cfg = match read_config_value(state) {
+        Ok(c) => c,
+        Err(_) => return service.to_string(),
+    };
+    if let Some(entry) = o2a_config::entry_service(&cfg) {
+        let entry_id = entry.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let entry_name = entry.get("comment").and_then(|v| v.as_str()).unwrap_or("");
+        if !entry_name.is_empty()
+            && (service == entry_id
+                || service == entry_name
+                || o2a_config::is_reserved_service_id(service))
+        {
+            return entry_name.to_string();
+        }
+    }
+    cfg.get("services")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
         .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(service))
         .and_then(|s| s.get("comment").and_then(|c| c.as_str()).map(String::from))
         .unwrap_or_else(|| service.to_string())
@@ -623,11 +640,15 @@ fn ensure_service_ids_with_registry(state: &AppState, cfg: &mut serde_json::Valu
             seen.insert(id);
             continue;
         }
-        // 缺失或重复：先按显示名找回，登记 id 未被占用才可用
+        // 缺失或重复：先按显示名找回，登记 id 未被占用才可用。
+        // 登记表里可能存着前端选择键（旧版本把 `__entry__` 当成入口 id 写进去过）：
+        // 找回来等于把 bug 再写一遍，必须跳过、走重新生成。
         let recovered = registry
             .get(&comment)
             .and_then(|v| v.as_str())
-            .filter(|x| !x.is_empty() && !seen.contains(*x))
+            .filter(|x| {
+                !x.is_empty() && !seen.contains(*x) && !o2a_config::is_reserved_service_id(x)
+            })
             .map(|x| x.to_string());
         let new_id = recovered.unwrap_or_else(|| {
             let mut id = new_random_service_id();
@@ -2136,7 +2157,9 @@ fn toggle_float_shared(app: &tauri::AppHandle, service: &str) -> Result<bool, St
 fn ensure_on_screen(w: &tauri::WebviewWindow) {
     let Ok(pos) = w.outer_position() else { return };
     let Ok(size) = w.outer_size() else { return };
-    let Ok(monitors) = w.available_monitors() else { return };
+    let Ok(monitors) = w.available_monitors() else {
+        return;
+    };
     let (x, y, rw, rh) = (pos.x, pos.y, size.width as i32, size.height as i32);
     // 与任一工作区至少有 60×60 的可见交集才算「找得到」
     let inside = monitors.iter().any(|m| {

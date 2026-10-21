@@ -395,7 +395,13 @@ pub fn is_loopback_host(host: &str) -> bool {
 
 /// --service 过滤匹配：id / comment（显示名）/ 端口三者任一。
 pub fn matches_filter(svc: &Service, filter: &str) -> bool {
-    svc.id == filter || svc.name == filter || svc.port.to_string() == filter
+    svc.id == filter
+        || svc.name == filter
+        || svc.port.to_string() == filter
+        // 入口 id 迁移（旧版把 `__entry__` 当服务 id，装载时规范化成 `svc-entry`）：
+        // 旧进程带着旧过滤器热重载新配置时精确匹配落空 → 入口被停掉且无新服务顶上，
+        // 端口直接死掉（客户端 502）。旧入口选择键必须继续匹配入口服务。
+        || (svc.is_entry() && filter == "__entry__")
 }
 
 /// 装载选择：enabled 且具备可用上游，再按 --service 过滤。
@@ -576,6 +582,20 @@ mod tests {
         assert_eq!(picked.len(), 1, "按 id 过滤命中入口");
         assert!(picked[0].is_entry());
         assert_eq!(select_services(vec![entry], None).len(), 1);
+    }
+
+    /// 入口 id 迁移：旧进程带着旧选择键 `__entry__` 热重载新配置（id 已规范化为
+    /// `svc-entry`）时必须仍命中入口，否则 diff 停掉入口且无新服务顶上（端口死掉，502）。
+    #[test]
+    fn matches_filter_legacy_entry_key_still_matches_entry() {
+        let mut entry = base_service("svc-entry", "聚合", "");
+        entry.kind = ServiceKind::Entry;
+        entry.account = o2a_config::entry_placeholder_account("聚合");
+        assert!(matches_filter(&entry, "__entry__"));
+        assert!(matches_filter(&entry, "svc-entry"));
+        // 普通服务不受影响：旧键不能匹配到非入口服务
+        let plain = base_service("svc-a", "s1", "m1");
+        assert!(!matches_filter(&plain, "__entry__"));
     }
 
     #[test]

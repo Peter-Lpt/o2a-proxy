@@ -1,6 +1,7 @@
 //! service_ids.json 登记表与原子写回：稳定 id 的找回、生成与落盘。
 
 use super::parse::new_service_id;
+use super::settings::is_reserved_service_id;
 use serde_json::{Map, Value};
 use std::fs;
 use std::io::Write;
@@ -123,11 +124,16 @@ pub fn ensure_service_ids(config_path: &Path, config: &mut Value) {
         if !sid.is_empty() && assigned.insert(sid.clone()) {
             continue;
         }
-        // 缺失或重复：优先按显示名从登记表找回同一 id，找不到才重新生成
+        // 缺失或重复：优先按显示名从登记表找回同一 id，找不到才重新生成。
+        // 登记表里可能存着前端选择键（旧版本把 `__entry__` 当成入口 id 写进去过），
+        // 这不是合法 id：找回来等于把 bug 再写一遍，直接跳过、走重新生成。
         let mut new_sid = String::new();
         if !comment.is_empty() {
             if let Some(reg_id) = reg.get(&comment).and_then(Value::as_str) {
-                if !reg_id.is_empty() && assigned.insert(reg_id.to_string()) {
+                if !reg_id.is_empty()
+                    && !is_reserved_service_id(reg_id)
+                    && assigned.insert(reg_id.to_string())
+                {
                     new_sid = reg_id.to_string();
                 }
             }

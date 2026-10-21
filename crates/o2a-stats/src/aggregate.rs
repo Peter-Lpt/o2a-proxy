@@ -270,6 +270,18 @@ impl ServicePricing {
                 no_cost_names.insert(s.name.clone());
             }
         }
+        // 历史记录兼容：早期版本把前端选择键（`__entry__`）当成入口服务 id 写进磁盘，
+        // 那批记录的 service_id 就是选择键。别名到入口当前显示名，改名后历史也能归并；
+        // 已有服务真的用这个 id 时以配置为准（`entry` 不覆盖）。
+        if let Some(entry) = services.iter().find(|s| s.is_entry()) {
+            if !entry.name.is_empty() {
+                for legacy in o2a_config::RESERVED_SERVICE_IDS {
+                    id_names
+                        .entry((*legacy).to_string())
+                        .or_insert_with(|| entry.name.clone());
+                }
+            }
+        }
         Self {
             total,
             no_cost_count,

@@ -6,7 +6,7 @@ use super::parse::{
     value_to_string,
 };
 use super::registry::ensure_service_ids;
-use super::settings::{string_list, DEFAULT_ENTRY_PORT, ENTRY_SERVICE_ID};
+use super::settings::{is_reserved_service_id, string_list, DEFAULT_ENTRY_PORT, ENTRY_SERVICE_ID};
 use crate::model::{
     coerce_int, entry_placeholder_account, normalize_pricing_value, truthy, Account, ClientKind,
     ModelPolicy, ModelsMap, PricingMode, Service, ServiceKind, ThinkingMode, UpstreamApi,
@@ -301,7 +301,11 @@ fn load_config_at_inner(config_path: &Path, writeback: bool) -> Vec<Service> {
             services.push(Service {
                 id: {
                     let raw = svc.get("id").and_then(Value::as_str).unwrap_or("").trim();
-                    if !raw.is_empty() {
+                    // 入口服务被旧版本写成了前端选择键（`__entry__`）：那不是合法 id，
+                    // 与前端回退的 ENTRY_SERVICE_ID 对不上会让聚合统计永远查不到。
+                    if kind.is_entry() && is_reserved_service_id(raw) {
+                        ENTRY_SERVICE_ID.to_string()
+                    } else if !raw.is_empty() {
                         raw.to_string()
                     } else if kind.is_entry() {
                         ENTRY_SERVICE_ID.to_string()
@@ -565,6 +569,9 @@ pub fn entry_service(cfg: &Value) -> Option<Value> {
 }
 
 /// 统一入口服务对象的字段兜底（缺 id/comment/端口时给默认值，端口非法时回退缺省）。
+///
+/// id 是前端选择键（`__entry__` / `__all__`）时同样回退 [`ENTRY_SERVICE_ID`]：
+/// 这类保留串不是合法服务 id，留着它会让聚合统计按 id、按名都对不上。
 pub fn normalize_entry_service(svc: &mut Value, entry_block: Option<&Map<String, Value>>) {
     let Some(obj) = svc.as_object_mut() else {
         return;
@@ -573,7 +580,7 @@ pub fn normalize_entry_service(svc: &mut Value, entry_block: Option<&Map<String,
         .get("id")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !is_reserved_service_id(s))
         .map(str::to_string)
         .unwrap_or_else(|| ENTRY_SERVICE_ID.to_string());
     obj.insert("id".into(), serde_json::json!(id));

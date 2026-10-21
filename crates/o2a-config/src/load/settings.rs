@@ -256,6 +256,19 @@ pub const DEFAULT_ENTRY_PORT: u16 = 11010;
 /// 顶层 `entry` 块没有自己的 id，固定值保证改名/重启后统计与热重载仍能对上。
 pub const ENTRY_SERVICE_ID: &str = "svc-entry";
 
+/// 前端用来表达"选择范围"的保留串（聚合页 / 全部服务），不是合法的服务 id。
+///
+/// 与服务 id 撞车时两边语义会打架：前端把 `__entry__` 当"选中聚合"而回退成
+/// [`ENTRY_SERVICE_ID`] 去查统计（`desktop/src/stores/entryShape.ts`），引擎却按
+/// 撞车的 id 记日志，于是统计按 id 和按名都匹配不上、聚合页永远是 0。
+/// 桌面端沿用同名常量；这里集中定义，装载与归一化两个入口共用一份清单。
+pub const RESERVED_SERVICE_IDS: &[&str] = &["__entry__", "__all__"];
+
+/// 该字符串是不是前端选择键（保留串），不能当作服务 id 使用。
+pub fn is_reserved_service_id(id: &str) -> bool {
+    RESERVED_SERVICE_IDS.contains(&id.trim())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntrySettings {
     /// 入口监听端口（缺省 11010）。

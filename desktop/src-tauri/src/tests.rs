@@ -710,3 +710,92 @@ fn settings_file_write_is_atomic_and_parsable() {
     assert!(!bad.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 入口服务 id 被旧版本写成了前端选择键（`__entry__`）时，保存管线必须把它归一成
+/// `svc-entry`：前端统计按回退 id 查询，id 对不上聚合页就永远是"暂无数据"。
+/// 合法但非缺省的 id（如 `svc-entry-x`）仍要保留 —— 那是配置里的真实身份。
+#[test]
+fn canonicalize_heals_reserved_entry_id() {
+    let mut cfg = serde_json::json!({
+        "services": [
+            {"id": "__entry__", "kind": "entry", "comment": "聚合", "listen_address": 19191},
+            {"id": "svc-1", "comment": "普通", "account": "acc-1", "listen_address": 19192},
+        ],
+    });
+    assert!(crate::proxy::canonicalize_entry_shape(&mut cfg));
+    let entries: Vec<_> = cfg["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["kind"] == "entry")
+        .collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["id"], o2a_config::ENTRY_SERVICE_ID);
+    assert_eq!(cfg["services"][1]["id"], "svc-1", "普通服务 id 不动");
+}
+
+/// 统计取数的 selector 必须翻译回入口当前显示名：前端可能传回退 id `svc-entry`、
+/// 旧选择键 `__entry__`，而磁盘上的入口 id 又可能是任一种写法（旧版本写坏了）。
+/// 翻译不出来时后端会把 `svc-entry` 当服务名，按名和按 id 都匹配不上历史记录。
+#[test]
+fn resolve_service_name_maps_entry_selectors_to_display_name() {
+    let root = temp_test_dir("resolve-entry-name");
+    let state = app_state_at(&root);
+    std::fs::write(
+        root.join("config.json"),
+        serde_json::json!({
+            "services": [
+                {"id": "__entry__", "kind": "entry", "comment": "聚合", "listen_address": 19191},
+                {"id": "svc-1", "comment": "正常服务", "account": "acc-1", "listen_address": 19192},
+            ],
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    for selector in ["svc-entry", "__entry__", "__all__", "聚合"] {
+        assert_eq!(
+            resolve_service_name(&state, selector),
+            "聚合",
+            "selector={selector}"
+        );
+    }
+    assert_eq!(resolve_service_name(&state, "svc-1"), "正常服务");
+    assert_eq!(
+        resolve_service_name(&state, "svc-unknown"),
+        "svc-unknown",
+        "未知 selector 原样返回（兼容旧调用）"
+    );
+    assert_eq!(resolve_service_name(&state, ""), "");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 登记表里存着前端选择键（旧版本把 `__entry__` 当成入口 id 写过 registry）时不能被
+/// "找回"：那等于把 bug 再写一遍，缺失 id 必须重新生成。
+#[test]
+fn reserved_ids_in_registry_are_never_recovered() {
+    let root = temp_test_dir("reserved-registry");
+    let state = app_state_at(&root);
+    std::fs::write(
+        root.join("service_ids.json"),
+        r#"{"聚合":"__entry__","普通":"svc-keep"}"#,
+    )
+    .unwrap();
+    let mut cfg = serde_json::json!({
+        "services": [
+            {"kind": "entry", "comment": "聚合", "listen_address": 19191},
+            {"comment": "普通", "account": "acc-1", "listen_address": 19192},
+        ],
+    });
+    ensure_service_ids_with_registry(&state, &mut cfg);
+    let ids: Vec<_> = cfg["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_ne!(ids[0], "__entry__", "选择键不得被找回: {cfg}");
+    assert!(ids[0].starts_with("svc-"), "应重新生成: {cfg}");
+    assert_eq!(ids[1], "svc-keep", "合法登记 id 照常找回: {cfg}");
+    let _ = std::fs::remove_dir_all(&root);
+}

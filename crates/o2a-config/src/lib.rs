@@ -15,12 +15,12 @@ pub mod model;
 pub mod paths;
 
 pub use load::{
-    ensure_service_ids, entry_service, entry_service_from_block, load_accounts_at, load_auth_from,
-    load_config, load_config_at, load_config_readonly_at, new_service_id, normalize_entry_service,
-    parse_accounts, parse_openai_api, parse_service_enabled, resolve_api_key,
-    resolve_entry_settings, resolve_proxy_settings, resolve_retry_settings, resolve_stats_settings,
-    EntrySettings, ProxySettings, RetrySettings, StatsSettings, DEFAULT_ENTRY_PORT,
-    ENTRY_SERVICE_ID,
+    ensure_service_ids, entry_service, entry_service_from_block, is_reserved_service_id,
+    load_accounts_at, load_auth_from, load_config, load_config_at, load_config_readonly_at,
+    new_service_id, normalize_entry_service, parse_accounts, parse_openai_api,
+    parse_service_enabled, resolve_api_key, resolve_entry_settings, resolve_proxy_settings,
+    resolve_retry_settings, resolve_stats_settings, EntrySettings, ProxySettings, RetrySettings,
+    StatsSettings, DEFAULT_ENTRY_PORT, ENTRY_SERVICE_ID, RESERVED_SERVICE_IDS,
 };
 pub use model::{
     coerce_int, entry_placeholder_account, normalize_pricing_value, truthy, Account,
