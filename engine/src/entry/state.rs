@@ -403,7 +403,8 @@ impl EntryState {
                 }
                 match self.service_names.get(prefix) {
                     Some(idxs) if idxs.len() == 1 => {
-                        wl.targets.insert((self.svc_acct[idxs[0]], rest.to_string()));
+                        wl.targets
+                            .insert((self.svc_acct[idxs[0]], rest.to_string()));
                     }
                     Some(idxs) => {
                         let accounts: std::collections::BTreeSet<usize> =
@@ -419,9 +420,18 @@ impl EntryState {
                             ),
                         }
                     }
-                    None => tracing::warn!(
-                        "[entry] entry.models 条目 '{name}' 不可解析：'{prefix}' 既不是参与账号也不是服务名"
-                    ),
+                    None => {
+                        // 前缀认不出：整串可能是模型名本身含 `/` 的对外名（如 'ZHIPU/GLM-5.3-Flash'，
+                        // 上游按全名发布）。请求侧 resolve_raw 第 0 步按整串裸名解析，白名单这里
+                        // 同样按裸名放行 —— 单账号聚合只配 aliyun 时，写全名即直接调到该账号的模型。
+                        if self.acct_bare.contains_key(name) {
+                            wl.bare.insert(name.to_string());
+                        } else {
+                            tracing::warn!(
+                                "[entry] entry.models 条目 '{name}' 不可解析：'{prefix}' 既不是参与账号也不是服务名"
+                            );
+                        }
+                    }
                 }
                 continue;
             }

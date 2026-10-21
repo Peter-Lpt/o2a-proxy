@@ -1550,6 +1550,40 @@ fn whitelist_prefixed_entry_for_unpublished_name_owns_the_bare_name() {
     assert!(is_passthrough(&es, "brand-new"));
 }
 
+/// 条目写「本身含 `/` 的完整对外名」（上游按全名发布，如 ZHIPU/GLM-5.3-Flash）：
+/// 前缀认不出账号/服务时按裸名放行，直接调到发布它的账号；/v1/models 原样列出。
+#[test]
+fn whitelist_slashed_external_name_entry_resolves_to_publisher() {
+    let services = vec![svc(
+        "svc-a",
+        "direct",
+        "direct-main",
+        false,
+        vec!["qwen3.8-flash", "ZHIPU/GLM-5.3-Flash"],
+        vec![],
+    )];
+    let es = entry_state_cfg(
+        services,
+        cfg_models(&["qwen3.8-flash", "ZHIPU/GLM-5.3-Flash"]),
+    );
+    assert_eq!(
+        es.candidates,
+        vec![
+            "qwen3.8-flash".to_string(),
+            "ZHIPU/GLM-5.3-Flash".to_string()
+        ],
+        "含 / 的全名条目不再被当作不可解析剔除"
+    );
+    let (i, ext) = resolve_ok(&es, "ZHIPU/GLM-5.3-Flash");
+    assert_eq!((i, ext), (0, Some("ZHIPU/GLM-5.3-Flash".to_string())));
+
+    // 前缀与全名都认不出的条目依旧拒绝（不误放行任意串）
+    let es = entry_state_cfg(sample_services(), cfg_models(&["NOBODY/GLM-5.3-Flash"]));
+    let (status, msg) = resolve_err(&es, "NOBODY/GLM-5.3-Flash");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(msg.contains("unknown model"), "{msg}");
+}
+
 /// 条目写 `服务名/模型名`：放行该服务承载的那个目标（含裸名调用）。
 #[test]
 fn whitelist_service_prefixed_entry_allows_the_carried_target() {
