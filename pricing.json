@@ -17,7 +17,7 @@
         "ttl": "不确定，系统定期清理"
       }
     },
-    "last_updated": "2026-10-21",
+    "last_updated": "2026-10-22",
     "sources": {
       "qianwen_pricing_api": "https://platform-home.qianwenai.com/data/api.json?product=AliyunDeliveryService&action=GetSeriesModel",
       "qianwen_model_page": "https://www.qianwenai.com/models/{model-id}",
@@ -481,6 +481,21 @@
         "cache": true,
         "discount": 0.5,
         "discount_note": "限时 5 折"
+      },
+      "MiniMax/MiniMax-M3.1-Flash": {
+        "category": "third-party",
+        "source": "https://www.qianwenai.com/models/MiniMax%2FMiniMax-M3.1-Flash",
+        "tiers": [
+          { "range": "unlimited", "input": 1, "output": 4, "cache_hit": 0.1, "cache_miss": 1 }
+        ],
+        "cache": true,
+        "context_length": "1M",
+        "max_input": "1M",
+        "rate_limit": {
+          "tpm": "20M",
+          "rpm": 500
+        },
+        "note": "价格来源：用户 2026-10-22 补充"
       }
     }
   },
