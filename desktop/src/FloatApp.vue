@@ -67,7 +67,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
-import { emit, listen } from "@tauri-apps/api/event";
+import { emit, listen } from "./transport";
 import { api, fmtNum, fmtPct } from "./api";
 import { hitTier, todayLiveRecords } from "./format";
 import Icon from "./components/Icon.vue";

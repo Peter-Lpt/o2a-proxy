@@ -1256,7 +1256,7 @@ mod tests {
     }
 
     /// 对照组：正常 JSON 非流式与正常流式仍各自只记一条、error 为空、usage 不变
-    /// （证明本次修复没有引入多余记录或改写记录内容）。
+    /// （证明错误收尾的改动没有引入多余记录或改写记录内容）。
     #[tokio::test]
     async fn normal_json_and_normal_stream_records_stay_unchanged() {
         let base = spawn_json_upstream(chat_completion(Some(
@@ -1317,7 +1317,7 @@ mod tests {
 
         // 空 usage 且 error 为 None → 短路，什么都不写
         sink.record(&svc, "m-main", &json!({}), None, StatsMeta::default());
-        // 空 usage 但带 error → 必须落盘（本次新增的三处记录正是这个形状）
+        // 空 usage 但带 error → 必须落盘（错误收尾的三处记录正是这个形状）
         sink.record(
             &svc,
             "m-main",
@@ -1450,7 +1450,7 @@ mod tests {
     }
 
     /// 转换路径对照（Responses 入 → Chat 上游）：上游发完 finish_reason 就关流、
-    /// 没有 `[DONE]`，EOF 补全行为不受本次改动影响——done 事件照旧补出，
+    /// 没有 `[DONE]`，EOF 补全行为不受影响——done 事件照旧补出，
     /// `response.completed` 恰好出现一次且带上 usage 尾块。
     #[tokio::test]
     async fn responses_conversion_eof_still_completes_once() {

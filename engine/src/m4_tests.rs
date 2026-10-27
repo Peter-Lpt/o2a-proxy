@@ -130,7 +130,7 @@ async fn codex_chat_input_stream_passthrough_raw() {
     assert!(text.contains("event: ping"));
     assert!(text.contains("\"content\":\"hey\""));
     assert!(text.ends_with('\n'));
-    // legacy Chat 入：max_tokens 缺省补默认（4096）+ model 覆盖
+    // legacy Chat 入：服务声明了 max_tokens（fixture 为 4096）时缺省补齐 + model 覆盖
     let captured = mock.captured.lock().unwrap();
     let (_, body) = &captured[0];
     assert_eq!(body["model"], "m-main");

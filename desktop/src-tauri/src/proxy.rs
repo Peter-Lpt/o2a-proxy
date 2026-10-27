@@ -76,7 +76,7 @@ fn find_service<'a>(
         if mode != "claude" && mode != "codex" && mode != "direct" && mode != "auto" {
             return false;
         }
-        // 同时接受 id（ 服务身份 id 化）与 comment（老配置/老脚本兼容），端口亦可用
+        // 同时接受 id（服务身份主键）与 comment（老配置/老脚本兼容），端口亦可用
         let sid = s.get("id").and_then(|v| v.as_str()).unwrap_or("");
         let comment = s.get("comment").and_then(|c| c.as_str()).unwrap_or("");
         let port = s

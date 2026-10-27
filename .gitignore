@@ -3,7 +3,6 @@ config.json
 auth.json
 
 # 本地运行时映射/备份（不入库）
-config.json.bak
 *.bak
 service_ids.json
 
@@ -20,22 +19,25 @@ service_ids.json
 cache_stats/
 data/
 logs/
-proxy_*.log
+*.log
 vite-dev.*.log
 /pid
+
+# 代码签名中间产物（私钥/证书导出，绝不可入库）
+*.cer
+*.pfx
+*.p12
+*.pvk
 
 # 绿色版可执行文件与打包产物（构建产物，随源码重新打包）
 o2a-proxy.exe
 o2a-desktop.exe
-o2a-desktop-new.exe
-o2a-desktop.exe.bak
+# 热替换残留：程序运行时无法覆盖 exe，先重命名再放新文件，旧文件退出后才可删
+*.exe.locked
 mac/
 
 # 前端构建输出
 desktop/dist/
-
-# pi subagent artifacts
-.pi-subagents/
 
 # pi 项目级 workflow 配置（本地保留，不入库）
 .pi/

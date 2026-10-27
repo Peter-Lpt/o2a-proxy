@@ -1,5 +1,5 @@
 /**
- * 服务域状态与逻辑（ stores 拆分）。
+ * 服务域状态与逻辑（stores 拆分）。
  *
  * 从 PanelApp 零行为变更迁出：服务列表/选中态/运行态映射/模型缓存读取/
  * comment 草稿与别名映射草稿/下拉选项常量/入口出口提示。
@@ -174,7 +174,7 @@ export function commitModelsMap(): boolean {
   return true;
 }
 
-// ---------- comment 改名草稿（） ----------
+// ---------- comment 改名草稿 ----------
 
 export const draftComment = ref("");
 export const commentErr = ref("");

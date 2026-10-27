@@ -1,4 +1,4 @@
-//! 单条目归一化（元组形态）：从 desktop/src-tauri/src/pricing.rs 逐字提取。
+//! 单条目归一化（元组形态）：原 desktop 端 pricing 模块逐字迁移而来，本 crate 是唯一实现。
 //! 供 `evaluate` 使用；返回 (components, modifiers)。
 //! dict 形态归一化见 `schema` 模块（fingerprint 用）。
 

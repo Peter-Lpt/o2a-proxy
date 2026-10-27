@@ -88,9 +88,9 @@ pub const ENTRY_ENDPOINTS: [&str; 9] = [
 
 /// 入口运行事实：发现响应、`/status`、`/health` 共用的那 6 个字段。
 ///
-/// 收在一处是因为它们必须逐字一致——新增一个运行事实（比如本批加的 `upstream_*`）如果
-/// 只改了其中一两处，就会出现"`/health` 与 `/status` 对不上"。各响应在此基础上 `insert`
-/// 自己的增量字段。
+/// 收在一处是因为它们必须逐字一致——新增一个运行事实如果只改了其中一两处，就会出现
+/// "`/health` 与 `/status` 对不上"。各响应在此基础上 `insert` 自己的增量字段
+/// （如 `/status` 的 `upstream_*`）。
 fn entry_facts(app: &EntryApp, es: &EntryState) -> serde_json::Map<String, Value> {
     let (id, name) = app.identity();
     let mut out = serde_json::Map::new();

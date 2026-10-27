@@ -78,7 +78,7 @@ fn base_service(id: &str, name: &str, model: &str) -> o2a_config::Service {
         port: 0,
         model: model.to_string(),
         override_model: true,
-        max_tokens: 4096,
+        max_tokens: Some(4096),
         api: None,
         upstream_api: o2a_config::UpstreamApi::OpenaiCompletions,
         thinking_mode: o2a_config::ThinkingMode::Auto,

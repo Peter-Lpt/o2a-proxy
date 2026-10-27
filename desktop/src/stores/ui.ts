@@ -1,5 +1,5 @@
 /**
- * 全局 UI 状态（ stores/config.ts 单一数据源方向的 UI 部分）。
+ * 全局 UI 状态（stores/config.ts 单一数据源方向的 UI 部分）。
  *
  * toast（含动作按钮/手动关闭，）与确认弹层（confirmBox）在此集中管理，
  * 供 PanelApp 与拆分后的各视图组件共享同一实例。
@@ -44,8 +44,9 @@ export function dismissToast() {
 
 // ---------- 错误文案与错误提示 ----------
 /**
- * invoke 包装带来的前缀噪声：`String(new Error(...))` 会多出一个 `Error: `，
- * 传输层失败还可能带 `invoke error: `。只削掉这一层包装，后面的原始信息（含 Tauri 的错误码）原样保留。
+ * 传输层包装带来的前缀噪声：`String(new Error(...))` 会多出一个 `Error: `，
+ * 传输层失败还可能带 `invoke error: `。只削掉这一层包装，后面的原始信息
+ * （含错误码）原样保留。
  */
 const ERR_PREFIX = /^(?:Error:\s*|invoke\s*(?:error)?\s*:\s*)/i;
 

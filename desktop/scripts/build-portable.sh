@@ -13,23 +13,47 @@ TAURI_BIN="$DESKTOP/src-tauri/target/release/o2a-desktop.exe"
 ENGINE_BIN="$ROOT/target/release/o2a-engine.exe"
 OUT="$DESKTOP/dist-portable/o2a-proxy"
 
-echo "==> 1/3 构建 Rust 引擎二进制（release）..."
+echo "==> 1/4 构建 Rust 引擎二进制（release）..."
 cd "$ROOT"
 cargo build -p o2a-engine --release
 [ -f "$ENGINE_BIN" ] || { echo "构建失败：未找到 $ENGINE_BIN" >&2; exit 1; }
 
-echo "==> 2/3 tauri release 构建（--no-bundle，产物：o2a-desktop.exe）..."
+echo "==> 2/4 tauri release 构建（--no-bundle，产物：o2a-desktop.exe）..."
 cd "$DESKTOP"
 pnpm tauri build --no-bundle
 
 [ -f "$TAURI_BIN" ] || { echo "构建失败：未找到 $TAURI_BIN" >&2; exit 1; }
 
-echo "==> 3/3 组装绿色目录..."
+echo "==> 3/4 组装绿色目录..."
 rm -rf "$OUT"
 mkdir -p "$OUT"
 cp "$TAURI_BIN" "$OUT/o2a-proxy.exe"
 cp "$ENGINE_BIN" "$OUT/o2a-engine.exe"
 cp "$ROOT/config.example.json" "$OUT/"
+
+echo "==> 4/4 代码签名（消除「无法验证发布者」安全警告）..."
+# 双击未签名且带 MOTW 的 exe 时，Windows Attachment Manager 会弹「无法验证发布者」。
+# 签的是绿色目录里真正分发给用户的两个产物。没有正式证书时，脚本会自建自签名证书
+# （CN=o2a-proxy Development）并装入当前用户的信任根 + 受信任的发布者。
+if [[ "${O2A_SKIP_SIGN:-0}" == "1" ]]; then
+  echo "    已设置 O2A_SKIP_SIGN=1，跳过签名"
+elif command -v powershell.exe >/dev/null 2>&1; then
+  # 逐个文件调用：PowerShell 的 -File 模式不解析 `-Path a,b` 这种逗号数组，
+  # 传多值会被当成一个路径，所以这里循环（也便于看出是哪个产物签失败）。
+  for f in "$OUT/o2a-proxy.exe" "$OUT/o2a-engine.exe"; do
+    SIGN_ARGS=(-NoProfile -ExecutionPolicy Bypass -File "$HERE/sign-windows.ps1" -Path "$f")
+    if [[ -n "${O2A_SIGN_THUMBPRINT:-}" ]]; then
+      SIGN_ARGS+=(-Thumbprint "$O2A_SIGN_THUMBPRINT")
+    fi
+    if ! powershell.exe "${SIGN_ARGS[@]}"; then
+      echo "    签名失败：$f（产物仍可用，但拷到别的机器上双击会提示「未知发布者」）" >&2
+      echo "    仅本地调试可设 O2A_SKIP_SIGN=1 跳过" >&2
+      exit 1
+    fi
+  done
+else
+  echo "    未找到 powershell.exe，跳过签名（非 Windows 环境正常）"
+fi
 
 # 使用说明（若不存在则生成）
 if [ ! -f "$OUT/使用说明.txt" ]; then

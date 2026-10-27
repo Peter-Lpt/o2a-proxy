@@ -1,4 +1,4 @@
-mod pricing;
+pub mod logsetup;
 mod proxy;
 mod stats;
 
@@ -17,18 +17,153 @@ use tauri::{Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder,
 mod win_tcp;
 
 #[cfg(target_os = "windows")]
+// 这些名字直接照抄 Win32 头文件，改成 Handle/Hwnd/Point 反而和官方文档对不上。
+#[allow(clippy::upper_case_acronyms)]
 mod ffi {
+    pub type HANDLE = isize;
+    pub type HWND = isize;
+
     #[repr(C)]
     pub struct POINT {
         pub x: i32,
         pub y: i32,
     }
 
+    pub const SM_CXSCREEN: i32 = 0;
+    pub const SM_CYSCREEN: i32 = 1;
+
+    pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    pub const TOKEN_QUERY: u32 = 0x0008;
+    /// `TOKEN_INFORMATION_CLASS::TokenIntegrityLevel`
+    pub const TOKEN_INTEGRITY_LEVEL: i32 = 25;
+
     #[link(name = "user32")]
     extern "system" {
         pub fn GetCursorPos(lpPoint: *mut POINT) -> i32;
+        /// 无 IPC 的同步查询：getter 在事件循环未跑起来时会失败，这里作为降级来源。
+        pub fn GetSystemMetrics(nIndex: i32) -> i32;
+        /// 桌面外壳窗口（归 explorer.exe 所有）：用于取资源管理器的完整性级别。
+        pub fn GetShellWindow() -> HWND;
+        pub fn GetWindowThreadProcessId(hWnd: HWND, lpdwProcessId: *mut u32) -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> HANDLE;
+        pub fn CloseHandle(hObject: HANDLE) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        pub fn OpenProcessToken(
+            ProcessHandle: HANDLE,
+            DesiredAccess: u32,
+            TokenHandle: *mut HANDLE,
+        ) -> i32;
+        pub fn GetTokenInformation(
+            TokenHandle: HANDLE,
+            TokenInformationClass: i32,
+            TokenInformation: *mut core::ffi::c_void,
+            TokenInformationLength: u32,
+            ReturnLength: *mut u32,
+        ) -> i32;
+        pub fn GetSidSubAuthorityCount(pSid: *mut core::ffi::c_void) -> *mut u8;
+        pub fn GetSidSubAuthority(pSid: *mut core::ffi::c_void, nSubAuthority: u32) -> *mut u32;
     }
 }
+
+/// 取某进程的完整性级别 RID（4096=Low、8192=Medium、12288=High、16384=System）。
+///
+/// 只在托盘自检失败时调用，用来把「为什么 NIM_ADD 没生效」写清楚：Windows 会让
+/// 进程以「用户 IL 与可执行文件 IL 的较小者」运行，而可执行文件或它所在目录若被
+/// 外部工具追加了显式完整性标签（`icacls` 可见 `Mandatory Label\Medium ...`），
+/// 进程就会被降级为 Medium；此时它连自己的托盘项都注册不进 High 的 explorer。
+#[cfg(target_os = "windows")]
+fn process_integrity_rid(pid: u32) -> Option<u32> {
+    unsafe {
+        let proc = ffi::OpenProcess(ffi::PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc == 0 {
+            return None;
+        }
+        let mut token: ffi::HANDLE = 0;
+        if ffi::OpenProcessToken(proc, ffi::TOKEN_QUERY, &mut token) == 0 {
+            ffi::CloseHandle(proc);
+            return None;
+        }
+        let mut needed: u32 = 0;
+        // 先问长度（首次调用必然失败，只为拿 ReturnLength）
+        ffi::GetTokenInformation(
+            token,
+            ffi::TOKEN_INTEGRITY_LEVEL,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+        let mut buf = vec![0u8; needed.max(16) as usize];
+        let ok = ffi::GetTokenInformation(
+            token,
+            ffi::TOKEN_INTEGRITY_LEVEL,
+            buf.as_mut_ptr() as *mut core::ffi::c_void,
+            buf.len() as u32,
+            &mut needed,
+        );
+        let mut rid = None;
+        if ok != 0 {
+            // TOKEN_MANDATORY_LABEL { SID_AND_ATTRIBUTES { PSID Sid; DWORD Attributes } }
+            let sid = *(buf.as_ptr() as *const *mut core::ffi::c_void);
+            if !sid.is_null() {
+                let count_ptr = ffi::GetSidSubAuthorityCount(sid);
+                if !count_ptr.is_null() {
+                    let count = *count_ptr as u32;
+                    if count > 0 {
+                        let last = ffi::GetSidSubAuthority(sid, count - 1);
+                        if !last.is_null() {
+                            rid = Some(*last);
+                        }
+                    }
+                }
+            }
+        }
+        ffi::CloseHandle(token);
+        ffi::CloseHandle(proc);
+        rid
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn integrity_name(rid: u32) -> &'static str {
+    match rid {
+        0 => "Untrusted",
+        4096 => "Low",
+        8192 => "Medium",
+        8448 => "MediumPlus",
+        12288 => "High",
+        16384 => "System",
+        _ => "Unknown",
+    }
+}
+
+/// 资源管理器（桌面外壳）的完整性级别 RID。
+#[cfg(target_os = "windows")]
+fn shell_integrity_rid() -> Option<u32> {
+    unsafe {
+        let hwnd = ffi::GetShellWindow();
+        if hwnd == 0 {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        ffi::GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return None;
+        }
+        process_integrity_rid(pid)
+    }
+}
+
+/// 面板默认逻辑尺寸（与 `WebviewWindowBuilder::inner_size(430.0, 740.0)` 保持一致）：
+/// 仅当 `outer_size()` 这种 getter 取不到时用作定位兜底。
+const PANEL_W: i32 = 430;
+const PANEL_H: i32 = 740;
 
 pub struct AppState {
     /// 引擎根目录：定位 o2a-engine 二进制（启动时解析一次，不随 UI 设置变化）。
@@ -321,7 +456,7 @@ fn primary_service(state: &AppState) -> String {
 }
 
 /// 服务 id → 当前显示名（comment）翻译。
-/// 统计记录按 service 名匹配；前端以 id 为身份（ id 化）后，命令层先把 id
+/// 统计记录按 service 名匹配；前端以服务 id 为身份后，命令层先把 id
 /// 翻译为当前名再进 stats 层；带 service_id 的新记录在 stats.rs 读取层
 /// 归一化为当前名，改名后的历史统计不丢。
 ///
@@ -483,21 +618,45 @@ fn position_panel(app: &tauri::AppHandle, win: &tauri::WebviewWindow) -> Result<
     }
     #[cfg(target_os = "windows")]
     {
+        // 这里的 outer_size() / current_monitor() 是 getter（内部 rx.recv() 等主线程回包），
+        // 一旦在事件循环起来之前调用就会 FailedToReceiveMessage。定位只是「锦上添花」，
+        // Windows 分支任何一步取不到都必须降级继续，绝不能把错误往上抛成 setup hook
+        // 失败（双击闪退）。
         let mut pt = ffi::POINT { x: 0, y: 0 };
         unsafe {
             ffi::GetCursorPos(&mut pt);
         }
-        let wsize = win.outer_size().map_err(|e| e.to_string())?;
-        if let Some(m) = win.current_monitor().map_err(|e| e.to_string())? {
-            let wa = m.work_area();
-            let wa_right = wa.position.x + wa.size.width as i32;
-            let wa_bottom = wa.position.y + wa.size.height as i32;
-            let x = (pt.x as i32 - wsize.width as i32 + 18)
-                .clamp(wa.position.x, wa_right - wsize.width as i32);
-            let y = (wa_bottom - wsize.height as i32 - 10).max(wa.position.y);
-            win.set_position(tauri::Position::Physical(tauri::PhysicalPosition { x, y }))
-                .map_err(|e| e.to_string())?;
-        }
+        // 取工作区：优先 current_monitor()，失败则用 Win32 直接问主屏尺寸（无 IPC）
+        let (wa_x, wa_y, wa_w, wa_h) = match win.current_monitor() {
+            Ok(Some(m)) => {
+                let wa = m.work_area();
+                (
+                    wa.position.x,
+                    wa.position.y,
+                    wa.size.width as i32,
+                    wa.size.height as i32,
+                )
+            }
+            _ => unsafe {
+                (
+                    0,
+                    0,
+                    ffi::GetSystemMetrics(ffi::SM_CXSCREEN),
+                    ffi::GetSystemMetrics(ffi::SM_CYSCREEN),
+                )
+            },
+        };
+        // 取窗口尺寸：取不到就用创建时声明的默认尺寸，避免定位彻底失效
+        let (w, h) = match win.outer_size() {
+            Ok(s) => (s.width as i32, s.height as i32),
+            Err(_) => (PANEL_W, PANEL_H),
+        };
+        let wa_right = wa_x + wa_w;
+        let wa_bottom = wa_y + wa_h;
+        let x = (pt.x - w + 18).clamp(wa_x, (wa_right - w).max(wa_x));
+        let y = (wa_bottom - h - 10).max(wa_y);
+        // setter 不阻塞；失败也忽略
+        let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition { x, y }));
     }
     Ok(())
 }
@@ -1176,7 +1335,7 @@ async fn get_status(app: tauri::AppHandle) -> Result<serde_json::Value, String> 
     .await
     .map_err(|e| e.to_string())?;
     let out = out?;
-    // ：轮询后同步托盘逐服务菜单（运行态变化时托盘文案随之更新）
+    // 轮询后同步托盘逐服务菜单（运行态变化时托盘文案随之更新）
     let _ = rebuild_tray_menu(&app_for_tray);
     Ok(out)
 }
@@ -1236,7 +1395,7 @@ fn get_status_impl(state: &AppState) -> Result<serde_json::Value, String> {
                 .and_then(|c| c.as_str())
                 .unwrap_or("")
                 .to_string();
-            // 子进程表 key：桌面端以 id 启停（阶段1 id 化）；保留按 name 兼容查找一个版本周期
+            // 子进程表 key：桌面端以 id 启停；保留按 name 的兼容查找（兼容期内）
             let child_key: Option<&str> = if !sid.is_empty() && children.contains_key(&sid) {
                 Some(sid.as_str())
             } else if children.contains_key(&name) {
@@ -1698,7 +1857,7 @@ fn models_url(base: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 //  端隔离：额度只存在引擎一份实现，桌面端仅转发 + 缓存（不重写适配逻辑）。
 // 引擎侧自带 60s TTL；桌面端再加一层多槽缓存（key = account），避免多窗口
-// 交替轮询互相顶掉（对齐  多槽缓存方向）。
+// 交替轮询互相顶掉（对齐多槽缓存方向）。
 // ---------------------------------------------------------------------------
 static QUOTA_CACHE: std::sync::Mutex<
     Option<std::collections::HashMap<String, (std::time::Instant, serde_json::Value)>>,
@@ -1840,7 +1999,7 @@ fn get_quota_impl(
             }
         }
     }
-    // 全部失败：返回过期缓存并标 stale（ 降级展示），否则报错
+    // 全部失败：返回过期缓存并标 stale（降级展示），否则报错
     if let Some(v) = quota_cache_stale(account) {
         return Ok(v);
     }
@@ -2082,7 +2241,14 @@ fn toggle_panel(app: tauri::AppHandle) -> Result<bool, String> {
         if visible {
             w.hide().map_err(|e| e.to_string())?;
         } else {
-            position_panel(&app, &w)?;
+            // 定位是「锦上添花」，失败不能阻断显示：position_panel 内部会调
+            // outer_size()/current_monitor()/scale_factor() 这类 getter，
+            // 极端时机（事件循环尚未就绪）会返回 FailedToReceiveMessage。
+            // 以前这里用 `?` 直接返回错误，于是热键唤出时面板「该显示却显示不出来」。
+            if let Err(e) = position_panel(&app, &w) {
+                log::warn!("面板定位失败（忽略，仍然显示）: {e}");
+            }
+            mark_panel_shown();
             w.show().map_err(|e| e.to_string())?;
             w.set_focus().map_err(|e| e.to_string())?;
         }
@@ -2267,6 +2433,38 @@ fn update_tray_tooltip(app: &tauri::AppHandle) {
         )));
     }
 }
+/// 托盘注册失败时的可读诊断：把自身与 explorer 的完整性级别一起打出来。
+///
+/// Windows 用「用户 IL 与可执行文件 IL 的较小者」创建进程，而 `Shell_NotifyIconW`
+/// 是一次向 explorer 的跨进程调用，低 IL 进程的请求会被 UIPI 静默丢弃；tray-icon
+/// 又把这个失败吞掉（只留注释，见 `mod.rs:153`），所以必须自己把两边 IL 摆出来，
+/// 否则日志里只有一句「没出现在通知区域」，仍然查不出所以然。
+#[cfg(target_os = "windows")]
+fn report_tray_registration_failure() {
+    let own = std::process::id();
+    let own_rid = process_integrity_rid(own);
+    let shell_rid = shell_integrity_rid();
+    let name = |rid: Option<u32>| match rid {
+        Some(rid) => format!("{}(S-1-16-{rid})", integrity_name(rid)),
+        None => "读取失败".to_string(),
+    };
+    let mismatch = matches!((own_rid, shell_rid), (Some(a), Some(b)) if a < b);
+    log::warn!(
+        "托盘图标未出现在通知区域（NIM_ADD 未生效）。本进程完整性={}，explorer={}{}",
+        name(own_rid),
+        name(shell_rid),
+        if mismatch {
+            "。完整性级别低于 explorer，Shell_NotifyIcon 会被 UIPI 丢弃：\
+             用 `desktop/scripts/fix-integrity-label.ps1 -Report` 查看可执行文件\
+             及其目录是否带 Medium 完整性标签（icacls <path> 也能看到 \
+             `Mandatory Label\\Medium Mandatory Level`），清除后重启应用即可恢复。"
+        } else {
+            "。两边完整性级别一致，请检查任务栏资源管理器（explorer.exe）是否异常，\
+             必要时重启 explorer 后重试。"
+        }
+    );
+}
+
 #[tauri::command]
 fn quit_app(app: tauri::AppHandle) {
     app.exit(0);
@@ -2288,6 +2486,33 @@ fn hide_on_close(app: tauri::AppHandle, label: String) -> impl Fn(&WindowEvent) 
     }
 }
 
+/// 面板「刚被程序化显示」的守卫时间戳（毫秒，unix epoch）。
+///
+/// 背景：`panel_events` 里 `Focused(false)` 会立刻 hide 面板（托盘弹层语义）。
+/// 但 Windows 有前台锁（foreground lock）：双击 exe 启动时本进程不是前台进程，
+/// `set_focus()` 只能让任务栏闪一下，抢不到前台 → 面板 show 后 **1ms 内**就收到
+/// `Focused(false)`，被这条逻辑当场 hide 掉。用户看到的就是「双击后什么都没有」。
+/// 因此程序化 show 之后给一个宽限期，期内忽略失焦自动收起。
+static PANEL_SHOW_GUARD_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const PANEL_SHOW_GUARD: u64 = 1500;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 标记「刚刚程序化显示过面板」，用于 `Focused(false)` 的宽限期判断。
+fn mark_panel_shown() {
+    PANEL_SHOW_GUARD_MS.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn panel_show_guarded() -> bool {
+    let shown = PANEL_SHOW_GUARD_MS.load(std::sync::atomic::Ordering::Relaxed);
+    shown != 0 && now_ms().saturating_sub(shown) < PANEL_SHOW_GUARD
+}
+
 fn panel_events(app: tauri::AppHandle) -> impl Fn(&WindowEvent) + Send + 'static {
     move |event| match event {
         WindowEvent::CloseRequested { api, .. } => {
@@ -2298,7 +2523,13 @@ fn panel_events(app: tauri::AppHandle) -> impl Fn(&WindowEvent) + Send + 'static
             api.prevent_close();
         }
         WindowEvent::Focused(false) => {
-            // 类 popover 行为：面板失焦即收起
+            // 类 popover 行为：面板失焦即收起。
+            // 刚程序化显示（启动/托盘唤出）的宽限期内不收起：此时抢不到前台是
+            // Windows 前台锁的正常表现，不是用户点了别处。
+            if panel_show_guarded() {
+                log::debug!("PANEL_FOCUS_LOST ignored (startup grace)");
+                return;
+            }
             if let Some(w) = app.get_webview_window("panel") {
                 let _ = w.hide();
             }
@@ -2310,6 +2541,9 @@ fn panel_events(app: tauri::AppHandle) -> impl Fn(&WindowEvent) + Send + 'static
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 必须在 Builder 之前：tauri-runtime-wry 的窗口/WebView 创建失败只走 log::error!，
+    // 没有 logger 时（release 无控制台）这类失败完全静默，只能看到「进程活着但没窗口」。
+    logsetup::init();
     tauri::Builder::default()
         // 全局快捷键：Ctrl+Alt+O 唤出面板 / Ctrl+Alt+F 唤出悬浮窗
         .plugin(
@@ -2355,13 +2589,21 @@ pub fn run() {
             quit_app,
         ])
         .setup(|app| {
-            // 全局快捷键注册（注册失败不阻塞启动：个别平台/桌面环境可能占用）
+            // 全局快捷键注册（注册失败不阻塞启动：个别平台/桌面环境可能被别的
+            // 软件占用，例如 QQ/微信/输入法常抢 Ctrl+Alt+O、Ctrl+Alt+F）。
+            // 以前这里用 `let _ =` 静默吞错，用户按了没反应也查不到原因，
+            // 现在失败会落到日志里（o2a-desktop.log），便于提示用户改配置。
             {
                 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut};
                 let gs = app.global_shortcut();
                 let ctrl_alt = Modifiers::CONTROL | Modifiers::ALT;
-                let _ = gs.register(Shortcut::new(Some(ctrl_alt), Code::KeyO));
-                let _ = gs.register(Shortcut::new(Some(ctrl_alt), Code::KeyF));
+                for (code, name) in [(Code::KeyO, "Ctrl+Alt+O"), (Code::KeyF, "Ctrl+Alt+F")] {
+                    if let Err(e) = gs.register(Shortcut::new(Some(ctrl_alt), code)) {
+                        log::warn!("全局快捷键 {name} 注册失败（可能被其它软件占用）: {e}");
+                    } else {
+                        log::info!("全局快捷键 {name} 注册成功");
+                    }
+                }
             }
             // macOS：纯菜单栏应用（无 Dock 图标），与原 Electron 行为一致
             #[cfg(target_os = "macos")]
@@ -2409,6 +2651,9 @@ pub fn run() {
                 // 用与应用图标同款的托盘图标（22x22/@2x），避免默认图标在菜单栏渲染过小失真
                 .icon(tauri::include_image!("icons/tray-icon.png"))
                 .icon_as_template(false)
+                // 初始 tooltip：不设的话图标在通知区域里是一条「无名」空白项，
+                // 用户悬停无提示，难以确认是哪个程序（也便于自动化按名字定位）。
+                .tooltip("o2a-proxy")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
@@ -2485,6 +2730,39 @@ pub fn run() {
                 })
                 .build(app)?;
 
+            // 托盘注册自检：tray-icon 内部 `register_tray_icon` 在
+            // `Shell_NotifyIconW(NIM_ADD)` 失败时只记一条注释就继续返回 Ok
+            // （tray-icon-0.24.2/src/platform_impl/windows/mod.rs:153），
+            // 于是「图标没进通知区域」在应用侧完全静默 —— 排查时会误以为托盘建好了。
+            // 这里用 `rect()`（内部走 Shell_NotifyIconGetRect）反查一次真实登记状态，
+            // 查不到就把最可能的原因写进日志，避免下次又靠外部工具反推。
+            #[cfg(target_os = "windows")]
+            {
+                match app.tray_by_id("main").and_then(|t| t.rect().ok().flatten()) {
+                    Some(r) => log::info!("托盘图标已注册到通知区域: {r:?}"),
+                    None => {
+                        // NIM_ADD 是投递给 explorer 的跨进程调用，刚 build 完可能还没被处理；
+                        // 等一会再查一次，避免把「时序抖动」误判成失败。
+                        let handle = app.handle().clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(2000));
+                            if let Some(r) = handle
+                                .tray_by_id("main")
+                                .and_then(|t| t.rect().ok().flatten())
+                            {
+                                log::info!("托盘图标已注册到通知区域（延迟确认）: {r:?}");
+                                return;
+                            }
+                            report_tray_registration_failure();
+                        });
+                    }
+                }
+            }
+
+            // 启动即把 tooltip 刷成真实状态（set_tooltip 是纯 setter，
+            // 不走事件循环回包，setup 阶段调用安全）。
+            update_tray_tooltip(app.handle());
+
             let panel =
                 WebviewWindowBuilder::new(app, "panel", WebviewUrl::App("index.html".into()))
                     .title("o2a-proxy")
@@ -2498,25 +2776,54 @@ pub fn run() {
                     .visible(false)
                     .build()?;
             panel.on_window_event(panel_events(app.handle().clone()));
+
+            // 全平台统一：预创建 1 个共享悬浮窗（隐藏），显示哪个服务由
+            // float-switch 事件切换（见 toggle_float_shared）。必须在此阶段
+            // 创建：运行时动态创建透明 WebView2 会卡死事件循环（已实测验证），
+            // macOS/Linux 也统一预创建，走同一套单窗逻辑。
+            //
+            // 注意顺序：必须**在** panel.show() 之前建好。新建 HWND 会抢一次前台，
+            // 若放在 show 之后，panel 刚可见就收到 Focused(false)，
+            // 被 panel_events 的「失焦即收起」逻辑立刻 hide 掉 —— 表现就是
+            // 双击 exe 后面板一闪而过、看起来「没有程序」。
+            create_float_window(app.handle(), "float", "")?;
+
             // 启动即显示面板（绿色版/双击启动必须有可见反馈；
             // 设 O2A_SHOW_PANEL=0 可恢复纯托盘模式）
+            //
+            // 注意：这里**只能**用 setter（show/set_focus），不能调 position_panel。
+            // position_panel 里用到 outer_size()/current_monitor()/scale_factor()，
+            // 它们在 tauri-runtime-wry 里是 getter（`send_user_message` + `rx.recv()`，
+            // 见 tauri-runtime-wry-2.11.4/src/lib.rs:197 的 `getter!` 宏）：
+            // setup 阶段事件循环还没跑起来，消息投递出去没人处理 → recv 立刻断开 →
+            // `Error::FailedToReceiveMessage`（"failed to receive message from webview"），
+            // 再被 `?` 一路抛成 setup hook 错误，整个 app 直接 panic 退出（双击闪退）。
+            // 定位改为延迟到事件循环启动后再做（此时 getter 能被正常处理）。
             if std::env::var_os("O2A_SHOW_PANEL")
                 .map(|v| v == "0")
                 .unwrap_or(false)
             {
                 // 纯托盘模式：保持隐藏
             } else {
-                position_panel(app.handle(), &panel)?;
-                panel.show()?;
-                panel.set_focus()?;
+                // setter 走 send_event 队列，不阻塞、不会在 setup 阶段失败；失败也只降级不致命
+                mark_panel_shown();
+                if let Err(e) = panel.show() {
+                    eprintln!("显示面板失败: {e}");
+                }
+                if let Err(e) = panel.set_focus() {
+                    eprintln!("聚焦面板失败: {e}");
+                }
                 emit_panel_visible(app.handle(), true);
+                // 事件循环起来后再按鼠标位置/工作区贴边定位（失败静默：位置不对也比崩溃强）
+                let panel_for_pos = panel.clone();
+                let handle_for_pos = app.handle().clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    if let Err(e) = position_panel(&handle_for_pos, &panel_for_pos) {
+                        eprintln!("面板定位失败（忽略）: {e}");
+                    }
+                });
             }
-
-            // 全平台统一：预创建 1 个共享悬浮窗（隐藏），显示哪个服务由
-            // float-switch 事件切换（见 toggle_float_shared）。必须在此阶段
-            // 创建：运行时动态创建透明 WebView2 会卡死事件循环（已实测验证），
-            // macOS/Linux 也统一预创建，走同一套单窗逻辑。
-            create_float_window(app.handle(), "float", "")?;
 
             // 引擎子进程「启动失败 / 运行后停止」事件出口：proxy.rs 监视线程
             // 通过它把事件推给前端（PanelApp 监听 toast + 刷新状态）。

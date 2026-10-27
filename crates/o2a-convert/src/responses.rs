@@ -44,7 +44,11 @@ pub fn responses_content_to_text(content: &Value) -> String {
 /// 将 OpenAI Responses API 请求转成 Chat Completions 请求。
 pub fn responses_to_chat(req: &Value, service: &Service) -> Value {
     let Some(req_obj) = req.as_object() else {
-        return json!({"model": service.model, "messages": [], "stream": false, "max_tokens": service.max_tokens});
+        let mut out = json!({"model": service.model, "messages": [], "stream": false});
+        if let Some(mt) = service.max_tokens {
+            out["max_tokens"] = json!(mt);
+        }
+        return out;
     };
     let mut messages: Vec<Value> = Vec::new();
     let mut pending_calls: Vec<Value> = Vec::new(); // 连续 function_call 项合并为一条 assistant 消息
@@ -97,11 +101,13 @@ pub fn responses_to_chat(req: &Value, service: &Service) -> Value {
                 .to_string()
         };
         chat.insert("model".into(), json!(model));
-        // 没带 max_tokens 时用服务默认（不做封顶，透传）
+        // 没带 max_tokens 时用服务声明上限；未声明则不注入，交上游缺省
         let has_max = chat.get("max_tokens").map(truthy).unwrap_or(false)
             || chat.get("max_output_tokens").map(truthy).unwrap_or(false);
         if !has_max {
-            chat.insert("max_tokens".into(), json!(service.max_tokens));
+            if let Some(mt) = service.max_tokens {
+                chat.insert("max_tokens".into(), json!(mt));
+            }
         }
         return Value::Object(chat);
     }
@@ -192,13 +198,13 @@ pub fn responses_to_chat(req: &Value, service: &Service) -> Value {
         "messages": messages,
         "stream": req_obj.get("stream").cloned().unwrap_or(json!(false)),
     });
-    // max_output_tokens 存在时重命名为 max_tokens；max_tokens 存在时原样；都缺省用服务默认
+    // max_output_tokens 存在时重命名为 max_tokens；max_tokens 存在时原样；都缺省用服务声明上限
     if let Some(v) = req_obj.get("max_output_tokens") {
         chat["max_tokens"] = v.clone();
     } else if let Some(v) = req_obj.get("max_tokens") {
         chat["max_tokens"] = v.clone();
-    } else {
-        chat["max_tokens"] = json!(service.max_tokens);
+    } else if let Some(mt) = service.max_tokens {
+        chat["max_tokens"] = json!(mt);
     }
     // 白名单透传：temperature/top_p/stream_options/seed/parallel_tool_calls 存在才复制
     for k in [

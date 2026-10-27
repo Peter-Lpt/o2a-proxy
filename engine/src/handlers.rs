@@ -283,6 +283,7 @@ pub(crate) fn query_params(query: Option<&str>) -> std::collections::BTreeMap<St
 
 /// 单条模型条目：无 default 键（override=true 时列表固定一条）。
 pub fn model_entry(svc: &o2a_config::Service) -> Value {
+    // context：服务声明的输出上限；未声明时为 null（不再编造一个数字）
     json!({
         "id": svc.model,
         "object": "model",

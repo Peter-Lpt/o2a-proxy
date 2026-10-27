@@ -103,7 +103,7 @@
     </nav>
 
     <main>
-      <!-- 统计（ 拆分为 views/StatsView.vue） -->
+      <!-- 统计（拆分为 views/StatsView.vue） -->
       <section v-show="page === 'stats'" class="panel stats-panel" :class="{ active: page === 'stats' }">
         <StatsView :theme="theme" @add-service="addService" @go-accounts="goAccounts" />
       </section>
@@ -120,7 +120,7 @@
           @reload="onLocationReload"
         />
       </section>
-      <!-- 账号（ 拆分为 views/AccountsView.vue） -->
+      <!-- 账号（拆分为 views/AccountsView.vue） -->
       <section v-show="page === 'accounts'" class="panel" :class="{ active: page === 'accounts' }">
         <AccountsView :acc-stats="accStats" :acc-stats-state="accStatsState" @save="saveConfig()" />
       </section>
@@ -148,7 +148,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
-import { emit, listen } from "@tauri-apps/api/event";
+import { emit, listen } from "./transport";
 import { api } from "./api";
 import ConfirmDialog from "./components/ConfirmDialog.vue";
 import Icon from "./components/Icon.vue";
@@ -645,10 +645,10 @@ function onReorderEnd() {
   void saveConfig();
 }
 
-// ---------- comment 改名 draft 提交（） ----------
+// ---------- comment 改名 draft 提交 ----------
 // 改名输入绑本地 draft，@change / 失焦 / 保存时才写回；
 // 校验失败 → 输入框下方红字，不写回、不 toast（回绑问题已由 id 身份物理消除）
-// 「保存并重启」：引擎启动时一次性读取配置，运行中改的配置需重启该服务生效（）
+// 「保存并重启」：引擎启动时一次性读取配置，运行中改的配置需重启该服务生效
 async function saveAndRestart() {
   const s = activeSvc.value;
   if (!s) return;
@@ -686,7 +686,7 @@ const offMeta = computed(() => {
     ? "代理未启动 · 端口 " + (s.listen_address ?? "?") + " · " + (s.model || "")
     : "代理未启动";
 });
-// ---------- 服务身份 id（ id 化；生成/补齐移至 stores/config.ts） ----------
+// ---------- 服务身份 id（id 化；生成/补齐移至 stores/config.ts） ----------
 
 async function loadConfig() {
   try {
@@ -853,7 +853,7 @@ function addService() {
   );
   let port = 11011;
   while (used.has(port)) port++;
-  // ：默认模型留空 + 表单必填高亮（原硬编码 qwen-plus 对非 qwen 账号是错的）；
+  // 默认模型留空 + 表单必填高亮（原硬编码 qwen-plus 对非 qwen 账号是错的）；
   // 名字用「新服务-N」；id 即刻生成（稳定身份，未保存也不会与其他服务混淆）
   const svc = {
     id: newSvcId(),
@@ -864,7 +864,9 @@ function addService() {
     override_model: true,
     listen_address: port,
     context_1m: false,
-    max_tokens: 4096,
+    // max_tokens 不再预填 4096：留空 = 不注入，交上游用它自己的缺省输出预算。
+    // 预填小数值会把上游默认预算压小，长回答会被上游按 length 收尾（截断）。
+    max_tokens: "",
   };
   cfg.services.push(svc);
   selectedSvc.value = svc;
@@ -1033,7 +1035,7 @@ function migrateAccounts(c: any) {
     (s: any) => s.openai_base_url || s.openai_api_key
   );
   if (!c.accounts.length && hasLegacy) {
-    // ：生成 acc-N 前先查重，避免与存量账号 id 冲突导致 Key 错挂
+    // 生成 acc-N 前先查重，避免与存量账号 id 冲突导致 Key 错挂
     const usedIds = new Set(
       (c.accounts as any[]).map((a: any) => String(a.id || "")).filter(Boolean)
     );
@@ -1161,7 +1163,7 @@ function normalizeConfig() {
 }
 
 function computeRemovedServices(oldList: any[], newList: any[]): string[] {
-  //  id 化：删除判定按 id 差集 —— 改名（id 不变）不再被误判为删除；
+  // id 化：删除判定按 id 差集 —— 改名（id 不变）不再被误判为删除；
   // 旧状态列表无 id（旧版本）时回退按 comment，改名按端口启发式兜底。
   // 聚合行是运行态伪行（isEntry）：status.services 里有，而 cfg.services 里可能也有一条
   // kind=entry 的真服务；必须按 isEntry 排除，否则每次保存都会把它当成"被删除的服务"停掉。

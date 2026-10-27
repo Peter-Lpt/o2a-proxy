@@ -1,12 +1,12 @@
 /**
- * 配置/运行态单一数据源（ stores/config.ts）。
+ * 配置/运行态单一数据源（stores/config.ts）。
  *
  * PanelApp 与拆分出的各视图组件共享同一份响应式状态：
  * - cfg / status：config.json 与引擎状态镜像
- * - selected / selectedSvc：选中服务身份（id 优先， id 化）
+ * - selected / selectedSvc：选中服务身份（id 优先）
  * - page：主页面签
- * - 脏状态快照（）：snapCfg / dirty
- * - 服务 id 生成（）
+ * - 脏状态快照：snapCfg / dirty
+ * - 服务 id 生成
  */
 import { computed, reactive, ref } from "vue";
 

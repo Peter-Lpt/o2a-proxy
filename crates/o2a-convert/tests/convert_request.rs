@@ -209,6 +209,24 @@ fn max_tokens_defaults_to_service() {
     assert_eq!(out["max_tokens"], json!(4096));
 }
 
+#[test]
+fn max_tokens_not_injected_when_service_undeclared() {
+    // 服务未声明输出上限 → 不写 max_tokens，交上游用自身缺省预算（否则长回答被截断）
+    let mut svc = claude_service();
+    svc.max_tokens = None;
+    let req = json!({"messages": [{"role": "user", "content": "x"}]});
+    let out = convert_request(&req, &svc);
+    assert!(
+        out.get("max_tokens").is_none(),
+        "未声明不应注入 max_tokens: {out}"
+    );
+
+    // 客户端自带 max_tokens 仍然优先，服务未声明也要原样保留
+    let req = json!({"max_tokens": 77, "messages": [{"role": "user", "content": "x"}]});
+    let out = convert_request(&req, &svc);
+    assert_eq!(out["max_tokens"], json!(77));
+}
+
 // ---------- tools / tool_choice ----------
 
 #[test]
@@ -413,10 +431,35 @@ fn responses_chat_passthrough_branch() {
     assert_eq!(out["model"], json!("gpt-x")); // override_model=true
     assert_eq!(out["messages"][0]["role"], json!("system"));
     assert_eq!(out["stop"], json!(["END"])); // 整包字段保留
-    assert_eq!(out["max_tokens"], json!(4096)); // 缺省补服务默认
+    assert_eq!(out["max_tokens"], json!(4096)); // 缺省补服务声明上限
                                                 // Chat 直通分支不补 stream_options（仅 input 分支才补）；
                                                 // 客户端自带的字段经整包保留
     assert_eq!(out.get("stream_options"), None);
+}
+
+#[test]
+fn responses_chat_passthrough_no_max_tokens_when_undeclared() {
+    // 服务未声明上限 → 两条分支都不注入 max_tokens
+    let mut svc = make_service("https://api.example.com/v1", "gpt-x", ThinkingMode::None);
+    svc.max_tokens = None;
+
+    // Chat 直通分支
+    let req = json!({
+        "model": "client-m",
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let out = responses_to_chat(&req, &svc);
+    assert!(out.get("max_tokens").is_none(), "{out}");
+
+    // input 分支（Responses → Chat）
+    let req = json!({"input": [{"role": "user", "content": "hi"}]});
+    let out = responses_to_chat(&req, &svc);
+    assert!(out.get("max_tokens").is_none(), "{out}");
+
+    // 客户端显式 max_output_tokens 仍然优先并重命名为 max_tokens
+    let req = json!({"input": [{"role": "user", "content": "hi"}], "max_output_tokens": 321});
+    let out = responses_to_chat(&req, &svc);
+    assert_eq!(out["max_tokens"], json!(321));
 }
 
 #[test]

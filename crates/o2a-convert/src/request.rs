@@ -40,12 +40,15 @@ fn tool_result_text(tool_use_id: &str, content: &Value) -> String {
 pub fn convert_request(req: &Value, service: &Service) -> Value {
     let Some(req_obj) = req.as_object() else {
         // 非 object 的 req：引擎恒传 object，此处安全兜底
-        return json!({
+        let mut out = json!({
             "model": service.model,
             "messages": [],
-            "max_tokens": service.max_tokens,
             "stream": false,
         });
+        if let Some(mt) = service.max_tokens {
+            out["max_tokens"] = json!(mt);
+        }
+        return out;
     };
     let empty = Vec::new();
     let raw_messages = req_obj
@@ -241,10 +244,17 @@ pub fn convert_request(req: &Value, service: &Service) -> Value {
     let mut openai_req = json!({
         "model": model,
         "messages": messages,
-        // max_tokens：键存在即命中（null 保留），缺失回退服务默认
-        "max_tokens": key(req_obj, "max_tokens").cloned().unwrap_or(json!(service.max_tokens)),
         "stream": key(req_obj, "stream").cloned().unwrap_or(json!(false)),
     });
+    // max_tokens：键存在即命中（null 保留）；缺失时仅在服务声明了上限时补，未声明则不注入
+    match key(req_obj, "max_tokens") {
+        Some(v) => openai_req["max_tokens"] = v.clone(),
+        None => {
+            if let Some(mt) = service.max_tokens {
+                openai_req["max_tokens"] = json!(mt);
+            }
+        }
+    }
     if is_stream {
         openai_req["stream_options"] = json!({"include_usage": true});
     }

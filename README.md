@@ -89,7 +89,11 @@ pnpm tauri build    # 打包（Windows NSIS/MSI、macOS dmg）
 
 > **同时运行两个实例**：已移除单实例限制，可同时启动正式版 `o2a-desktop.exe` 与开发版 `pnpm tauri dev`，方便一边使用一边改代码。在 `desktop/` 下执行 `pnpm dev:dual` 可一键先启动正式版、再启动开发版。两个实例共用同一份 `config.json` / 统计数据，代理端口也相同，实际使用时只让其中一个实例启动代理，避免端口冲突。
 
-客户端自动定位项目根目录，并优先 spawn `o2a-engine` 二进制（解析顺序：`O2A_ENGINE` 环境变量 > 项目根 > 桌面端可执行文件同目录 > `target/release/`）；找不到二进制时回退旧 Python 引擎（过渡期兼容）。
+> **直接用 cargo 构建桌面端**：必须带 `--features custom-protocol`，否则 tauri 的 `build.rs` 会把构建当成开发构建，`generate_context!` 去加载 devUrl（`http://localhost:5174`），双击 exe 只有空白页。即 `cd desktop/src-tauri && cargo build --release --features custom-protocol`。用 `pnpm tauri build` 无需关心（自动带上）。
+>
+> **桌面端排障日志**：`o2a-desktop.log` 写在 exe 同目录（可用 `O2A_LOG_FILE` 指定路径），级别用 `O2A_LOG` 控制：`off`/`error`/`warn`/`info`（默认）/`debug`/`trace`。窗口/WebView 创建失败、全局快捷键注册失败都会落在这里——release 版没有控制台，这是唯一的排查入口。
+
+客户端自动定位项目根目录，并 spawn `o2a-engine` 二进制（解析顺序：`O2A_ENGINE` 环境变量 > 项目根 > 桌面端可执行文件同目录 > 打包资源目录）；找不到二进制时启动服务会报错（「未找到 o2a-engine 引擎二进制」），没有回退引擎。
 
 ### 3. 配置 Claude Code
 
@@ -189,8 +193,8 @@ o2a-engine                      # 读 /etc/o2a-proxy/config.json
 | `accounts[].api_key` | 账号 API Key（**旧配置兼容字段，新配置默认不写**，改放 `auth.json`） |
 | `accounts[].openai_url` | OpenAI 兼容端点（**base 或完整 chat/completions 地址均可**：`https://api.deepseek.com`、`…/v1`、`…/chat/completions` 都会归一化为完整 chat/completions 地址） |
 | `accounts[].anthropic_url` | Anthropic 兼容端点（如 `https://api.anthropic.com/v1/messages`，可留空） |
-| `accounts[].max_tokens` | **账号级最大输出 token**：账号直达/兜底转发时的默认上限（客户端显式传 `max_tokens` 时以其为准）。缺省：`context_1m` 为真时 `1000000`，否则 `4096` |
-| `accounts[].context_1m` | 账号级 1M 上下文标记（仅在未声明 `max_tokens` 时决定默认上限） |
+| `accounts[].max_tokens` | **账号级最大输出 token**：账号直达/兜底转发时的默认上限（客户端显式传 `max_tokens` 时以其为准）。**未声明 = 不注入**，交上游用它自己的缺省输出预算；`context_1m` 为真时可兜底 `1000000` |
+| `accounts[].context_1m` | 账号级 1M 上下文标记（仅在未声明 `max_tokens` 时决定兜底上限） |
 | `accounts[].thinking_mode` | **账号级思考透传模式**，取值同 `services[].thinking_mode`；缺省 `auto`，按端点与本次请求的模型名推断 |
 | `accounts[].pricing` | **账号级计价声明**，结构同 `services[].pricing`（如 `{"mode": "subscription", "plan": "opencode-go"}`）。声明后覆盖按 `quota_source` 的推断，`plan` 会随额度快照一起返回 |
 | `services[].comment` | 服务备注（客户端里作为服务名） |
@@ -201,8 +205,8 @@ o2a-engine                      # 读 /etc/o2a-proxy/config.json
 | `services[].model` | 模型（默认覆盖客户端请求的模型） |
 | `services[].override_model` | **模型覆盖开关**（默认 `true`）：`true` 时所有请求一律使用服务配置的 `model`（忽略客户端请求里的模型名）；`false` 时忠实透传客户端请求的模型名（缺省才回退服务配置）。`false` 适合客户端自己选模型（如 opencode / pi / hermes 各自指定主、子 agent 模型）的场景 |
 | `services[].listen_address` | 监听端口，每服务独立 |
-| `services[].context_1m` | 1M 上下文模式（影响默认 `max_tokens`） |
-| `services[].max_tokens` | 最大输出 token（缺省 4096） |
+| `services[].context_1m` | 1M 上下文模式（影响兜底 `max_tokens`） |
+| `services[].max_tokens` | 最大输出 token；**未声明 = 不注入**（交上游缺省，避免把上游默认输出预算压小导致长回答被截断） |
 | `services[].thinking_mode` | **思考深度透传模式**（默认 `auto`）：`auto`（按上游 URL/模型自动推断）/ `passthrough`（Anthropic 风格 `thinking` 对象原样透传，DeepSeek V3.2 / Kimi K2 / 兼容网关）/ `effort`（`budget_tokens` → `reasoning_effort` 档位，OpenAI 标准）/ `enable_thinking`（布尔开关，DashScope/Qwen 兼容模式）/ `none`（不透传）。见下文「思考深度透传」 |
 | `services[].pricing` | **计价模式**（可选，默认按 `pricing.json` 计费）：`none` 表示订阅制（如 opencode token/code plan），按 token 计价无意义——统计记录 cost 恒为 0，桌面端统计面板/热力图隐藏费用展示，仅保留请求数与 token 用量 |
 
@@ -675,6 +679,7 @@ o2a-proxy/
 │   ├── o2a-convert/         # 协议转换（Anthropic ↔ OpenAI Chat / Responses）+ 流式翻译
 │   ├── o2a-stats/           # 统计（JSONL / 聚合 / 计费重放）
 │   ├── o2a-quota/           # 订阅额度适配器
+│   ├── o2a-retry/           # 上游重试（退避 / 判定）
 │   └── o2a-pricing/         # 定价（与桌面端共享实现）
 ├── pricing/                 # 定价 golden fixtures（双端共享）
 ├── scripts/                 # 升级彩排 / 统计迁移 / 端到端验证脚本
@@ -705,6 +710,76 @@ REHEARSAL=1 bash scripts/e2e/run-all.sh   # 末尾再跑一次升级彩排（要
 > 记录落地形态；固定用 19xxx 段端口，不碰常驻的 11010/11011，失败时日志留在 `/tmp/o2a-e2e.*`。
 
 ## 常见问题
+
+### Q: 双击 exe 弹出「打开文件 - 安全警告：无法验证发布者」？
+
+这是 Windows 的 **Attachment Manager** 在拦一道，不是程序本身报错，也不是杀毒软件：
+
+- 触发条件是「文件带 **MOTW**（Mark-of-the-Web，即 `Zone.Identifier` 备用数据流）」**且**「exe 没有
+  Authenticode 数字签名」。凡是从浏览器/微信/QQ 下载、或经网络共享拷来的 exe 都会带 MOTW，
+  对话框里的「发送方」字段就是 MOTW 的痕迹；程序未签名 → 发行商显示「未知发布者」。
+- 从本机构建目录直接拷出来的文件通常不带 MOTW，所以「自己编译自己双击」不会看到它。
+
+两种解法：
+
+```powershell
+# 1) 只是本次要跑：解除单个文件的封锁（去掉 MOTW，不改二进制）
+Unblock-File .\o2a-desktop.exe
+# 批量：
+Get-ChildItem .\*.exe | Unblock-File
+
+# 2) 根治：给产物做代码签名（发行商显示为证书主体）
+.\desktop\scripts\sign-windows.ps1
+#   已有正式代码签名证书（OV/EV）时传指纹：
+.\desktop\scripts\sign-windows.ps1 -Thumbprint <证书指纹>
+```
+
+`sign-windows.ps1` 的行为：没有现成证书时自动创建自签名码签名证书
+（`CN=o2a-proxy Development`，5 年有效），装进**当前用户**的「受信任的根证书颁发机构」+
+「受信任的发布者」，然后对产物做 SHA256 签名并加 DigiCert 时间戳，最后清掉 MOTW 并回读校验
+（`Get-AuthenticodeSignature` 应为 `Valid`）。`desktop/scripts/build-portable.sh` 已把这一步
+接在组装绿色目录之后，签的是真正分发的 `o2a-proxy.exe` + `o2a-engine.exe`
+（`O2A_SKIP_SIGN=1` 可跳过，`O2A_SIGN_THUMBPRINT` 可指定正式证书）。
+
+若目标 exe 正在运行（Windows 不允许写入正在执行的 exe），脚本会自动签同目录的副本再重命名替换，
+原文件改名成 `*.exe.locked`（已被 `.gitignore` 屏蔽），退出程序后可删。
+
+> 自签名证书**只在本机受信任**。要把产物发给别人，要么买正式证书，要么让对方先把脚本导出的
+> `.cer`（默认落在 `%TEMP%\o2a-codesign.cer`）导入「受信任的发布者」。
+> 证书/私钥导出文件（`*.cer`/`*.pfx`/`*.p12`/`*.pvk`）已在 `.gitignore` 中屏蔽，**绝不可入库**。
+
+### Q: 程序启动了，但通知区域里没有托盘图标？
+
+先看 exe 同目录的 `o2a-desktop.log`。如果里面有
+
+```
+WARN o2a_desktop_lib: 托盘图标未出现在通知区域…
+```
+
+或 `INFO o2a_desktop_lib: 托盘图标已注册到通知区域` 之外还提到完整性级别，多半是
+**可执行文件或它所在的目录被加了显式完整性标签**：
+
+```powershell
+icacls .\o2a-desktop.exe        # 输出里有 `Mandatory Label\…Medium…` 行即为命中
+```
+
+Windows 在 `CreateProcess` 时按文件自身的完整性级别建令牌，于是进程以 Medium 运行；
+当 `explorer.exe` 是 High 时，跨完整性级别的 `Shell_NotifyIconW(NIM_ADD)` 会被 UIPI
+静默丢弃（`tray-icon` 0.24.2 在该调用失败后仍返回 `Ok`，应用侧看不到错误）。同源的
+还有 Medium 进程访问不了 WebView2 用户数据目录，日志里会出现
+`HRESULT(0x80070005) "拒绝访问。"`。
+
+`icacls` 只能**设置**完整性级别、没有移除语法，用仓库里的脚本清：
+
+```powershell
+# 只诊断（打印带标签的文件 + o2a 进程与 explorer 的实时完整性级别）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\desktop\scripts\fix-integrity-label.ps1 -Report
+# 递归清除仓库根下的显式标签，然后重启程序
+powershell -NoProfile -ExecutionPolicy Bypass -File .\desktop\scripts\fix-integrity-label.ps1
+```
+
+这是**环境修复**，不是构建步骤：标签通常由外部沙箱 / 安全软件 / 磁盘迁移工具加在目录上，
+正常 clone 出来的仓库不会有；若被再次加回，重跑脚本即可。
 
 ### Q: 为什么缓存命中率是 0？
 

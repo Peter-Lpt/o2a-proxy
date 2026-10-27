@@ -68,3 +68,15 @@ jobs:
           releaseBody: '变更记录见 [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/CHANGELOG.md)（${{ github.ref_name }}）'
           releaseDraft: true
           prerelease: false
+
+      # 注意：tauri-action 自己会重新构建 exe 并打成 NSIS/MSI，所以在这里事后签名没有意义
+      # —— 装出来的仍是未签名产物，用户下载后双击照样弹「无法验证发布者」。
+      # 要在 CI 里签，得让签名发生在 tauri 打包内部，二选一：
+      #   1) bundle.windows.certificateThumbprint + bundle.windows.timestampUrl
+      #      （证书需预先导入到 runner 的 Cert:\CurrentUser\My，可用
+      #       Import-PfxCertificate 从 secrets 里的 base64 导入）
+      #   2) bundle.windows.signCommand，值形如
+      #      powershell -NoProfile -File ../scripts/sign-windows.ps1 -Path %1
+      # 两种都要先把证书私钥放进 GitHub Secrets（WINDOWS_CERT_PFX_BASE64 /
+      # WINDOWS_CERT_PASSWORD），本地签名见 desktop/scripts/sign-windows.ps1。
+      # 未配置证书时，Release 产物为未签名 exe：用户可用 Unblock-File 去掉 MOTW 绕过提示。

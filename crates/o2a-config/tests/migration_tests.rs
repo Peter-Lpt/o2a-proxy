@@ -289,7 +289,7 @@ fn test_roundtrip_example_config() {
     assert_eq!(s1.api, Some(o2a_config::OpenaiApi::OpenaiCompletions));
     assert_eq!(s1.mode(), o2a_config::DispatchMode::Codex);
     assert!(s1.override_model);
-    assert_eq!(s1.max_tokens, 1_000_000); // context_1m
+    assert_eq!(s1.max_tokens, Some(1_000_000)); // context_1m
     assert_eq!(s1.account.api_key, "sk-example"); // auth.json dict 形态
 
     // 服务 2：Responses 整包透传（上游原生）
@@ -372,6 +372,41 @@ fn retry_settings_max_lt_base_clamped() {
     }));
     assert_eq!(s.max_ms, s.base_ms);
     assert_eq!(s.max_ms, 5000);
+}
+
+// ---------- 输出上限声明口径 ----------
+
+/// 未声明 `max_tokens` 的服务装载后必须是 `None`（不注入，交上游缺省）；
+/// 显式声明的照用；`context_1m` 只在未声明时兜底 1M。
+#[test]
+fn test_service_max_tokens_undeclared_is_none() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut with_value = svc_min(2);
+    with_value["max_tokens"] = json!(8192);
+    let mut with_1m = svc_min(3);
+    with_1m["context_1m"] = json!(true);
+    let mut invalid = svc_min(4);
+    invalid["max_tokens"] = json!(0); // 非法 → 按未声明
+    let p = write_cfg(
+        tmp.path(),
+        &cfg_with_services(json!([svc_min(1), with_value, with_1m, invalid])),
+    );
+
+    let services = load_config_at(&p);
+    let by_port = |port: i64| services.iter().find(|s| s.port == port).unwrap();
+
+    assert_eq!(
+        by_port(18001).max_tokens,
+        None,
+        "未声明 → None（不再兜 4096）"
+    );
+    assert_eq!(by_port(18002).max_tokens, Some(8192));
+    assert_eq!(
+        by_port(18003).max_tokens,
+        Some(1_000_000),
+        "context_1m 兜底"
+    );
+    assert_eq!(by_port(18004).max_tokens, None, "max_tokens=0 视为未声明");
 }
 
 // ---------- 入口服务 id 与前端选择键 ----------

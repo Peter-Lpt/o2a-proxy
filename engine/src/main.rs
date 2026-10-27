@@ -35,6 +35,7 @@ mod upstream;
 
 use std::process::ExitCode;
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Duration;
 
 use o2a_config::{load_config, Service};

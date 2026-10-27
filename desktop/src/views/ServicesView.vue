@@ -141,7 +141,9 @@
               <input v-model="activeSvc.auth_token" type="text" placeholder="留空 = 不校验（本机任意进程可用）" :disabled="activeSvcRunning" />
             </label>
             <div class="grid2">
-              <label>max_tokens <input v-model="activeSvc.max_tokens" type="number" min="1" :disabled="activeSvcRunning" /></label>
+              <label>max_tokens <span class="fc-sub" style="font-weight:400" title="留空 = 不注入 max_tokens，由上游用自己的缺省输出预算；填了才会覆盖客户端请求里缺失的上限">（留空 = 不注入）</span>
+                <input v-model="activeSvc.max_tokens" type="number" min="1" placeholder="留空 = 交上游缺省" :disabled="activeSvcRunning" />
+              </label>
               <label class="inline"><input v-model="activeSvc.context_1m" type="checkbox" :disabled="activeSvcRunning" /><span>1M 上下文</span></label>
             </div>
             <div class="model-hint">{{ outHint }}</div>
@@ -170,7 +172,7 @@
 // 共享状态（cfg / 选中服务 / 运行态 / 模型缓存 / 草稿）来自 stores；
 // 保存 / 热重启 / 克隆 / 删除等编排动作经 emit 由 PanelApp 执行。
 import { computed, onMounted, ref } from "vue";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { open as tauriOpenDialog } from "@tauri-apps/plugin-dialog";
 import { api } from "../api";
 import { cfg, page, status, selected, ALL, dirty } from "../stores/config";
 import {
@@ -250,10 +252,23 @@ onMounted(async () => {
   }
 });
 
-async function browseConfigFile() {
-  const sel = await openDialog({
-    title: "选择 config.json（以其所在目录为统一位置）",
+/** 选文件 / 选目录：走 Tauri dialog 插件，取消时返回 null。 */
+async function pickPath(opts: {
+  title: string;
+  directory: boolean;
+  filters?: { name: string; extensions: string[] }[];
+}): Promise<string | null> {
+  return tauriOpenDialog({
+    title: opts.title,
     multiple: false,
+    directory: opts.directory,
+    filters: opts.filters,
+  });
+}
+
+async function browseConfigFile() {
+  const sel = await pickPath({
+    title: "选择 config.json（以其所在目录为统一位置）",
     directory: false,
     filters: [{ name: "JSON 配置", extensions: ["json"] }],
   });
@@ -261,9 +276,8 @@ async function browseConfigFile() {
 }
 
 async function browseConfigDir() {
-  const sel = await openDialog({
+  const sel = await pickPath({
     title: "选择统一位置目录（存放配置 / 定价 / 统计 / 日志）",
-    multiple: false,
     directory: true,
   });
   if (typeof sel === "string" && sel) cfgLocInput.value = sel;

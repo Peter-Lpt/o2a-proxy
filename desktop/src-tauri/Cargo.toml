@@ -14,11 +14,18 @@ edition = "2021"
 name = "o2a_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# 生产构建必须启用：不启用时 tauri 的 build.rs 会认为 `cfg(dev)` 为真，
+# `generate_context!` 改去加载 devUrl（http://localhost:5174），
+# 于是双击 exe 只能看到一片空白（或干脆像「没启动」）。
+# `npx tauri build` 会自动带上本 feature；直接用 cargo build 时要显式
+# `--features custom-protocol`。
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-o2a-pricing = { path = "../../crates/o2a-pricing" }
 o2a-config = { path = "../../crates/o2a-config" }
 o2a-stats = { path = "../../crates/o2a-stats" }
 tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
@@ -28,3 +35,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = "0.4"
 ureq = { version = "2", features = ["tls"] }
+# 装 log 门面：tauri-runtime-wry 把窗口/WebView 创建失败一律走 log::error!，
+# 不装 logger 就完全静默（release 版无控制台）。版本沿用 Cargo.lock 里已有的 0.4.33。
+log = "0.4"

@@ -433,7 +433,10 @@ struct Engine {
     port: u16,
     dir: PathBuf,
     token: String,
-    /// 引擎自身的 stdout/stderr（关停日志在这里查，比"端口是否可连"稳）
+    /// 引擎自身的 stdout/stderr（关停日志在这里查，比"端口是否可连"稳）。
+    /// 目前只有 unix 的 SIGTERM 用例会读它，Windows 上必须保留字段以维持
+    /// `spawn_engine_service` 的单一构造点，故显式放行未读告警。
+    #[allow(dead_code)]
     log: PathBuf,
     _tmp: tempfile::TempDir,
 }

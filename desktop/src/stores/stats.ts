@@ -1,5 +1,5 @@
 /**
- * 统计域状态与轮询逻辑（ stores 拆分）。
+ * 统计域状态与轮询逻辑（stores 拆分）。
  * stats / liveRecords 为引擎统计的响应式镜像；区间（range）与偏好持久化、
  * 模型过滤、额度卡可见性在此集中，PanelApp 心跳只负责触发。
  */
@@ -40,7 +40,7 @@ const rangeOptions: { value: RangeKey; label: string }[] = [
   { value: "week", label: "本周" },
   { value: "month", label: "本月" },
 ];
-// 持久化偏好（）：下拉全集 today/yesterday/week/month/7d/30d 都可记忆，
+// 持久化偏好：下拉全集 today/yesterday/week/month/7d/30d 都可记忆，
 // 重启后按同一语义恢复（7d/30d 重算相对日期）；自定义区间不记忆（原行为）
 function readRangePref(): { range: RangeKey; preset: string | null } {
   try {
@@ -199,7 +199,7 @@ export async function loadQuota(force = false) {
   try {
     quotaSnapshot.value = await api.getQuota(acc, force);
   } catch {
-    // 引擎未运行 / 端口不可达：隐藏额度卡，不影响统计页其余渲染（）
+    // 引擎未运行 / 端口不可达：隐藏额度卡，不影响统计页其余渲染
     quotaSnapshot.value = null;
   }
 }
@@ -224,7 +224,7 @@ export function setRange(r: RangeKey) {
   loadStats();
 }
 
-// 时间区间下拉的当前值（ 修复）：主档直接映射；预设（近7天/近30天）保持
+// 时间区间下拉的当前值：主档直接映射；预设（近7天/近30天）保持
 // 预设键显示"近 7 天"而非跳成"自定义"；仅日历手选的区间才显示"自定义"
 export const rangeSelectValue = computed(() => {
   if (presetKey.value) return presetKey.value;

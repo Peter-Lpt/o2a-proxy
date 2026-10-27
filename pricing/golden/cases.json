@@ -1,5 +1,5 @@
 {
-  "_readme": "共享 golden fixtures：pytest 与 cargo test 双端跑同一份（）。期望值由重构前旧算法计算，固化零行为变更。由 scripts/gen_pricing_golden.py 生成。",
+  "_readme": "共享 golden fixtures：pytest 与 cargo test 双端跑同一份。期望值由重构前旧算法计算，固化零行为变更。由 scripts/gen_pricing_golden.py 生成。",
   "cases": [
     {
       "name": "flat-explicit-cache",
@@ -782,7 +782,7 @@
       },
       "expected_total": 0.66,
       "context_tokens": 320000,
-      "note": "context_tokens=320000 → 第二档单价（ 300K 验收）"
+      "note": "context_tokens=320000 → 第二档单价（300K 验收）"
     },
     {
       "name": "ctx-tier-first-tier",
@@ -1191,7 +1191,7 @@
       },
       "expected_total": 4.0,
       "expected_rule_id": "service-account",
-      "note": "最具体 scope 优先：service+account 精确 > 单维 > 通配（）"
+      "note": "最具体 scope 优先：service+account 精确 > 单维 > 通配"
     },
     {
       "name": "v3-unmatched-rule-fail-closed",
@@ -1219,7 +1219,7 @@
       },
       "expected_total": 0.0,
       "expected_complete": false,
-      "note": "有 rules 但事件时间未命中 → fail-closed 0/不可信（）"
+      "note": "有 rules 但事件时间未命中 → fail-closed 0/不可信"
     },
     {
       "name": "batch-modifier-applied",
@@ -1239,7 +1239,7 @@
         "cache_write": 0
       },
       "expected_total": 3.0,
-      "note": "batch modifier 在 ctx.meta.batch 注入后生效（）"
+      "note": "batch modifier 在 ctx.meta.batch 注入后生效"
     },
     {
       "name": "incomplete-missing-output-price",

@@ -696,10 +696,13 @@ pub async fn dispatch_request_as(
                 Some(v) => !crate::state::py_truthy(v),
             };
             if max_tokens_missing {
-                if let Some(obj) = p.as_object_mut() {
-                    obj.insert("max_tokens".into(), json!(svc.max_tokens));
+                // 仅服务显式声明了上限才注入；未声明则原样透传，交上游缺省
+                if let Some(mt) = svc.max_tokens {
+                    if let Some(obj) = p.as_object_mut() {
+                        obj.insert("max_tokens".into(), json!(mt));
+                        modified = true;
+                    }
                 }
-                modified = true;
             }
             let body = if modified {
                 serde_json::to_vec(&p).unwrap_or(body)

@@ -37,7 +37,7 @@ fn make_service(account: Account, client: ClientKind) -> Service {
         port: 18000,
         model: "m1".to_string(),
         override_model: true,
-        max_tokens: 4096,
+        max_tokens: Some(4096),
         api: None,
         upstream_api: UpstreamApi::OpenaiCompletions,
         thinking_mode: ThinkingMode::Auto,
@@ -377,7 +377,10 @@ fn test_env_fallback_single_service() {
     );
     assert_eq!(s.port, 8317);
     assert_eq!(s.model, "qwen-plus");
-    assert_eq!(s.max_tokens, 4096);
+    assert_eq!(
+        s.max_tokens, None,
+        "未声明 PROXY_MAX_TOKENS → 不注入（不再兜 4096）"
+    );
     assert_eq!(s.mode(), DispatchMode::Auto);
 }
 
@@ -540,7 +543,10 @@ fn test_account_defaults_round_trip_from_config() {
         s1.account.defaults.pricing_raw,
         Some(json!({"mode": "subscription", "plan": "glm"}))
     );
-    assert_eq!(s1.max_tokens, 4096, "服务自身字段不受账号级默认值影响");
+    assert_eq!(
+        s1.max_tokens, None,
+        "服务自身字段不受账号级默认值影响（且未声明 → 不注入）"
+    );
     assert_eq!(s1.thinking_mode, ThinkingMode::Auto);
 }
 

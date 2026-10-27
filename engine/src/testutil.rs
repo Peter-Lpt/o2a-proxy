@@ -82,7 +82,7 @@ pub(crate) fn service_fixture(
         port: 0,
         model: "m-main".to_string(),
         override_model: true,
-        max_tokens: 4096,
+        max_tokens: Some(4096),
         api,
         upstream_api: UpstreamApi::OpenaiCompletions,
         thinking_mode: o2a_config::ThinkingMode::Auto,

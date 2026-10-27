@@ -293,7 +293,7 @@ impl EngineState {
         };
         let proxy = o2a_config::resolve_proxy_settings(&cfg_raw);
         // 生效代理在启动日志里必须有一行结论（关闭 / 生效 / 非法回退都明说）：
-        // 「以为走了代理」这种静默是本次故障排查最大的成本。
+        // 「以为走了代理」这种静默是排障最大的成本。
         crate::net::log_effective_proxy(&proxy);
         Ok(Self {
             config_path,
@@ -490,7 +490,7 @@ mod tests {
             port: 0,
             model: model.to_string(),
             override_model: true,
-            max_tokens: 4096,
+            max_tokens: Some(4096),
             api: None,
             upstream_api: UpstreamApi::OpenaiCompletions,
             thinking_mode: ThinkingMode::Auto,

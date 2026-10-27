@@ -1230,7 +1230,7 @@ fn daily_series(
     out
 }
 
-/// get_live 短时缓存（TTL 1.5s，多槽 ）：面板与各悬浮窗每 3s 各读一次今日 jsonl，
+/// get_live 短时缓存（TTL 1.5s，多槽）：面板与各悬浮窗每 5s 各读一次今日 jsonl，
 /// 高频轮询下避免重复全量读取。
 static LIVE_CACHE: Mutex<Option<SlotCache>> = Mutex::new(None);
 
@@ -1318,7 +1318,7 @@ fn get_live_impl(
     }))
 }
 
-/// get_daily 短时缓存（TTL 2.5s，多槽 ）：日历热力图轮询时避免重复全量读取
+/// get_daily 短时缓存（TTL 2.5s，多槽）：日历热力图轮询时避免重复全量读取
 static DAILY_CACHE: Mutex<Option<SlotCache>> = Mutex::new(None);
 
 /// 返回 [start, end] 区间内每日请求数（热力图用），含 0 值补全。

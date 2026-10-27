@@ -131,7 +131,7 @@ mod tests {
             port: 0,
             model: "m-main".into(),
             override_model: true,
-            max_tokens: 4096,
+            max_tokens: Some(4096),
             api: None,
             upstream_api: UpstreamApi::OpenaiCompletions,
             thinking_mode: ThinkingMode::Auto,

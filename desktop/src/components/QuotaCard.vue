@@ -36,7 +36,7 @@
 
 <script setup lang="ts">
 //  前端隔离：本组件只认 QuotaSnapshot，不知道任何供应商细节。
-// 多窗口时进度条并列展示；最紧一档（pct 最大）>80% 变琥珀色（）。
+// 多窗口时进度条并列展示；每个窗口按自身 pct 上色（>90% crit 红、>80% warn 琥珀）。
 import { computed } from "vue";
 
 interface QuotaWindow {

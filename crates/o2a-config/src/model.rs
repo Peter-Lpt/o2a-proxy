@@ -238,7 +238,11 @@ pub struct Service {
     pub port: i64,
     pub model: String,
     pub override_model: bool,
-    pub max_tokens: i64,
+    /// 客户端未指定 max_tokens 时的输出上限声明；None = 未声明。
+    ///
+    /// 未声明时**不注入** max_tokens，交由上游用自己的缺省值决定输出预算：
+    /// 凭空补一个猜出来的上限（旧行为固定 4096）会把上游默认值压小，长回答被截断。
+    pub max_tokens: Option<i64>,
     /// 入口协议显式声明；None = 未声明（回退 client/auto 识别）
     pub api: Option<OpenaiApi>,
     pub upstream_api: UpstreamApi,

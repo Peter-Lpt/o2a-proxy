@@ -23,7 +23,7 @@ pub fn make_service(url: &str, model: &str, mode: ThinkingMode) -> Service {
         port: 18000,
         model: model.into(),
         override_model: true,
-        max_tokens: 4096,
+        max_tokens: Some(4096),
         api: None,
         upstream_api: Default::default(),
         thinking_mode: mode,

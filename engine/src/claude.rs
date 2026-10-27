@@ -487,7 +487,7 @@ pub async fn handle_non_stream(
 mod tests {
     //! claude 模式的最小端到端：axum mock 上游 + 捕获型 StatsSink。
     //! 覆盖空流留痕、正常流对照组，以及"200 + 非 JSON 直接 502 + 记录"这一
-    //! 作为对照参考、本次不改语义的行为。
+    //! 作为对照参考的既有行为。
 
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -608,7 +608,7 @@ mod tests {
         assert_eq!(recs[0].1["output_tokens"], 4);
     }
 
-    /// 对照参考：claude 非流式「200 + 非 JSON」保持原有的 502 + 记录语义（本次不改）。
+    /// 对照参考：claude 非流式「200 + 非 JSON」保持 502 + 记录语义。
     #[tokio::test]
     async fn nonstream_non_json_keeps_502_and_records_error() {
         let raw = b"<html>upstream gateway error</html>".to_vec();

@@ -237,10 +237,28 @@ fn load_config_at_inner(config_path: &Path, writeback: bool) -> Vec<Service> {
             };
 
             let context_1m = svc.get("context_1m").map(truthy).unwrap_or(false);
-            let max_tokens = svc
-                .get("max_tokens")
-                .map(|v| coerce_int(v, if context_1m { 1_000_000 } else { 4096 }))
-                .unwrap_or(if context_1m { 1_000_000 } else { 4096 });
+            // 输出上限声明：显式 max_tokens > context_1m 兜底 1M > 未声明（None，不注入）。
+            // 不再凭空给 4096：那会把上游自己的缺省输出预算压小，长回答被截断。
+            let max_tokens = match svc.get("max_tokens") {
+                Some(v) => {
+                    let raw = coerce_int(v, 0);
+                    if raw > 0 {
+                        Some(raw)
+                    } else {
+                        tracing::warn!(
+                            "[config] 服务 {} 的 max_tokens 非法（{v}），按未声明处理",
+                            svc_name_for_warn
+                        );
+                        if context_1m {
+                            Some(1_000_000)
+                        } else {
+                            None
+                        }
+                    }
+                }
+                None if context_1m => Some(1_000_000),
+                None => None,
+            };
 
             let models = svc
                 .get("models")
@@ -386,9 +404,10 @@ fn load_config_at_inner(config_path: &Path, writeback: bool) -> Vec<Service> {
                 .unwrap_or(8317);
             let model =
                 crate::paths::env_value("PROXY_MODEL").unwrap_or_else(|| "qwen-plus".to_string());
+            // env 未声明 PROXY_MAX_TOKENS → None（不注入，交上游缺省）
             let max_tokens = crate::paths::env_value("PROXY_MAX_TOKENS")
-                .and_then(|v| v.parse::<i64>().ok())
-                .unwrap_or(4096);
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .filter(|v| *v > 0);
             services.push(Service {
                 id: new_service_id(),
                 name: "default".to_string(),
@@ -490,6 +509,27 @@ pub fn entry_service_from_block(config: &Value) -> Option<Service> {
         })
         .unwrap_or_default();
 
+    // 入口自身不参与转发（成员服务副本才带 max_tokens），此处仍按声明口径解析：
+    // 未声明 → None，不再硬编码 4096。
+    let context_1m = e.get("context_1m").map(truthy).unwrap_or(false);
+    let max_tokens_declared = match e.get("max_tokens") {
+        Some(v) => {
+            let raw = coerce_int(v, 0);
+            if raw > 0 {
+                Some(raw)
+            } else {
+                tracing::warn!("[config] 入口的 max_tokens 非法（{v}），按未声明处理");
+                if context_1m {
+                    Some(1_000_000)
+                } else {
+                    None
+                }
+            }
+        }
+        None if context_1m => Some(1_000_000),
+        None => None,
+    };
+
     Some(Service {
         id: ENTRY_SERVICE_ID.to_string(),
         name: name.clone(),
@@ -500,7 +540,7 @@ pub fn entry_service_from_block(config: &Value) -> Option<Service> {
         port,
         model,
         override_model,
-        max_tokens: 4096,
+        max_tokens: max_tokens_declared,
         api: None,
         upstream_api: UpstreamApi::OpenaiCompletions,
         thinking_mode: ThinkingMode::Auto,

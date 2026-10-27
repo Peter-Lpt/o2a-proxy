@@ -50,7 +50,7 @@ pub fn apply_proxy(builder: reqwest::ClientBuilder, cfg: &ProxySettings) -> reqw
 }
 
 /// 启动时打印一次生效代理：关闭、生效、非法回退三种结论都要明确，
-/// 避免「以为走了代理」这种静默——本次故障排查正是被这种静默拖住了。
+/// 避免「以为走了代理」这种静默——它会让排障无从下手。
 pub fn log_effective_proxy(cfg: &ProxySettings) {
     LOGGED.call_once(|| match effective(cfg) {
         Ok(Some(_)) => tracing::info!(

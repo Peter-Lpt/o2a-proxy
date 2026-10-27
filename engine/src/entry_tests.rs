@@ -44,7 +44,7 @@ fn svc(
         port: 0,
         model: model.to_string(),
         override_model,
-        max_tokens: 4096,
+        max_tokens: Some(4096),
         api: None,
         upstream_api: o2a_config::UpstreamApi::OpenaiCompletions,
         thinking_mode: o2a_config::ThinkingMode::Auto,
@@ -885,7 +885,7 @@ fn pick_by_accounts_selects_all_services_of_picked_accounts() {
 }
 
 // ---------------------------------------------------------------------------
-// 协议适配（本轮新增）：路径 → 入站协议 → 上游协议适配
+// 协议适配：路径 → 入站协议 → 上游协议适配
 // ---------------------------------------------------------------------------
 
 use crate::entry::{adapt, proto_of, Proto};
@@ -1006,7 +1006,7 @@ fn adapt_keeps_auto_services_on_their_existing_paths() {
     }
 
     // client=anthropic + 未声明 api：服务自己只会走 Claude/Direct，
-    // Anthropic 入站不改写；OpenAI 两条入站按上游能力补齐（本轮新增的适配面）。
+    // Anthropic 入站不改写；OpenAI 两条入站按上游能力补齐。
     let s = svc("svc-a1", "a1", "m1", false, vec!["m1"], vec![]);
     assert_eq!(s.client, ClientKind::Anthropic);
     let a = adapt(&s, "/v1/messages", &body, Proto::Anthropic).unwrap();
@@ -2251,38 +2251,38 @@ fn account_direct_service_pricing_follows_quota_source() {
 // 账号级参数载体：account_direct_service 的四项默认值
 // ---------------------------------------------------------------------------
 
-/// 账号什么都没声明 → 4096 + Auto + Token（与老行为一致，不因新增字段而变）。
+/// 账号什么都没声明 → 未声明输出上限（不注入，交上游缺省）+ Auto + Token。
 #[test]
 fn account_direct_service_defaults_when_undeclared() {
     let s = crate::entry::account_direct_service(&acct_entry("acc-1", "ds"), "");
-    assert_eq!(s.max_tokens, 4096);
+    assert_eq!(s.max_tokens, None, "未声明 max_tokens 不再兜 4096");
     assert_eq!(s.thinking_mode, o2a_config::ThinkingMode::Auto);
     assert_eq!(s.pricing_mode, o2a_config::PricingMode::Token);
     assert!(s.pricing_extra.is_none());
     assert_eq!(s.pricing_raw, json!(""));
 }
 
-/// max_tokens / context_1m 的优先级：显式 max_tokens > context_1m 兜底 1_000_000 > 4096。
+/// max_tokens / context_1m 的优先级：显式 max_tokens > context_1m 兜底 1_000_000 > 未声明(None)。
 #[test]
 fn account_direct_service_max_tokens_precedence() {
     // context_1m=true 且未声明 max_tokens → 1_000_000
     let mut ctx1m = acct_entry("acc-1", "ds");
     ctx1m.defaults.context_1m = true;
     let s = crate::entry::account_direct_service(&ctx1m, "");
-    assert_eq!(s.max_tokens, 1_000_000);
+    assert_eq!(s.max_tokens, Some(1_000_000));
 
     // 显式 max_tokens 覆盖 context_1m
     let mut both = acct_entry("acc-1", "ds");
     both.defaults.context_1m = true;
     both.defaults.max_tokens = Some(123456);
     let s = crate::entry::account_direct_service(&both, "");
-    assert_eq!(s.max_tokens, 123456);
+    assert_eq!(s.max_tokens, Some(123456));
 
     // context_1m=false 且显式 max_tokens → 用显式值
     let mut plain = acct_entry("acc-1", "ds");
     plain.defaults.max_tokens = Some(8192);
     let s = crate::entry::account_direct_service(&plain, "");
-    assert_eq!(s.max_tokens, 8192);
+    assert_eq!(s.max_tokens, Some(8192));
 }
 
 /// 账号级 pricing 对象：mode/extra 走 normalize_pricing_value，raw 原样保留（含 plan）。
@@ -2392,7 +2392,7 @@ fn account_direct_service_full_account_defaults() {
         pricing_raw: Some(json!({"mode": "subscription", "plan": "glm"})),
     };
     let s = crate::entry::account_direct_service(&acct, " tk ");
-    assert_eq!(s.max_tokens, 65536);
+    assert_eq!(s.max_tokens, Some(65536));
     assert_eq!(s.thinking_mode, o2a_config::ThinkingMode::EnableThinking);
     assert_eq!(s.pricing_mode, o2a_config::PricingMode::Subscription);
     assert_eq!(

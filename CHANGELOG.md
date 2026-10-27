@@ -5,6 +5,82 @@
 
 ## [Unreleased]
 
+### 修复（托盘图标不显示）
+
+- **托盘图标不显示**：真正的失败点是 `Shell_NotifyIconW(NIM_ADD)` 被 UIPI 静默拒绝，
+  而非图标资源或托盘菜单。原因是可执行文件或其所在目录被附加了显式完整性标签
+  （`icacls <path>` 可见 `Mandatory Label\Medium Mandatory Level:(OI)(CI)(NW)`），
+  Windows 在 CreateProcess 时以文件自身的 IL 建令牌，于是进程以 Medium 运行；当
+  `explorer.exe` 是 High 时，跨完整性级别的托盘注册会返回 `ERROR_ACCESS_DENIED(5)`。
+  `tray-icon` 0.24.2 在该调用失败后只留注释、仍返回 `Ok`（
+  `src/platform_impl/windows/mod.rs:153`），应用侧完全静默。
+  - `icacls` 只能**设置**完整性级别、无法移除，需用 `SetNamedSecurityInfoW` 配合
+    `LABEL_SECURITY_INFORMATION` 把 SACL 的标签项清空；清除后进程回到 High，图标立即出现。
+    这一步已脚本化：`desktop/scripts/fix-integrity-label.ps1`（`-Report` 只诊断，
+    不带参数则递归清除；同时打印 o2a 进程与 explorer 的实时完整性级别便于对照）。
+    这是**环境修复**而非构建步骤——标签通常由外部沙箱/安全软件/磁盘迁移工具加在目录上，
+    正常 clone 出来的仓库不会有；若被再次加回，重跑脚本即可。
+  - 顺带修掉同源问题：Medium IL 下 WebView2 访问不了用户数据目录，
+    `tauri-runtime-wry` 报 `HRESULT(0x80070005) "拒绝访问。"`、窗口建不出来；清标签后一并消失。
+- **托盘注册自检**：启动时用 `TrayIcon::rect()`（内部 `Shell_NotifyIconGetRect`）反查
+  真实登记状态。`NIM_ADD` 是投递给 explorer 的跨进程调用，刚 `build()` 完可能还没被
+  处理，因此查不到时再延迟 2s 复核一次，只把复核仍失败的情况判为故障。
+- **失败原因自动归因**：判为故障时读本进程与 `GetShellWindow()` 所属进程（explorer）
+  的 `TokenIntegrityLevel`，两边 IL 一起写进日志。低于 explorer 时直接给出
+  「`Shell_NotifyIcon` 被 UIPI 丢弃」的结论与修复脚本路径，而不是只报一句
+  「未出现在通知区域」；两边一致时则指向资源管理器异常。实测 Medium 进程读取 High
+  explorer 的令牌信息没有问题（`OpenProcess` 只需 `PROCESS_QUERY_LIMITED_INFORMATION`）。
+- **托盘 tooltip 初始值**：`TrayIconBuilder::tooltip("o2a-proxy")`，并在 setup 末尾同步
+  刷新为真实运行状态（原先只有服务启停时才设置，启动后到第一次操作前通知区域里
+  是一条无名空白项）。
+
+### 修复（经代理后长回答被输出上限截断）
+
+- **未声明 `max_tokens` 时不再凭空注入 4096**：旧实现把服务级 `max_tokens` 缺省兜成
+  `4096`，并在 `/v1/chat/completions`、Responses→Chat 转换、透传分支里一律补写
+  `max_tokens`/`max_output_tokens`。上游（如 workbuddy-proxy）本有自己的缺省输出预算，
+  被这个猜出来的小数字压小之后，稍长的回答就会被上游按 `length` 收尾，客户端显示
+  「已达到输出 token 上限，回答被截断」。同一请求直连上游不截断、经代理才截断，根因即此。
+  - `o2a-config`：`Service.max_tokens` 改为 `Option<i64>`；装载口径为
+    「显式 `max_tokens` > `context_1m` 兜底 `1000000` > 未声明（`None`）」，非法值告警后
+    按未声明处理。`PROXY_MAX_TOKENS` 未设置同样为 `None`；`entry_service_from_block`
+    不再硬编码 `4096`。
+  - `o2a-convert`：`convert_request` 与 `responses_to_chat` 仅在服务声明了上限时才写
+    `max_tokens`；客户端自带的上限仍然优先。
+  - `engine/proxy.rs`：透传分支只在声明了上限时补键，未声明则原样转发。
+  - 桌面端：新建服务时 `max_tokens` 不再预填 `4096`（留空 = 未声明）；服务页输入框
+    改为「留空 = 交上游缺省」的提示与占位符，避免用户新建服务时被默认值带上 4096。
+  - 兼容性：显式配置了 `max_tokens` 的服务行为完全不变。
+
+### 修复（桌面端双击启动后看不到界面）
+
+- **面板一闪而过 / 只剩托盘图标**：`panel_events` 里 `Focused(false)` 会立刻收起面板（托盘弹层语义），
+  但 Windows 有前台锁——双击 exe 启动时本进程不是前台进程，`set_focus()` 只能让任务栏闪一下，
+  抢不到前台 → 面板 `show()` 后 1ms 内就收到 `Focused(false)` 被当场 hide。现改为「程序化显示后
+  1.5s 宽限期内忽略失焦自动收起」（`PANEL_SHOW_GUARD_MS` / `mark_panel_shown` / `panel_show_guarded`），
+  用户手动点外部仍然立即收起，热键唤出同样享受宽限期。
+- **setup 阶段调 getter 导致双击闪退**：`position_panel` 内部用 `outer_size()` / `current_monitor()`，
+  它们在 `tauri-runtime-wry` 里是 getter（`send_user_message` + `rx.recv()`），setup 阶段事件循环尚未
+  运行 → `Error::FailedToReceiveMessage`（"failed to receive message from webview"）被 `?` 抛成
+  setup hook 错误，进程直接 panic 退出。现在启动路径只用 setter（`show`/`set_focus`），定位推迟到
+  事件循环启动后（`spawn_blocking` 延迟 120ms）再按鼠标位置/工作区贴边；`position_panel` 的 Windows
+  分支全部改为失败降级（getter 取不到就用 `GetSystemMetrics` 主屏尺寸 + 创建时声明的 430×740 兜底），
+  `toggle_panel` 里也不再 `?` 阻断显示。
+- **悬浮窗必须在 `panel.show()` 之前创建**：新建 HWND 会抢一次前台，若先 show 再建悬浮窗，
+  面板刚可见就被 `Focused(false)` 收起。已把 `create_float_window` 提到 show 之前，并加注释固化顺序。
+- **release 构建缺 `custom-protocol` feature → 面板空白**：不启用时 tauri 的 `build.rs` 认为 `cfg(dev)`
+  为真，`generate_context!` 去加载 devUrl（`http://localhost:5174`），双击 exe 只能看到空白页
+  （或像「没启动」）。`desktop/src-tauri/Cargo.toml` 补上 `[features] custom-protocol = ["tauri/custom-protocol"]`，
+  直接用 `cargo build` 时必须显式 `--features custom-protocol`（`npx tauri build` 会自动带上）。
+- **新增 `desktop/src-tauri/src/logsetup.rs`**：极简文件 logger + panic hook，写 exe 同目录 `o2a-desktop.log`。
+  `tauri-runtime-wry` 把窗口/WebView 创建失败一律走 `log::error!`，而 release 版
+  `windows_subsystem = "windows"` 没有控制台、desktop crate 原先也没装 logger，这类失败完全静默，
+  表现为「进程活着但没有窗口」。开关：`O2A_LOG` = off | error | warn | info（默认）| debug | trace，
+  日志路径可用 `O2A_LOG_FILE` 覆盖。
+- **全局快捷键注册失败不再静默**：`Ctrl+Alt+O` / `Ctrl+Alt+F` 被占用时（实测这两个组合在本机已被
+  其它程序占用，`RegisterHotKey` 返回 `ERROR_HOTKEY_ALREADY_REGISTERED(1409)`）改为 `log::warn!`
+  落盘，并把成功也记一条 `log::info!`，便于用户排查「按了没反应」。
+
 ### 修复（聚合页统计恒为「暂无数据」）
 
 - **入口服务 id 被写成前端选择键**：旧版本把 `__entry__`（聚合页的 UI 选择键）写进了
@@ -71,6 +147,30 @@
 
 ### 变更
 
+- **清理死代码与冗余配置**（全仓，逐项经引用计数确认零消费者）：
+  - `desktop/src/transport.ts`：删掉自研 wry 外壳的 HTTP 桥接分支（`window.__O2A_WRY__` /
+    `fetch /invoke` / `o2a://event`）、`Host` 联合类型里的 `"wry"`、`WryBridge` 等。那版 Rust 实现
+    （原 `crates/o2a-desktop-wry`）早已删除，`host` 恒不为 `"wry"`，整条链路从入口就不可能被走到。
+    随之删除 `desktop/src/api.ts` 的 `pickPath`（Rust 侧 `generate_handler!` 里从来没有 `pick_path`
+    命令，唯一调用点在 `ServicesView.vue` 的 wry 分支里）。
+  - `desktop/src/styles.css`：删 `.seg` / `.seg-btn`（3 条变体）/ `.ms-row .n.meta-sm` /
+    `.live-title .live-tag` / `.loc-path` / `.acc-hint-row` 共 7 处零引用样式。
+  - `desktop/src/components/Icon.vue`：删 `check` / `edit` / `arrow-up` / `arrow-down` 4 个零使用
+    图标分支（`<Icon>` 的 24 个分支里仅此 4 个无人引用）。
+  - `engine/tests/entry_cli_e2e.rs`：`Engine.log` 字段仅在 `#[cfg(unix)]` 的 SIGTERM 用例里被读，
+    Windows 上恒为 `never read`，改为 `#[cfg(unix)]` 条件字段，消掉全仓唯一一条 clippy 告警。
+  - `desktop/scripts/dev-dual.ps1`：去掉对 `o2a-desktop-new.exe` 的探测——该文件已不存在，
+    回退分支是幽灵；`.gitignore` 里的 `o2a-desktop-new.exe` / `o2a-desktop.exe.bak` /
+    `config.json.bak` / `proxy_*.log` / 重复的 `.pi-subagents/` 一并删除（均被 `*.bak`、`*.log`
+    或前一条规则完全覆盖）。
+  - `desktop/README.md`：原内容是 Vue 脚手架模板原文（"This template should help get you started…"），
+    换成桌面端的实际开发 / 构建 / 脚本 / 排障说明。
+  - `README.md` 开发目录树补上漏列的 `crates/o2a-retry`。
+- **删除死代码**（`desktop/src-tauri`）：`src/pricing.rs` 是 o2a-pricing crate 的薄转发层
+  （34 行，只有一则 re-export 加一条绑定用例）。桌面端的计价调用点在 4440251 把记录级费用
+  重放收进 `o2a-stats` 之后全部消失，该模块只剩「re-export 供 tests 用」这一个理由，而
+  `Cargo.toml` 里的 `o2a-pricing` 依赖也仅被这一处间接使用。整块删除，`mod pricing;` 与
+  该依赖条目一并去掉，桌面 crate 少编一个 workspace crate。
 - **非回环监听 + 无凭证的服务拒绝启动**（安全）：`listen_host` 非 `127.0.0.1`/`localhost`/`::1` 且
   `auth_token` 为空时，引擎拒绝绑定并报出修改方式。此前这种服务会把账号额度对同网段开放，
   而面板与账单上看不出异常。
@@ -82,6 +182,17 @@
 
 ### 构建 / CI
 
+- **Windows 产物代码签名（消除「无法验证发布者」安全警告）**：新增 `desktop/scripts/sign-windows.ps1`，
+  对 exe 做 Authenticode 签名 + DigiCert 时间戳并清除 MOTW。双击时弹出的
+  「打开文件 - 安全警告 / 无法验证发布者 / 未知发布者」是 Windows Attachment Manager 对
+  「带 MOTW 且未签名的 exe」的拦截，不是程序缺陷；签名缺失是「未知发布者」的直接原因。
+  脚本在没有正式证书时会自建 `CN=o2a-proxy Development` 自签名码签名证书（5 年），装入
+  **当前用户**的「受信任的根证书颁发机构」+「受信任的发布者」，签名后回读校验应为 `Valid`。
+  `desktop/scripts/build-portable.sh` 在组装完绿色目录之后签分发产物
+  （`o2a-proxy.exe` + `o2a-engine.exe`；`O2A_SKIP_SIGN=1` 跳过，`O2A_SIGN_THUMBPRINT` 指定正式证书）。
+  对正在运行、无法写入的 exe，脚本会自动改用「副本签名 + 重命名热替换」（旧文件留 `*.exe.locked`，
+  退出程序后可删，已加入 `.gitignore`）。
+  `.gitignore` 补 `*.cer`/`*.pfx`/`*.p12`/`*.pvk`，防止证书私钥误入库。
 - CI 新增：`cargo fmt --check`、桌面 `desktop/src-tauri` 的 `cargo test`（此前只有 `cargo check`，
   21 例单测从未真正跑过）、`cargo fmt --check` 与 RustSec `audit` 任务；版本一致性检查补上
   workspace 级 `[workspace.package] version`。
@@ -291,7 +402,7 @@
   对可重试错误按退避重放上游，预算耗尽/不可重试则原样透传。详见 `docs/retry-design.md`。
 
 - **桌面端启动即返回（事件驱动）**：`start_service` 不再同步等待验证窗口（旧固定 1.2s），spawn 后立即返回；监视线程识别引擎 stdout 的「代理启动」就绪标记（失败：进程未就绪即退出 → `proxy-start-failed` 事件附日志尾部；运行后退出 → `proxy-stopped` 事件），前端 toast + 刷新状态。`start_all`/autostart 随之从 N×1.2s 串行降为即时返回；启动验证兜底保留端口探测（python 回退引擎不打印标记时可用）。跨平台：BufReader 逐行读、TcpStream 探测、线程模型在 Windows/macOS/Linux 语义一致
-- **引擎全量重写为 Rust**：原 Python 引擎（`o2a/` 包，asyncio + aiohttp）整体替换为 `o2a-engine` 二进制（tokio + axum），无 Python 运行时依赖。HTTP 契约、协议转换语义、JSONL 统计格式、config/auth 双向兼容性逐项对齐；定价与桌面端共用同一实现（golden 对齐）。详见 `docs/rust-rewrite.md`。
+- **引擎全量重写为 Rust**：原 Python 引擎（`o2a/` 包，asyncio + aiohttp）整体替换为 `o2a-engine` 二进制（tokio + axum），无 Python 运行时依赖。HTTP 契约、协议转换语义、JSONL 统计格式、config/auth 双向兼容性逐项对齐；定价与桌面端共用同一实现（golden 对齐）。
 - **启动性能**：单服务冷启动从 ~1.2s 降至 ~0.1s（二进制直启，无解释器/导入开销）
 - **移除 Python 实现**：`o2a/`、`proxy.py`、`proxy_async.py`、`cache-stats.py`、`tests/`（pytest）、`requirements.txt` 及相关脚本；CI 的 python-tests job 改为 `cargo test --workspace` + clippy
 - **桌面端**：优先 spawn `o2a-engine` 二进制（`O2A_ENGINE` > 项目根 > 贴身目录 > `target/release/`），不再依赖系统 Python；找不到二进制时保留旧 Python 引擎回退（过渡期）

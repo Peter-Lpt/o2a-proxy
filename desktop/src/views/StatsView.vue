@@ -393,7 +393,6 @@ const guide = computed(() => {
 
 function totalOf(o: any): number {
   // 总消耗口径：输入(未命中) + 缓存读(命中) + 缓存写 + 输出 —— 与「全部消耗」语义一致。
-  // 历史 bug：原先漏了 write（cache_creation），已随 hero 卡改版修正。
   return Number(o?.input || 0) + Number(o?.read || 0) + Number(o?.write || 0) + Number(o?.output || 0);
 }
 

@@ -2,12 +2,9 @@ $ErrorActionPreference = "Stop"
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root = Resolve-Path (Join-Path $scriptDir "..\..")
-$exe = Join-Path $root "o2a-desktop-new.exe"
+$exe = Join-Path $root "o2a-desktop.exe"
 if (-not (Test-Path $exe)) {
-    $exe = Join-Path $root "o2a-desktop.exe"
-}
-if (-not (Test-Path $exe)) {
-    Write-Error "o2a-desktop-new.exe / o2a-desktop.exe not found: $exe"
+    Write-Error "o2a-desktop.exe not found: $exe"
     exit 1
 }
 

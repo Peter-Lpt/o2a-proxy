@@ -492,10 +492,6 @@ main::-webkit-scrollbar-thumb { background: var(--scrollbar); border-radius: 3px
   font-weight: 600;
 }
 .cal-caret { font-size: 8px; opacity: 0.75; }
-.seg { display: flex; border: 1px solid var(--border-soft); border-radius: 9px; overflow: hidden; background: var(--bg2); }
-.seg-btn { padding: 4px 15px; font-size: 11.5px; color: var(--muted); background: transparent; transition: all 0.15s; }
-.seg-btn + .seg-btn { border-left: 1px solid var(--border-soft); }
-.seg-btn.active { background: var(--blue-dim); color: var(--blue); font-weight: 600; }
 .chart-head-right { display: flex; gap: 6px; align-items: center; }
 .chart-head-right .sb { width: 132px; }
 .chart-title { font-size: 11.5px; color: var(--muted); margin-bottom: 7px; font-weight: 500; display: flex; align-items: center; gap: 6px; }
@@ -568,7 +564,6 @@ main::-webkit-scrollbar-thumb { background: var(--scrollbar); border-radius: 3px
 .ms-row .m { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-family: var(--font-mono); font-size: 11px; }
 .ms-row .m.svc { color: var(--green); }
 .ms-row .n { color: var(--muted); font-variant-numeric: tabular-nums; font-family: var(--font-mono); font-size: 10.5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ms-row .n.meta-sm { color: var(--muted-2); }
 .ms-row .c { color: var(--amber); min-width: 0; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; font-family: var(--font-mono); font-size: 10.5px; }
 /* 明细分解行：读/未中/写/出 内联直读（颜色与 hero 堆叠条一致），右侧 命中 + 平均耗时 */
 .ms-sub {
@@ -597,11 +592,6 @@ main::-webkit-scrollbar-thumb { background: var(--scrollbar); border-radius: 3px
 }
 .live-head { display: flex; justify-content: space-between; align-items: center; font-size: 11.5px; color: var(--muted); }
 .live-title { display: flex; align-items: center; gap: 7px; font-weight: 600; color: var(--text); }
-.live-title .live-tag {
-  font-family: var(--font-mono); font-size: 9px; letter-spacing: 1px;
-  color: var(--green); border: 1px solid rgba(52, 211, 153, 0.35);
-  border-radius: 4px; padding: 0 4px;
-}
 .live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--green); animation: blink 1.2s infinite; }
 .live-card .act { margin-top: 6px; }
 .live-feed {
@@ -665,7 +655,6 @@ main::-webkit-scrollbar-thumb { background: var(--scrollbar); border-radius: 3px
 /* ---------- 配置页 ---------- */
 .fc-h { font-weight: 700; font-size: 12.5px; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: baseline; }
 .fc-sub { color: var(--muted); font-weight: 400; font-size: 11px; font-family: var(--font-mono); }
-.loc-path { font-family: var(--font-mono); font-size: 11px; color: var(--text); word-break: break-all; }
 .src-tag {
   margin-left: 8px; padding: 1px 7px; border-radius: 10px; font-size: 10.5px;
   background: var(--border-soft); color: var(--muted); white-space: nowrap;
@@ -921,7 +910,6 @@ form input[type="checkbox"], .acc-edit input[type="checkbox"] { accent-color: va
 .acc-edit .ep-tag.oa::before { background: var(--green); }
 .acc-edit .ep-tag.an::before { background: var(--amber); }
 .acc-edit-tip { margin-left: auto; font-size: 10px; color: var(--muted-2); align-self: center; }
-.acc-hint-row { display: flex; align-items: flex-start; gap: 6px; font-size: 10.5px; }
 .acc-edit .model-hint { margin-top: 0; margin-bottom: 8px; }
 /* 服务视图：所属账号摘要 */
 .acc-mini {

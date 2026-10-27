@@ -41,8 +41,8 @@ pub enum UpstreamFailure {
     ///
     /// 分两段是因为它们服务不同读者：`msg` 是 reqwest 顶层文案（客户端与统计沿用旧口径，不变），
     /// `chain` 是 `.source()` 递归链（只进日志）。只留顶层文案时，
-    /// 「error sending request for url (…)」看不出是 DNS、TLS 还是连接被拒——本次线上失败
-    /// 正是因此只能靠外部抓包才定位。
+    /// 「error sending request for url (…)」看不出是 DNS、TLS 还是连接被拒，
+    /// 这类失败只能靠外部抓包才能定位。
     Send { msg: String, chain: String },
 }
 

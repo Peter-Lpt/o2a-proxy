@@ -1,4 +1,4 @@
-//! 求值：从 desktop/src-tauri/src/pricing.rs 逐字提取。
+//! 求值：原 desktop 端 pricing 模块逐字迁移而来，本 crate 是唯一实现。
 //! modifier 管道（discount / batch / schedule / context_tier / free_quota /
 //! cumulative_tier）+ components × 用量 → total。
 
