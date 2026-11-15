@@ -199,17 +199,17 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 6px;
   width: 100%;
-  background: var(--bg);
-  border: 1px solid var(--border-soft);
+  background: var(--ink-1);
+  border: 1px solid var(--line);
   border-radius: 8px;
   padding: 7px 9px;
-  font-size: 12px;
-  color: var(--text);
+  font-size: var(--fs-body);
+  color: var(--txt);
   transition: border-color 0.15s, box-shadow 0.15s;
 }
 .ms2-btn:hover,
 .ms2.open .ms2-btn {
-  border-color: var(--blue);
+  border-color: var(--acc);
 }
 .ms2-label {
   flex: 1;
@@ -221,16 +221,16 @@ onBeforeUnmount(() => {
 }
 .ms2-count {
   flex: none;
-  background: var(--blue-dim);
-  color: var(--blue);
+  background: var(--acc-2);
+  color: var(--acc);
   border-radius: 9px;
   padding: 0 7px;
-  font-size: 10.5px;
+  font-size: var(--fs-label);
   line-height: 17px;
 }
 .ms2-btn > svg {
   flex: none;
-  color: var(--muted);
+  color: var(--txt-2);
   transition: transform 0.15s;
 }
 .ms2-btn > svg.flip {
@@ -239,8 +239,9 @@ onBeforeUnmount(() => {
 .ms2-menu {
   position: fixed;
   z-index: 1000;
-  background: var(--bg3);
-  border: 1px solid var(--border);
+  /* 同 SelectBox：浮层用 --ink-1，和弹窗保持同一档表面色 */
+  background: var(--ink-1);
+  border: 1px solid var(--line-2);
   border-radius: 10px;
   box-shadow: var(--shadow);
   overflow-y: auto;
@@ -262,26 +263,26 @@ onBeforeUnmount(() => {
 }
 .ms2-search input {
   width: 100%;
-  background: var(--bg);
-  border: 1px solid var(--border-soft);
+  background: var(--ink-1);
+  border: 1px solid var(--line);
   border-radius: 7px;
   padding: 5px 8px;
-  font-size: 11.5px;
-  color: var(--text);
+  font-size: var(--fs-body);
+  color: var(--txt);
   outline: none;
 }
 .ms2-search input:focus {
-  border-color: var(--blue);
+  border-color: var(--acc);
 }
 .ms2-actions {
   display: flex;
   gap: 10px;
   padding: 4px 6px;
-  border-bottom: 1px solid var(--border-soft);
+  border-bottom: 1px solid var(--line);
   margin-bottom: 3px;
 }
 .ms2-actions .link-btn {
-  font-size: 10.5px;
+  font-size: var(--fs-label);
 }
 .ms2-opt {
   display: flex;
@@ -291,28 +292,28 @@ onBeforeUnmount(() => {
   text-align: left;
   padding: 6px 8px;
   border-radius: 7px;
-  font-size: 12px;
-  color: var(--text);
+  font-size: var(--fs-body);
+  color: var(--txt);
 }
 .ms2-opt:hover {
-  background: var(--blue-dim);
+  background: var(--acc-2);
 }
 .ms2-box {
   flex: none;
   width: 15px;
   height: 15px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--line-2);
   border-radius: 4px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 10px;
-  color: var(--blue);
-  background: var(--bg);
+  font-size: var(--fs-fine);
+  color: var(--acc);
+  background: var(--ink-1);
 }
 .ms2-opt.checked .ms2-box {
-  border-color: var(--blue);
-  background: var(--blue-dim);
+  border-color: var(--acc);
+  background: var(--acc-2);
 }
 .ms2-opt.locked {
   cursor: default;
@@ -326,17 +327,17 @@ onBeforeUnmount(() => {
 }
 .ms2-lock {
   flex: none;
-  font-size: 9.5px;
-  color: var(--amber);
-  background: var(--amber-dim);
-  border-radius: 6px;
+  font-size: var(--fs-fine);
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+  border-radius: var(--r-xs);
   padding: 0 6px;
   line-height: 15px;
 }
 .ms2-empty {
   padding: 10px;
-  font-size: 11px;
-  color: var(--muted-2);
+  font-size: var(--fs-label);
+  color: var(--txt-3);
   text-align: center;
 }
 </style>

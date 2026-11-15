@@ -30,6 +30,9 @@ export const api = {
   fetchModels: (baseUrl: string, apiKey: string) =>
     call<any>("fetch_models", { baseUrl, apiKey }),
   openConfigFile: () => call<void>("open_config_file"),
+  // 日志视图：name 为空只列 logs/ 目录；传名字则附带该文件尾部文本（默认 256KB 上限）
+  readProxyLog: (name?: string, maxBytes?: number) =>
+    call<any>("read_proxy_log", { name: name || null, maxBytes: maxBytes ?? null }),
   getConfigLocation: () => call<any>("get_config_location"),
   setConfigLocation: (path: string) => call<any>("set_config_location", { path }),
   toggleFloatFor: (service: string) => call<boolean>("toggle_float_for", { service }),

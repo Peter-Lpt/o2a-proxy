@@ -27,11 +27,11 @@
           <span class="hero-cap">命中</span>
         </div>
       </div>
-      <ActivityBars :records="records" :height="40" />
+      <ActivityBars :records="records" :height="40" show-axis />
       <!-- 活动条下方一行：左=近5min 锚点，右=今日总览（靠右对齐） -->
       <div class="bars-foot">
         <span class="mini-line">{{ min1.requests }} 请求 · 输出 {{ fmtNum(min1.tokens) }}</span>
-        <span class="today-line">今日 {{ fmtNum(today.total) }} tok · 命中 <b :class="todayHitCls">{{ fmtPct(today.hitRate) }}</b></span>
+        <span class="today-line"><span class="today-pre">今日 </span>{{ fmtNum(today.total) }} tok · 命中 <b :class="todayHitCls">{{ fmtPct(today.hitRate) }}</b></span>
       </div>
     </div>
 
@@ -42,6 +42,13 @@
           <colgroup>
             <col class="c-t" /><col class="c-s" /><col class="c-rd" /><col class="c-ms" /><col class="c-wr" /><col class="c-ou" /><col class="c-du" /><col class="c-h" />
           </colgroup>
+          <thead class="sr-only">
+            <tr>
+              <th scope="col">时间</th><th scope="col">服务</th><th scope="col">缓存读</th>
+              <th scope="col">未命中输入</th><th scope="col">缓存写入</th><th scope="col">输出</th>
+              <th scope="col">耗时</th><th scope="col">命中率</th>
+            </tr>
+          </thead>
           <tr v-for="(r, i) in liveFeed" :key="r.key" :class="{ err: r.isErr, flash: i === 0 }" :title="r.isErr ? r.err : `总 ${fmtNum(r.cacheRead + r.miss + r.cacheWrite + r.output)} tok · 耗时 ${r.duration > 0 ? fmtDur(r.duration) : '—'} · ${r.speed > 0 ? fmtSpeed(r.speed) : '—'}`">
             <td class="t">{{ r.time }}</td>
             <td class="svc">{{ r.label }}</td>
@@ -51,12 +58,12 @@
               <td class="h hb">✗</td>
             </template>
             <template v-else>
-              <td class="rd">读{{ fmtNum(r.cacheRead) }}</td>
-              <td class="ms">未{{ fmtNum(r.miss) }}</td>
-              <td class="wr">{{ r.cacheWrite > 0 ? "写" + fmtNum(r.cacheWrite) : "" }}</td>
-              <td class="ou">出{{ fmtNum(r.output) }}</td>
-              <td class="du">{{ r.speed > 0 ? fmtSpeed(r.speed) : "—" }}</td>
-              <td class="h" :class="r.hitCls">{{ r.hitPct + "%" }}</td>
+              <td class="rd" title="缓存读">{{ fmtNum(r.cacheRead) }}</td>
+              <td class="ms" title="未命中输入">{{ fmtNum(r.miss) }}</td>
+              <td class="wr" :title="r.cacheWrite > 0 ? '缓存写入' : ''">{{ r.cacheWrite > 0 ? fmtNum(r.cacheWrite) : "" }}</td>
+              <td class="ou" title="输出">{{ fmtNum(r.output) }}</td>
+              <td class="du" title="生成速度">{{ r.speed > 0 ? fmtSpeed(r.speed) : "—" }}</td>
+              <td class="h" :class="r.hitCls" title="缓存命中率">{{ r.hitPct + "%" }}</td>
             </template>
           </tr>
         </table>
@@ -458,20 +465,20 @@ onUnmounted(() => {
   border-radius: 14px; /* 与主面板 .popover 一致 */
   /* 不用 backdrop-filter：透明置顶窗口上每帧采样/模糊桌面是拖动卡顿主因，
      改用接近不透明的实色背景，保证拖动流畅 */
-  background: var(--float-bg, rgba(13, 18, 32, 0.97));
+  background: var(--float-bg);
   border: 1px solid var(--glass-border);
   /* 不加 box-shadow：透明窗口的 CSS 阴影只能渲染在窗口内 6px 边距里，
      在 Windows WebView2 上会形成一圈半透明的"第二层边"（Mac WKWebView
      合成不明显）；悬浮窗不投真实阴影到桌面，去掉后与主面板一致 */
   overflow: hidden;
   font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-  color: var(--text);
-  font-size: 12px;
+  color: var(--txt);
+  font-size: var(--fs-body);
   user-select: none;
   display: flex;
   flex-direction: column;
 }
-.float.on { border-color: rgba(52, 211, 153, 0.4); }
+.float.on { border-color: color-mix(in srgb, var(--ok) 40%, transparent); }
 .head { display: flex; align-items: center; gap: 6px; padding: 8px 10px 4px; flex: none; }
 /* 头部状态点：填充=当前视图请求状态（灰=未启动 / 绿=已启动无请求 / 琥珀=有请求未结束），
    色环=单服务视图下其他服务的状态（绿=已启动 / 琥珀=有请求）；
@@ -481,11 +488,10 @@ onUnmounted(() => {
   background: var(--dot-idle);
   flex: none;
 }
-.hdot.ready { background: var(--green); }
-.hdot.busy { background: var(--amber); }
-.hdot.ring-run { box-shadow: 0 0 0 1px var(--float-bg), 0 0 0 2.5px var(--green); }
-.hdot.ring-busy { box-shadow: 0 0 0 1px var(--float-bg), 0 0 0 2.5px var(--amber); }
-@keyframes blink { 50% { opacity: 0.3; } }
+.hdot.ready { background: var(--ok); }
+.hdot.busy { background: var(--warn); }
+.hdot.ring-run { box-shadow: 0 0 0 1px var(--float-bg), 0 0 0 2.5px var(--ok); }
+.hdot.ring-busy { box-shadow: 0 0 0 1px var(--float-bg), 0 0 0 2.5px var(--warn); }
 /* 服务切换下拉：融入悬浮窗配色——按钮透明背景 + 浮窗同款边框（--glass-border），
    hover 轻亮；菜单用浮窗底色（--float-bg），避免与面板输入框风格割裂 */
 .svc-sel { flex: none; }
@@ -497,67 +503,95 @@ onUnmounted(() => {
 }
 .svc-sel :deep(.sb-btn:hover),
 .svc-sel :deep(.sb.open .sb-btn) {
-  background: var(--bg3);
+  background: var(--hover-strong);
   border-color: var(--glass-border);
 }
 .svc-sel :deep(.sb-menu) {
-  background: var(--float-bg);
+  /* 菜单必须是实色：浮窗底 --float-bg 是 0.97/0.98 透明的，菜单若沿用会透出下面的大数，
+     浅色下尤其明显（白底黄字影子）。菜单用 --ink-1 与主面板下拉同一档表面色。 */
+  background: var(--ink-1);
   border: 1px solid var(--glass-border);
 }
 /* 运行条：每格=一个服务（固定配置顺序，与下拉/面板标签一致）；灰=未启动，
-   绿=已启动无请求，琥珀+呼吸=有请求未结束；当前服务在单服务视图下加高标记 */
+   绿=已启动无请求，琥珀=有请求未结束；当前服务在单服务视图下加高标记。
+   状态用颜色表达就够——4px 高的小格子一闪一闪只会让人以为在抖动。 */
 .runbar { display: flex; align-items: center; gap: 3px; flex: 1; min-width: 0; overflow: hidden; margin-left: 2px; }
 .cell { width: 8px; height: 4px; border-radius: 2px; background: var(--dot-idle); flex: none; }
-.cell.running { background: var(--green); }
-.cell.busy { background: var(--amber); animation: blink 1.2s ease-in-out infinite; }
+.cell.running { background: var(--ok); }
+.cell.busy { background: var(--warn); }
 .cell.cur { height: 8px; }
-.more { font-size: 9.5px; color: var(--muted); flex: none; }
+.more { font-size: var(--fs-fine); color: var(--txt-2); flex: none; }
 .x {
   width: 18px; height: 18px; border: none; border-radius: 5px;
-  background: transparent; color: var(--muted); cursor: pointer; font-size: 11px; line-height: 1;
+  background: transparent; color: var(--txt-2); cursor: pointer; font-size: var(--fs-body); line-height: 1;
 }
-.x:hover { background: var(--bg3); color: var(--text); }
+.x:hover { background: var(--hover-strong); color: var(--txt); }
 /* 今日总览 hero（与主面板同一视觉语言） */
-.hero { flex: none; padding: 5px 10px 4px; font-variant-numeric: tabular-nums; }
+.hero { flex: none; padding: 6px 12px 5px; font-variant-numeric: tabular-nums; }
 .hero-main { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .hero-num {
-  font-size: 18px; font-weight: 700; line-height: 1.15;
+  font-size: var(--fs-kpi); font-weight: 700; line-height: 1; letter-spacing: -0.025em;
   font-family: var(--font-mono, ui-monospace, Consolas, monospace);
 }
-.hero-num.good { color: var(--green); }
-.hero-num.mid { color: var(--amber); }
-.hero-num.bad { color: var(--muted-2); }
-.hero-unit { font-size: 9px; color: var(--muted); margin-left: 3px; }
-.hero-cap { font-size: 9px; color: var(--muted-2); margin-left: 5px; }
+.hero-num.good { color: var(--ok); }
+.hero-num.mid { color: var(--warn); }
+.hero-num.bad { color: var(--txt-3); }
+.hero-unit { font-size: var(--fs-fine); color: var(--txt-3); margin-left: 4px; }
+.hero-cap { font-size: var(--fs-fine); color: var(--txt-3); margin-left: 4px; }
 .hero-hit { text-align: right; flex: none; }
 /* 活动条下方脚注行：左近5min锚点、右今日总览（靠右） */
 .bars-foot { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-top: 3px; }
-.mini-line { font-size: 9px; color: var(--muted-2); white-space: nowrap; }
-.today-line { font-size: 9.5px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.mini-line { font-size: var(--fs-fine); color: var(--txt-3); white-space: nowrap; }
+.today-line { font-size: var(--fs-fine); color: var(--txt-3); font-family: var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .today-line b { font-weight: 600; }
-.today-line b.good { color: var(--green); }
-.today-line b.mid { color: var(--amber); }
-.today-line b.bad { color: var(--muted-2); }
+.today-line b.good { color: var(--ok); }
+.today-line b.mid { color: var(--warn); }
+.today-line b.bad { color: var(--txt-3); }
 .feed-wrap {
+  position: relative;
   flex: 1 1 auto; min-height: 46px;
   overflow: hidden;
-  border-top: 1px solid var(--hairline);
+  border-top: 1px solid var(--line);
   border-radius: 0 0 14px 14px;
 }
 .feed {
   height: 100%; overflow-y: auto;
   overflow-x: hidden;
-  padding: 3px 10px 6px; font-size: 10.5px; font-variant-numeric: tabular-nums;
+  padding: 3px 10px 6px; font-size: var(--fs-label); font-variant-numeric: tabular-nums;
 }
 /* feed 表格样式走全局 .lf-grid（styles.css），这里只留容器与动效 */
-@keyframes flash { 0% { background: rgba(45,127,249,.14); } 100% { background: transparent; } }
+@keyframes flash { 0% { background: color-mix(in srgb, var(--acc) 14%, transparent); } 100% { background: transparent; } }
 @keyframes feed-in {
   from { opacity: 0; transform: translateY(3px); }
   to { opacity: 1; transform: translateY(0); }
 }
 .lf-grid.lf-float tr { animation: feed-in 0.25s ease-out; }
 .lf-grid.lf-float tr.flash { animation: flash 1.2s ease-out, feed-in 0.25s ease-out; }
-.empty { text-align: center; color: var(--muted); padding: 5px 0; font-size: 10.5px; }
+.empty { text-align: center; color: var(--txt-3); padding: 5px 0; font-size: var(--fs-label); }
 ::-webkit-scrollbar { width: 4px; }
 ::-webkit-scrollbar-thumb { background: var(--scrollbar); border-radius: 2px; }
+
+/* ================= 窄窗口 / 矮窗口 =================
+   Tauri 的真实下限是 min_inner_size(300, 170)（desktop/src-tauri/src/lib.rs），
+   所以 434×234 不是保险值。这里的原则是：不折行、不删格、不截断数值，
+   只收列宽 / 间距 / 内边距并降一档字号——折成两行会让同高度可见的请求数变少。
+   媒体查询按视口宽度写，Tauri 里视口 = 窗口逻辑尺寸，1:1 对应。 */
+@media (max-width: 399px) {
+  .head { gap: 5px; padding: 6px 8px 4px; }
+  .svc-sel :deep(.sb) { min-width: 70px; }
+  .hero { padding: 6px 10px 4px; }
+  .hero-num { font-size: 24px; }
+  .feed { padding: 3px 7px 6px; }
+}
+/* 300px 这一档：右侧脚注省掉「今日」两字，给左侧近 5min 锚点让位 */
+@media (max-width: 330px) {
+  .today-pre { display: none; }
+}
+/* 300×170 双下限：只压纵向留白，20 桶 × 15s 仍是完整 5 分钟，
+   明细区继续可滚动（矮窗下可见 2~3 行是下限本身的物理限制，不靠删信息换空间） */
+@media (max-height: 190px) {
+  .hero { padding-top: 4px; padding-bottom: 2px; }
+  .hero-num { font-size: 22px; }
+  .feed { padding-top: 2px; }
+}
 </style>

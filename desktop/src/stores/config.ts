@@ -57,4 +57,74 @@ const cfgSnapshot = ref(JSON.stringify(cfg));
 export function snapCfg() {
   cfgSnapshot.value = JSON.stringify(cfg);
 }
+
+/**
+ * 真正回滚：把 cfg 就地还原成上次保存/加载时的内容。
+ *
+ * 只重置脏基线（旧实现）会把「已丢弃」的编辑留在内存里，下一次保存又写回
+ * config.json —— 用户明明点了「丢弃」。所以丢弃必须同时回滚数据本体。
+ * 就地改属性（而不是 `cfg = ...`）是因为 cfg 是模块级 reactive 单例，
+ * 各视图与 PanelApp 持有的是同一个对象引用。
+ */
+export function rollbackCfg(): boolean {
+  const snap = cfgSnapshot.value;
+  let next: any;
+  try {
+    next = JSON.parse(snap);
+  } catch {
+    return false;
+  }
+  // 逐键删除 + 逐键写回：保证引用稳定，也保证被删掉的键真的消失
+  for (const k of Object.keys(cfg)) delete (cfg as any)[k];
+  Object.assign(cfg, next && typeof next === "object" ? next : {});
+  return true;
+}
+
+/** 当前配置里与快照不同的字段路径（用于「逐条列出校验失败」的上下文提示）。 */
+export const dirtyCount = computed(() => {
+  const a = JSON.stringify(cfg);
+  const b = cfgSnapshot.value;
+  if (a === b) return 0;
+  const parse = (s: string) => {
+    try {
+      return JSON.parse(s);
+    } catch {
+      return null;
+    }
+  };
+  const x = parse(a);
+  const y = parse(b);
+  if (!x || !y) return 1;
+  let n = 0;
+  const walk = (p: any, q: any) => {
+    if (p === q) return;
+    if (typeof p !== "object" || p === null || typeof q !== "object" || q === null) {
+      if (JSON.stringify(p) !== JSON.stringify(q)) n++;
+      return;
+    }
+    const keys = new Set([...Object.keys(p), ...Object.keys(q)]);
+    keys.forEach((k) => walk(p[k], q[k]));
+  };
+  walk(x, y);
+  return n;
+});
+
 export const dirty = computed(() => JSON.stringify(cfg) !== cfgSnapshot.value);
+
+/**
+ * 补齐配置页表单直接 v-model 的可编辑块（retry / proxy）的默认真实形状。
+ *
+ * 视图里的 `retryCfg` / `proxyCfg` 必须在缺省时现补对象，否则模板绑定会炸；
+ * 但如果只在视图里补，**打开配置页就等于改了 cfg** —— 脏标记立刻亮起，
+ * 「未保存改动」提示变成假警报。所以在加载配置时就补齐，并让它进入快照。
+ */
+export function ensureUiBlocks(c: any) {
+  if (!c || typeof c !== "object") return;
+  if (!c.retry || typeof c.retry !== "object" || Array.isArray(c.retry)) {
+    c.retry = { enabled: false, max_attempts: 5, base_ms: 1000, max_ms: 30000 };
+  }
+  if (!c.proxy || typeof c.proxy !== "object" || Array.isArray(c.proxy)) {
+    c.proxy = { enabled: false, url: "", no_proxy: [] };
+  }
+  if (!Array.isArray(c.proxy.no_proxy)) c.proxy.no_proxy = [];
+}

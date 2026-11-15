@@ -1,11 +1,27 @@
 <template>
-  <div>
-    <div v-for="acc in accountList" :key="acc.id" class="card form-card acc-card">
-      <div class="fc-h">
-        <span class="acc-name">{{ acc.name || acc.id }}</span>
-        <span class="acc-kind" :class="accKindClass(acc)">{{ accKindLabel(acc) }}</span>
-        <span class="fc-sub">{{ accStatsText(acc) }}</span>
+  <div class="acc-view">
+    <!-- 一条账号 = 一条账目。名称/协议在左，右侧三格数值竖线分隔；
+         端点两行带状态点，URL 从尾部截断。编辑态在行下方展开（虚线切口）。 -->
+    <section class="slab acc-slab" style="--i: 0">
+      <div class="slab-h">
+        <span class="t">上游账号</span>
+        <span class="m">{{ accSummary }}</span>
       </div>
+      <div v-for="acc in accountList" :key="acc.id" class="acc-card">
+      <div class="acc-row">
+        <span class="acc-id">
+          <span class="dot" :class="accDirect(acc) ? 'ring' : 'ok'"></span>
+          <span class="acc-name" :title="acc.name || acc.id">{{ acc.name || acc.id }}</span>
+          <span class="acc-kind" :class="accKindClass(acc)">{{ accKindLabel(acc) }}</span>
+          <span v-if="accDirect(acc)" class="tag">直达</span>
+        </span>
+        <span class="acc-metrics">
+          <span class="kv"><span>服务</span><b>{{ accScopeLabel(acc) }}</b></span>
+          <span class="kv"><span>今日</span><b>{{ accTodayValue(acc) }}</b></span>
+          <span class="kv"><span>本月</span><b>{{ accMonthValue(acc) }}</b></span>
+        </span>
+      </div>
+
       <template v-if="editingAcc === acc.id">
         <div class="acc-edit">
           <label>账号名称
@@ -21,76 +37,86 @@
           </label>
           <div class="ep-grid">
             <label class="ep-field">
-              <span class="ep-tag oa">OpenAI 端点</span>
+              <span class="ep-tag oa">OpenAI</span>
               <input v-model="acc.openai_url" type="text" spellcheck="false" autocomplete="off" placeholder="https://…/v1 或 chat/completions 完整地址" @input="debounceTestAccount" />
             </label>
             <label class="ep-field">
-              <span class="ep-tag an">Anthropic 端点</span>
+              <span class="ep-tag an">Anthropic</span>
               <input v-model="acc.anthropic_url" type="text" spellcheck="false" autocomplete="off" placeholder="https://api.anthropic.com/v1/messages" />
             </label>
           </div>
           <div class="model-hint" :class="{ err: accHint.err }">{{ accHint.text }}</div>
           <div class="grid2">
-            <label>max_tokens（输出上限）
-              <input v-model="acc.max_tokens" type="number" min="1" step="1" placeholder="留空 = 未声明" />
+            <label>max_tokens <span class="fc-sub">留空 = 未声明</span>
+              <input v-model="acc.max_tokens" type="number" min="1" step="1" placeholder="输出上限" />
             </label>
-            <label class="inline"><input v-model="acc.context_1m" type="checkbox" /><span>1M 上下文（context_1m）</span></label>
+            <label class="inline">
+              <input v-model="acc.context_1m" type="checkbox" class="cbx tgl" />
+              <span>1M 上下文</span>
+            </label>
           </div>
-          <div class="grid2">
-            <label>思考透传 thinking_mode
+          <label>思考透传 thinking_mode
+            <SelectBox
+              :model-value="accThinkingMode(acc)"
+              :options="ACC_THINKING_OPTIONS"
+              placeholder="自动（未声明）"
+              @update:model-value="(v: string) => setAccThinkingMode(acc, v)"
+            />
+          </label>
+          <label>计价 pricing
+            <div class="field-row">
               <SelectBox
-                :model-value="accThinkingMode(acc)"
-                :options="ACC_THINKING_OPTIONS"
-                placeholder="自动（未声明）"
-                @update:model-value="(v: string) => setAccThinkingMode(acc, v)"
+                :model-value="accPricingMode(acc)"
+                :options="ACC_PRICING_MODES"
+                placeholder="无（未声明）"
+                style="flex: 1"
+                @update:model-value="(v: string) => setAccPricingMode(acc, v)"
               />
-            </label>
-            <label>计价 pricing
-              <div class="field-row">
-                <SelectBox
-                  :model-value="accPricingMode(acc)"
-                  :options="ACC_PRICING_MODES"
-                  placeholder="无（未声明）"
-                  style="flex: 1"
-                  @update:model-value="(v: string) => setAccPricingMode(acc, v)"
-                />
-                <input
-                  :value="accPricingPlan(acc)"
-                  type="text"
-                  spellcheck="false"
-                  :placeholder="accPricingMode(acc) ? 'plan（可留空）' : '选计价模式后可填'"
-                  :disabled="!accPricingMode(acc)"
-                  style="flex: 1"
-                  @input="setAccPricingPlan(acc, ($event.target as HTMLInputElement).value)"
-                />
-              </div>
-            </label>
-          </div>
+              <input
+                :value="accPricingPlan(acc)"
+                type="text"
+                spellcheck="false"
+                :placeholder="accPricingMode(acc) ? 'plan（可留空）' : '先选计价模式'"
+                :disabled="!accPricingMode(acc)"
+                style="flex: 1"
+                @input="setAccPricingPlan(acc, ($event.target as HTMLInputElement).value)"
+              />
+            </div>
+          </label>
           <div class="model-hint">账号直达转发时的输出上限 / 上下文标记 / 思考参数 / 计价；留空 = 未声明（按端点与额度来源自动推断）。</div>
-          <div class="form-actions">
-            <button type="button" class="btn btn-primary" @click="$emit('save')">保存配置</button>
-            <button type="button" class="btn" @click="editingAcc = null">收起</button>
+          <div class="acc-edit-acts">
+            <button type="button" class="btn solid sm" @click="$emit('save')">保存配置</button>
+            <button type="button" class="btn ghost sm" @click="editingAcc = null">收起</button>
             <span class="acc-edit-tip">同 Key 两端点复用；保存后该账号下所有服务生效</span>
           </div>
         </div>
       </template>
       <template v-else>
         <div class="acc-endpoints">
-          <div><span class="ep-lbl"><span class="ep-dot oa"></span>OpenAI</span><span class="ep-val">{{ acc.openai_url || "未配置" }}</span></div>
-          <div><span class="ep-lbl"><span class="ep-dot an"></span>Anthropic</span><span class="ep-val">{{ acc.anthropic_url || "未配置" }}</span></div>
+          <div>
+            <span class="ep-lbl"><span class="ep-dot" :class="acc.openai_url ? 'oa' : 'off'"></span>OpenAI</span>
+            <span class="ep-val" :class="{ empty: !acc.openai_url }" :title="acc.openai_url || '未配置'">{{ acc.openai_url || "未配置" }}</span>
+          </div>
+          <div>
+            <span class="ep-lbl"><span class="ep-dot" :class="acc.anthropic_url ? 'an' : 'off'"></span>Anthropic</span>
+            <span class="ep-val" :class="{ empty: !acc.anthropic_url }" :title="acc.anthropic_url || '未配置'">{{ acc.anthropic_url || "未配置" }}</span>
+          </div>
         </div>
         <div v-if="accDefaultsText(acc)" class="acc-defaults">已声明：{{ accDefaultsText(acc) }}</div>
-        <div class="form-actions">
-          <button type="button" class="btn btn-sm" @click="editingAcc = acc.id">编辑账号</button>
-          <button type="button" class="btn btn-sm btn-danger" @click="removeAccount(acc)">删除</button>
+        <div class="acc-acts">
+          <button type="button" class="btn ghost sm" @click="editingAcc = acc.id">编辑账号</button>
+          <span class="sep-v"></span>
+          <button type="button" class="link-danger" @click="removeAccount(acc)">删除</button>
         </div>
       </template>
     </div>
-    <div class="form-actions">
-      <button type="button" class="btn btn-primary" @click="addAccount"><Icon name="plus" :size="12" /> 新建账号</button>
-      <button type="button" class="btn btn-primary" @click="$emit('save')">保存配置</button>
+
+    </section>
+
+    <div class="acc-foot">
+      <button type="button" class="btn solid" @click="addAccount"><Icon name="plus" :size="12" /> 新建账号</button>
+      <span class="acc-foot-note">账号 = 一个 API Key + 最多两个端点；类型自动推导，单端点时另一类客户端走转换。</span>
     </div>
-    <p class="hint">账号 = 一个 API Key + 最多两个端点；类型自动推导，单端点时另一类客户端走转换。</p>
   </div>
 </template>
 
@@ -134,20 +160,43 @@ let accTimer: ReturnType<typeof setTimeout> | null = null;
 
 const accountList = computed(() => cfg.accounts || []);
 
-const accStatsText = (acc: any) => {
+/** slab 右上的英文小标：N 个账号 · M 个直达（无服务的账号靠引擎合成转发） */
+const accSummary = computed(() => {
+  const list = accountList.value;
+  const direct = list.filter(
+    (a: any) => !(cfg.services || []).some((s: any) => s.account === a.id)
+  ).length;
+  return `${list.length} 个账号` + (direct ? ` · ${direct} 个直达` : "");
+});
+
+
+// 账本三格的数据：服务数 / 今日 / 本月。统计未就绪时给「—」而不是 0，
+// 否则加载中会被误读成「今天真的没量」。
+function accShowFee(acc: any): boolean {
+  return (cfg.services || []).some(
+    (s: any) => s.account === acc.id && !isNonTokenPricing(s.pricing)
+  );
+}
+/** 没有服务绑定的账号：引擎会为它合成「账号直达」转发（行首用空心点区分） */
+function accDirect(acc: any): boolean {
+  return !(cfg.services || []).some((s: any) => s.account === acc.id);
+}
+function accScopeLabel(acc: any): string {
+  const n = (cfg.services || []).filter((s: any) => s.account === acc.id).length;
+  // 无服务账号：引擎为它合成「账号直达」转发，记录挂在账号显示名下 → 标「直达」
+  return n ? String(n) : "直达";
+}
+const accDash = (acc: any) => props.accStatsState[acc.id] === "loading" || props.accStatsState[acc.id] === "err";
+function accTodayValue(acc: any): string {
+  if (accDash(acc) || !props.accStats[acc.id]) return "—";
   const st = props.accStats[acc.id];
-  const stt = props.accStatsState[acc.id];
-  if (stt === "loading") return "统计加载中…";
-  if (stt === "err") return "统计读取失败";
-  if (!st) return "今日 —";
-  const svcN = (cfg.services || []).filter((s: any) => s.account === acc.id).length;
-  // 无服务账号：引擎为它合成「账号直达」转发，记录挂在账号显示名下 → 标「直达」而不是「服务×0」
-  const scope = svcN ? `服务×${svcN}` : "直达";
-  // 账号下存在按量计费服务才显示费用（订阅制账号只显示请求数）
-  const showFee = (cfg.services || []).some((s: any) => s.account === acc.id && !isNonTokenPricing(s.pricing));
-  if (!showFee) return `${scope} · 今日 ${fmtNum(st.today.requests)} 次`;
-  return `${scope} · 今日 ¥${fmtCost(st.today.cost)} / ${fmtNum(st.today.requests)} 次 · 本月 ¥${fmtCost(st.month.cost)}`;
-};
+  return accShowFee(acc) ? "¥" + fmtCost(st.today.cost) : fmtNum(st.today.requests);
+}
+function accMonthValue(acc: any): string {
+  if (accDash(acc) || !props.accStats[acc.id]) return "—";
+  const st = props.accStats[acc.id];
+  return accShowFee(acc) ? "¥" + fmtCost(st.month.cost) : fmtNum(st.month.requests);
+}
 
 function setAccHint(text: string, err = false) {
   accHint.value = { text, err };

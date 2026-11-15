@@ -1,34 +1,34 @@
 <template>
   <div>
     <form @submit.prevent="$emit('save')">
-      <div class="card form-card">
-        <div class="fc-h">聚合
-        </div>
+      <section class="sec">
+        <div class="sec-h"><span class="t">聚合</span><span class="m">ENTRY</span></div>
         <div class="model-hint">聚合单位是<b>账号</b>。</div>
         <div v-if="entryExplicitService" class="model-hint">
           当前聚合写在 <code>services[]</code> 里（<code>{{ entryExplicitService.id }}</code>）：
           本页字段保存后会同步到那条服务，端口与普通服务共用同一套冲突校验。
         </div>
-        <label class="inline"><input v-model="entryCfg.enabled" type="checkbox" /><span>启用聚合（统一入口）<span class="fc-sub">（关闭后不占用入口端口）</span></span></label>
-        <label class="inline"><input v-model="entryCfg.listen" type="checkbox" /><span>随应用自动监听端口（关闭则需手动启动）</span></label>
+        <label class="inline chk"><input v-model="entryCfg.enabled" type="checkbox" class="cbx tgl" /><span>启用聚合（统一入口）<span class="chk-note">关闭后不占入口端口</span></span></label>
+        <label class="inline chk"><input v-model="entryCfg.listen" type="checkbox" class="cbx tgl" /><span>随应用自动监听端口<span class="chk-note">关闭后需手动启动</span></span></label>
         <div class="grid2">
           <label>监听端口 port <input v-model.number="entryCfg.port" type="number" min="1" max="65535" /></label>
           <label>接入凭证 auth_token
             <input v-model="entryCfg.auth_token" type="text" placeholder="留空 = 沿用各服务凭证" />
           </label>
         </div>
-        <div class="field-row card-actions">
-          <button v-if="!entryRunning" type="button" class="btn btn-sm btn-primary" :disabled="!entryCfg.enabled" :title="entryCfg.enabled ? '' : '先勾选上方「启用聚合」'" @click="startEntry">启动监听</button>
-          <button v-else type="button" class="btn btn-sm" @click="stopEntry">停止监听</button>
-          <button type="submit" class="btn btn-sm" :class="{ attn: dirty }">保存配置</button>
-          <span v-if="!entryCfg.enabled" class="fc-sub">未启用：勾选上方开关并保存</span>
+        <div class="sec-acts">
+          <button v-if="!entryRunning" type="button" class="btn sm" :disabled="!entryCfg.enabled" :title="entryCfg.enabled ? '' : '先勾选上方「启用聚合」'" @click="startEntry">启动监听</button>
+          <button v-else type="button" class="btn ghost sm" @click="stopEntry">停止监听</button>
+          <button type="submit" class="btn solid sm">保存配置</button>
+          <span v-if="!entryCfg.enabled" class="sec-note">未启用：勾选开关后保存</span>
         </div>
-      </div>
+      </section>
 
       <!-- 接入方式：三类客户端各自的标准路径；上游协议按账号自动适配 -->
-      <div class="card form-card">
-        <div class="fc-h">接入方式
-          <span class="fc-sub">同一端口服务三类客户端 · 上游协议自动适配</span>
+      <section class="sec">
+        <div class="sec-h">
+          <span class="t">接入方式</span>
+          <span class="m">同一端口 · 协议自动适配</span>
         </div>
         <div class="ov-rows">
           <div class="ov-row">
@@ -54,13 +54,14 @@
             <code class="ep-url">{{ e.url }}</code>
           </div>
         </div>
-      </div>
+      </section>
 
-      <div class="card form-card">
-        <div class="fc-h">聚合账号
-          <span class="fc-sub">{{ accountGroups.length }} 个账号 · {{ rangeLabel }}</span>
+      <section class="sec">
+        <div class="sec-h">
+          <span class="t">聚合账号</span>
+          <span class="m">{{ accountGroups.length }} 个账号 · {{ rangeLabel }}</span>
         </div>
-        <label class="inline">
+        <label class="inline chk">
           <input
             type="checkbox"
             :checked="entryAccountAll"
@@ -68,29 +69,22 @@
           />
           <span title="entry.accounts 留空 = 已配置账号全部参与">全部账号参与</span>
         </label>
-        <div class="acct-pick">
-          <label v-for="a in entryAccountChoices" :key="a.id || a.name" class="inline acct-pick-row">
+        <!-- 一行一个账号：勾选 + 名下服务 + 账号级用量。勾选与用量合成一行，
+             否则同一批账号名要在页面上出现两遍。 -->
+        <div class="acct-list">
+          <label v-for="a in accountRows" :key="a.id || a.name" class="acct-row">
             <input
               type="checkbox"
               :checked="a.on"
               :disabled="entryAccountAll"
               @change="toggleEntryAccount(a.id, ck($event))"
             />
-            <span>{{ a.name }}<span class="fc-sub"> · {{ a.services }} 个启用服务</span></span>
+            <span class="acct-dot" :class="{ on: a.running, busy: a.busy }"></span>
+            <span class="acct-nm">{{ a.name }}</span>
+            <span class="acct-svc" :title="a.svcText">{{ a.svcText }}</span>
+            <span class="acct-use" :title="a.useText">{{ a.useText }}</span>
           </label>
-          <p v-if="!entryAccountChoices.length" class="hint">尚未配置账号（去「账号」页添加）。</p>
-          <p v-else-if="entryAccountAll" class="hint">先取消上方「全部账号参与」。</p>
-        </div>
-        <!-- 每个账号一行：账号级用量 + 它名下的服务（没服务 = 引擎合成的账号直达） -->
-        <div v-for="g in accountGroups" :key="g.id || g.name" class="acct-group">
-          <div class="acct-h">
-            <span class="dot" :class="{ on: g.services.some((m: any) => m.running), busy: g.services.some((m: any) => m.busy) }"></span>{{ g.name }}
-            <span class="fc-sub">
-              <template v-if="g.direct">账号直达（无独立服务）</template>
-              <template v-else>{{ g.services.map((m: any) => m.name + ":" + m.port).join(" · ") }}</template>
-              · {{ fmtN(g.requests) }} 次 · 命中 {{ fmtPct(g.hitRate) }} · {{ fmtN(g.tokens) }} tok
-            </span>
-          </div>
+          <p v-if="!accountRows.length" class="hint">尚未配置账号（去「账号」页添加）。</p>
         </div>
         <p v-if="!accountGroups.length" class="hint">尚无参与聚合的账号。</p>
         <!-- 无效勾选清理与「重名检测」里的 providers 清理同一套样式：这里也不放概览数字 -->
@@ -100,15 +94,16 @@
         </p>
         <!-- 取数失败与统计页的红条同一套样式（.inline-err 复用 .stats-err 的 token），不用灰色弱提示 -->
         <div v-if="entryOverview.error" class="inline-err"><Icon name="alert" :size="12" />取数失败：{{ entryOverview.error }}</div>
-      </div>
+      </section>
 
       <!-- 模型白名单与主模型（语义对齐单层服务的 models / model / override_model） -->
-      <div class="card form-card">
-        <div class="fc-h">模型白名单
-          <span class="fc-sub">{{ entryWhitelist.length ? `已限制：对外 ${entryNameCount} 个名` : "未启用（路由表全部对外名可见）" }}</span>
+      <section class="sec">
+        <div class="sec-h">
+          <span class="t">模型白名单</span>
+          <span class="m">{{ entryWhitelist.length ? `已限制：对外 ${entryNameCount} 个名` : "未启用 · 全部名可见" }}</span>
         </div>
         <div class="model-hint">非空 = 对外名只看这份清单（勾选顺序即 <code>/v1/models</code> 顺序）；留空 = 不限制。</div>
-        <label>可见模型 models
+        <label class="mt">可见模型 models
           <div class="field-row">
             <MultiSelect
               v-model="entryCfg.models"
@@ -137,9 +132,9 @@
               placeholder="留空 = 不指定"
             />
           </label>
-          <label class="inline">
-            <input v-model="entryCfg.override_model" type="checkbox" />
-            <span>覆盖客户端模型 override_model<span class="fc-sub">（开：一律钉到主模型）</span></span>
+          <label class="chk ovr" title="开 = 不管客户端传什么模型名，一律钉到主模型">
+            <input v-model="entryCfg.override_model" type="checkbox" class="cbx tgl" />
+            <span>覆盖客户端模型 <code>override_model</code></span>
           </label>
         </div>
         <p v-if="entryCfg.model && !entryModelChoices.includes(entryCfg.model)" class="model-hint err">
@@ -157,11 +152,12 @@
         <div class="model-hint">
           主模型恒放行；关闭覆盖时只在客户端未传模型名时兜底。保存即热加载。
         </div>
-      </div>
+      </section>
 
-      <div class="card form-card">
-        <div class="fc-h">重名检测
-          <span class="fc-sub">跨账号才会撞名：{{ entryDupSummary.total }} 处 · 已指定 {{ entryDupSummary.fixed }} · 待处理 {{ entryDupSummary.pending }}</span>
+      <section class="sec">
+        <div class="sec-h">
+          <span class="t">重名检测</span>
+          <span class="m">{{ entryDupSummary.total }} 处 · 已指定 {{ entryDupSummary.fixed }} · 待处理 {{ entryDupSummary.pending }}</span>
         </div>
         <!-- providers 里已无对应重名的条目：不生效，且此时下面的重名列表可能是空的，
              所以提示放在 template 外面，否则永远不会显示 -->
@@ -172,9 +168,12 @@
         <template v-if="entryDuplicates.length">
           <div class="field-row dup-filter">
             <input v-model="dupQuery" type="text" class="dup-search" placeholder="筛选模型名或账号名…" spellcheck="false" />
-            <button type="button" class="btn btn-sm" :class="{ 'btn-primary': dupFilter === 'all' }" @click="dupFilter = 'all'">全部</button>
-            <button type="button" class="btn btn-sm" :class="{ 'btn-primary': dupFilter === 'pending' }" @click="dupFilter = 'pending'">待指定</button>
-            <button type="button" class="btn btn-sm" :class="{ 'btn-primary': dupFilter === 'fixed' }" @click="dupFilter = 'fixed'">已指定</button>
+            <!-- 三个互斥筛选，不是三个按钮：用分段控件，选中态与列表筛选/图表指标同一套 -->
+            <span class="seg dup-seg">
+              <button type="button" :class="{ on: dupFilter === 'all' }" @click="dupFilter = 'all'">全部</button>
+              <button type="button" :class="{ on: dupFilter === 'pending' }" @click="dupFilter = 'pending'">待指定</button>
+              <button type="button" :class="{ on: dupFilter === 'fixed' }" @click="dupFilter = 'fixed'">已指定</button>
+            </span>
             <button v-if="dupFilter !== 'all' || dupQuery" type="button" class="btn btn-sm" @click="dupFilter = 'all'; dupQuery = ''">重置</button>
           </div>
 
@@ -229,7 +228,7 @@
             上游列表未拉取，当前只按服务发布名判定。
           </template>
         </p>
-      </div>
+      </section>
     </form>
   </div>
 </template>
@@ -240,7 +239,7 @@
 // 实时调用与汇总数字只在悬浮窗、统计页看，这里不放。
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { api } from "../api";
-import { cfg, dirty } from "../stores/config";
+import { cfg } from "../stores/config";
 import { rangeLabel } from "../stores/stats";
 import {
   entryAccountAll,
@@ -296,6 +295,34 @@ async function reloadAccountModels() {
 
 /** checkbox 事件只取 checked（模板里少写一串断言）。 */
 const ck = (e: Event) => (e.target as HTMLInputElement).checked;
+
+/** 账号行：勾选状态（全部账号）+ 参与状态下的服务与用量拼成一行。 */
+const accountRows = computed(() => {
+  const byKey = new Map<string, any>();
+  for (const g of accountGroups.value) {
+    byKey.set(g.id, g);
+    byKey.set(g.name, g);
+  }
+  return entryAccountChoices.value.map((a: any) => {
+    const g = byKey.get(a.id) || byKey.get(a.name);
+    const services: any[] = g?.services || [];
+    const svcText = !g
+      ? "未参与聚合"
+      : services.length
+        ? services.map((m: any) => `${m.name}:${m.port}`).join(" · ")
+        : "账号直达";
+    const useText = g
+      ? `${fmtN(g.requests)} 次 · ${fmtPct(g.hitRate)} · ${fmtN(g.tokens)} tok`
+      : "";
+    return {
+      ...a,
+      running: services.some((m: any) => m.running),
+      busy: services.some((m: any) => m.busy),
+      svcText,
+      useText,
+    };
+  });
+});
 
 // ---------- 接入方式（地址与凭证） ----------
 const entryBaseUrl = computed(() => `http://127.0.0.1:${entryPortLive.value}`);
@@ -420,7 +447,7 @@ const fmtN = (v: any) => Number(v || 0).toLocaleString();
 /* 协议路径列表：标签行 + 独占一行的完整 URL，避免行内换行挤压按钮 */
 .ep {
   padding: 7px 0;
-  border-bottom: 1px dashed var(--border);
+  border-bottom: 1px dashed var(--line-2);
 }
 .ep:last-child {
   border-bottom: none;
@@ -433,7 +460,7 @@ const fmtN = (v: any) => Number(v || 0).toLocaleString();
 }
 .ep-name {
   font-weight: 600;
-  font-size: 12px;
+  font-size: var(--fs-body);
 }
 .ep-head .btn {
   flex: none;
@@ -441,17 +468,17 @@ const fmtN = (v: any) => Number(v || 0).toLocaleString();
 }
 .ov-val {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11.5px;
+  font-size: var(--fs-body);
   font-weight: 400;
-  color: var(--text);
+  color: var(--txt);
 }
 /* 接入方式里的等宽值（地址 / 凭证）：跟正文区分开，但不抢眼 */
 .ep-url {
   display: block;
   margin-top: 3px;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11px;
-  color: var(--text);
+  font-size: var(--fs-label);
+  color: var(--txt);
   word-break: break-all;
   user-select: all;
 }
@@ -460,33 +487,60 @@ const fmtN = (v: any) => Number(v || 0).toLocaleString();
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: var(--muted-2);
+  background: var(--txt-3);
   margin-right: 5px;
   vertical-align: 1px;
 }
 .dot.on {
-  background: var(--green);
+  background: var(--ok);
 }
 .dot.busy {
-  background: var(--amber);
+  background: var(--warn);
 }
-.acct-pick {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  margin: 4px 0 2px 22px;
+/* 账号行：勾选 · 状态点 · 名字 · 服务 · 用量。等宽数字让四行用量右端对齐 */
+.acct-list {
+  display: flex; flex-direction: column;
+  margin: 2px 0 0; padding-left: 1px;
+  border-top: 1px solid var(--line);
 }
-.acct-pick-row .fc-sub {
-  margin-left: 4px;
+.acct-row {
+  display: flex !important; flex-direction: row !important;
+  align-items: center; gap: 8px;
+  min-height: 27px; margin-bottom: 0 !important;
+  padding: 0 0 0 1px;
+  border-bottom: 1px solid var(--line);
+  font-size: var(--fs-body) !important; color: var(--txt) !important;
+  cursor: pointer;
 }
-.acct-group {
-  margin-top: 8px;
+.acct-row:last-of-type { border-bottom: none; }
+.acct-row input[type="checkbox"] { flex: none; }
+.acct-dot {
+  flex: none; width: 5px; height: 5px; border-radius: 50%;
+  background: var(--txt-3); opacity: 0.55;
 }
+.acct-dot.on { background: var(--ok); opacity: 1; }
+.acct-dot.busy { background: var(--warn); opacity: 1; }
+.acct-nm { flex: none; font-weight: 600; }
+.acct-svc {
+  min-width: 0; flex: 1;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--font-mono); font-size: var(--fs-fine); color: var(--txt-3);
+}
+.acct-use {
+  flex: none; font-family: var(--font-mono); font-size: var(--fs-fine);
+  color: var(--txt-3); font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.acct-group { margin-top: 10px; }
+.acct-group:first-of-type { margin-top: 12px; }
 .acct-h {
-  font-weight: 600;
-  font-size: 12.5px;
-  padding-bottom: 4px;
-  border-bottom: 1px solid var(--border);
+  display: flex; align-items: baseline; gap: 6px;
+  font-size: var(--fs-body); font-weight: 600;
+  padding-bottom: 3px; border-bottom: 1px solid var(--line);
+}
+.acct-h .fc-sub {
+  min-width: 0; flex: 1;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-weight: 400;
 }
 .card-actions {
   margin-top: 8px;
@@ -494,6 +548,9 @@ const fmtN = (v: any) => Number(v || 0).toLocaleString();
 .dup-filter {
   margin-bottom: 6px;
 }
+/* 分段控件在一行里要能收缩（搜索框先让位），轨道样式复用全局 .seg */
+.dup-seg { flex: none; }
+.dup-seg button { min-height: 22px; padding: 0 8px; }
 .ep-list {
   margin-top: 6px;
   padding-top: 2px;
@@ -504,9 +561,9 @@ const fmtN = (v: any) => Number(v || 0).toLocaleString();
 }
 .dup-batch {
   padding: 6px 8px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--line-2);
   border-radius: 6px;
-  background: var(--bg2);
+  background: var(--ink-1);
 }
 .dup-list {
   margin-top: 6px;
@@ -516,7 +573,7 @@ const fmtN = (v: any) => Number(v || 0).toLocaleString();
   align-items: center;
   gap: 8px;
   padding: 6px 0;
-  border-bottom: 1px dashed var(--border);
+  border-bottom: 1px dashed var(--line-2);
 }
 .dup-row:last-child {
   border-bottom: none;
@@ -533,8 +590,8 @@ const fmtN = (v: any) => Number(v || 0).toLocaleString();
   word-break: break-all;
 }
 .dup-owners {
-  font-size: 11px;
-  color: var(--muted);
+  font-size: var(--fs-label);
+  color: var(--txt-2);
 }
 .dup-more {
   margin-top: 8px;

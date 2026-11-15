@@ -1,0 +1,483 @@
+/**
+ * 浏览器开发态假数据（仅 `pnpm dev` 直开浏览器时生效）。
+ *
+ * 真实运行环境是 Tauri 2 WebView，`invoke` 可用；但 `pnpm dev` 在浏览器里打开时
+ * 没有 Tauri 运行时，所有命令都会抛错，面板只能看到一片错误态。这里在传输层挂一个
+ * 假后端，让 UI 改动能被真实渲染、被肉眼与截图验证。
+ *
+ * 生效条件：`window.__TAURI_INTERNALS__` 不存在（Tauri 注入）。进了 Tauri 就完全不介入。
+ */
+type Handler = (args?: Record<string, any>) => any;
+
+const NOW = new Date();
+const pad = (n: number) => String(n).padStart(2, "0");
+const iso = (d: Date) =>
+  `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+// 本地时间戳（不带 Z）：真实后端回的是本地墙钟时间，
+// 直接塞 toISOString() 会让「更新于」比页面上的行时间早 8 小时，看起来像时钟错了。
+const localStamp = (d: Date) =>
+  `${iso(d)}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+const today = iso(NOW);
+
+/** 确定性伪随机：同一个 index 每次都得到同一个值，避免刷新后图形跳动。 */
+function rnd(seed: number): number {
+  const x = Math.sin(seed * 12.9898) * 43758.5453;
+  return x - Math.floor(x);
+}
+
+// ---------- 配置 ----------
+const ACCOUNTS = [
+  { id: "acc-1", name: "aliyun", openai_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", anthropic_url: "" },
+  { id: "acc-2", name: "oc-zen", openai_url: "https://opencode.ai/zen/v1/chat/completions", anthropic_url: "" },
+  { id: "acc-3", name: "ds", openai_url: "https://api.deepseek.com", anthropic_url: "" },
+  {
+    id: "acc-4",
+    name: "oc-go",
+    openai_url: "https://opencode.ai/zen/go/v1",
+    anthropic_url: "",
+    quota: { url: "https://opencode.ai/zen/go/v1" },
+    quota_source: "opencode-go",
+  },
+  { id: "acc-5", name: "openrouter", openai_url: "https://openrouter.ai/api/v1", anthropic_url: "" },
+  { id: "acc-6", name: "wb", openai_url: "http://127.0.0.1:17888/v1", anthropic_url: "", context_1m: true },
+  { id: "acc-7", name: "step", openai_url: "https://api.stepfun.com/v1/chat/completions", anthropic_url: "" },
+  { id: "acc-8", name: "qoder", openai_url: "http://127.0.0.1:8790/v1", anthropic_url: "", context_1m: true },
+];
+
+const SERVICES = [
+  {
+    id: "svc-2418662b",
+    comment: "oc-go",
+    account: "acc-4",
+    api: "openai-completions",
+    client: "openai",
+    model: "deepseek-v4.1-flash",
+    models: ["omen-alpha", "qwen3.8-flash", "glm-5.3-flash"],
+    override_model: false,
+    listen_address: 11011,
+    context_1m: true,
+    max_tokens: 4096,
+    pricing: "none",
+  },
+  {
+    id: "svc-8a965168",
+    comment: "ds",
+    account: "acc-3",
+    api: "openai-completions",
+    client: "auto",
+    model: "deepseek-v4-flash",
+    override_model: true,
+    listen_address: 11012,
+    context_1m: true,
+  },
+  {
+    id: "svc-7e0e4640",
+    comment: "codex-ds",
+    account: "acc-3",
+    api: "openai-responses",
+    client: "auto",
+    model: "deepseek-v4-flash",
+    override_model: true,
+    listen_address: 11013,
+    context_1m: true,
+    upstream_api: "openai-responses",
+  },
+  {
+    id: "svc-3b91a0d4",
+    comment: "aliyun-max",
+    account: "acc-1",
+    api: "openai-completions",
+    client: "claude",
+    model: "qwen-max",
+    override_model: true,
+    listen_address: 11014,
+  },
+  {
+    id: "svc-55c7e2f1",
+    comment: "openrouter",
+    account: "acc-5",
+    api: "openai-completions",
+    client: "auto",
+    model: "anthropic/claude-sonnet-4",
+    override_model: true,
+    listen_address: 11015,
+  },
+  {
+    id: "svc-9d02c4a7",
+    comment: "step-3",
+    account: "acc-7",
+    api: "openai-completions",
+    client: "auto",
+    model: "step-3",
+    override_model: true,
+    listen_address: 11016,
+  },
+];
+
+const CONFIG = {
+  _readme_proxy: "引擎出网代理。不开 TUN 时 reqwest 不读 Windows 系统代理。",
+  _readme_retry: "可选。引擎侧自动重试。",
+  accounts: ACCOUNTS,
+  auth_token: "qs-cc",
+  cache_stats_enabled: true,
+  cache_stats_retention_days: 90,
+  proxy: "",
+  retry: { enabled: true, max_attempts: 3 },
+  services: SERVICES,
+};
+
+// 运行态：前两个服务在跑，用来同时看到「运行中」和「已停止」两种界面
+const RUNNING = new Set(["svc-2418662b", "svc-8a965168"]);
+
+// ---------- 统计 ----------
+/** 造一条分钟序列：带早晚高峰形状 + 一点噪声，让堆叠面积和曲线形状都看得清。 */
+function minuteSeries(n: number, kind: "minute" | "day") {
+  const out: any[] = [];
+  const step = kind === "minute" ? 60000 : 86400000;
+  const end = NOW.getTime();
+  for (let i = n - 1; i >= 0; i--) {
+    const t = new Date(end - i * step);
+    const frac = (n - 1 - i) / Math.max(1, n - 1);
+    // 双峰形状：早晚各一个波峰
+    const wave =
+      0.34 +
+      0.5 * Math.exp(-Math.pow((frac - 0.28) / 0.16, 2)) +
+      0.62 * Math.exp(-Math.pow((frac - 0.72) / 0.19, 2));
+    const noise = 0.72 + rnd(i * 3.7 + n) * 0.55;
+    const requests = Math.max(0, Math.round(wave * noise * 26));
+    const input = requests * (820 + Math.round(rnd(i + 11) * 1500));
+    const read = requests * (2100 + Math.round(rnd(i + 23) * 5200));
+    const output = requests * (240 + Math.round(rnd(i + 37) * 420));
+    const write = requests * Math.round(rnd(i + 41) * 180);
+    const denom = read + input;
+    out.push({
+      requests,
+      errors: rnd(i + 53) > 0.93 ? 1 : 0,
+      input,
+      read,
+      write,
+      output,
+      cost: Number(((input * 2 + read * 0.2 + output * 8) / 1e6).toFixed(4)),
+      avgDurationMs: Math.round(1800 + rnd(i + 61) * 2600),
+      hitRate: denom > 0 ? read / denom : 0,
+      coverage: denom + write > 0 ? read / (denom + write) : 0,
+      avgFirstTokenMs: Math.round(380 + rnd(i + 71) * 520),
+      avgTokensPerSec: Math.round(40 + rnd(i + 79) * 55),
+      label:
+        kind === "minute"
+          ? `${pad(t.getHours())}:${pad(t.getMinutes())}`
+          : `${pad(t.getMonth() + 1)}-${pad(t.getDate())}`,
+      ...(kind === "minute"
+        ? { minute: `${iso(t)}T${pad(t.getHours())}:${pad(t.getMinutes())}` }
+        : { date: iso(t) }),
+    });
+  }
+  return out;
+}
+
+function sumSeries(series: any[]) {
+  const agg = {
+    requests: 0, errors: 0, input: 0, read: 0, write: 0, output: 0, cost: 0,
+    hitRate: 0, coverage: 0, avgDurationMs: 0, avgFirstTokenMs: 0, avgTokensPerSec: 0,
+  };
+  for (const s of series) {
+    agg.requests += s.requests;
+    agg.errors += s.errors;
+    agg.input += s.input;
+    agg.read += s.read;
+    agg.write += s.write;
+    agg.output += s.output;
+    agg.cost += s.cost;
+  }
+  agg.cost = Number(agg.cost.toFixed(4));
+  const denom = agg.read + agg.input;
+  agg.hitRate = denom > 0 ? agg.read / denom : 0;
+  const cov = denom + agg.write;
+  agg.coverage = cov > 0 ? agg.read / cov : 0;
+  return agg;
+}
+
+const BY_MODEL = [
+  { model: "deepseek-v4.1-flash", requests: 412, input: 386_000, read: 1_924_000, write: 41_000, output: 128_000, cost: 2.4182, hitRate: 0.833, avgDurationMs: 3120, avgFirstTokenMs: 512, avgTokensPerSec: 71 },
+  { model: "qwen3.8-flash", requests: 236, input: 214_000, read: 861_000, write: 22_000, output: 74_000, cost: 1.1043, hitRate: 0.801, avgDurationMs: 2740, avgFirstTokenMs: 468, avgTokensPerSec: 64 },
+  { model: "glm-5.3-flash", requests: 118, input: 132_000, read: 402_000, write: 11_000, output: 39_000, cost: 0.5811, hitRate: 0.753, avgDurationMs: 3310, avgFirstTokenMs: 604, avgTokensPerSec: 52 },
+  { model: "deepseek-v4-flash", requests: 94, input: 96_000, read: 288_000, write: 8_000, output: 31_000, cost: 0.3902, hitRate: 0.75, avgDurationMs: 2410, avgFirstTokenMs: 402, avgTokensPerSec: 78 },
+];
+
+const BY_SERVICE = [
+  { service: "oc-go", requests: 498, input: 478_000, read: 2_204_000, write: 52_000, output: 152_000, cost: 2.9021, hitRate: 0.822 },
+  { service: "ds", requests: 268, input: 258_000, read: 906_000, write: 24_000, output: 82_000, cost: 1.2418, hitRate: 0.778 },
+  { service: "codex-ds", requests: 94, input: 92_000, read: 365_000, write: 6_000, output: 38_000, cost: 0.4299, hitRate: 0.799 },
+];
+
+const LIVE = Array.from({ length: 12 }, (_, i) => {
+  const t = new Date(NOW.getTime() - i * 47_000);
+  const model = BY_MODEL[i % BY_MODEL.length].model;
+  const svc = BY_SERVICE[i % BY_SERVICE.length];
+  const input = 900 + Math.round(rnd(i + 3) * 2600);
+  const read = 1800 + Math.round(rnd(i + 9) * 8600);
+  // 命中率与速度必须真给：真实后端记录里带 cache_hit_rate / output_tokens_per_sec，
+  // 假数据漏了它们，"实时调用"每行就会恒显示 0% 命中、速度列恒为「—」，
+  // 截图验证时会被误判成前端算错。
+  const hitRate = read / (read + input);
+  return {
+    timestamp: `${iso(t)}T${pad(t.getHours())}:${pad(t.getMinutes())}:${pad(t.getSeconds())}`,
+    service: svc.service,
+    service_id: SERVICES.find((s) => s.comment === svc.service)?.id || "",
+    account: "acc-4",
+    account_name: "oc-go",
+    model,
+    input_tokens: input,
+    cache_read_tokens: read,
+    cache_write_tokens: Math.round(rnd(i + 17) * 300),
+    output_tokens: 120 + Math.round(rnd(i + 19) * 900),
+    cost: Number(((input * 2 + read * 0.2) / 1e6).toFixed(4)),
+    duration_ms: 1800 + Math.round(rnd(i + 29) * 3400),
+    first_token_ms: 320 + Math.round(rnd(i + 31) * 600),
+    cache_hit_rate: Number(hitRate.toFixed(4)),
+    tokens_per_sec: 40 + Math.round(rnd(i + 41) * 60),
+    output_tokens_per_sec: 40 + Math.round(rnd(i + 41) * 60),
+    status: rnd(i + 43) > 0.9 ? 429 : 200,
+    stream: true,
+  };
+});
+
+const STATS_CACHE: Record<string, any> = {};
+
+function buildStats(range: string, model?: string) {
+  const key = `${range}|${model || ""}`;
+  if (STATS_CACHE[key]) return STATS_CACHE[key];
+  const dayMode = range === "week" || range === "month" || range === "lastweek" || range === "lastmonth";
+  const n = dayMode ? (range === "month" ? 30 : 7) : 90;
+  const series = minuteSeries(n, dayMode ? "day" : "minute");
+  const rangeAgg = sumSeries(series);
+  const prevAgg = { ...rangeAgg };
+  prevAgg.requests = Math.round(rangeAgg.requests * 0.86);
+  prevAgg.input = Math.round(rangeAgg.input * 0.94);
+  prevAgg.read = Math.round(rangeAgg.read * 0.79);
+  prevAgg.output = Math.round(rangeAgg.output * 0.91);
+  const monthSeries = minuteSeries(30, "day");
+  // 今日口径是「最近 90 分钟」，本月口径是「近 30 天」：直接拿两条序列相加会让
+  // 本月比今日还小（账号页会显示「今日 ¥11.03 · 本月 ¥3.96」这种不合逻辑的数）。
+  // 这里按天粒度把本月放大到约为今日的 12~18 倍，量级才像真的。
+  const monthAgg = sumSeries(monthSeries);
+  // 以请求数为锚：让本月约为今日的 14 倍，量级才可信（30 天 vs 90 分钟）。
+  const monthScale = Math.max(1, Math.round((rangeAgg.requests * 14) / Math.max(1, monthAgg.requests)));
+  for (const k of ["requests", "errors", "input", "read", "write", "output"] as const) {
+    (monthAgg as any)[k] = Math.round((monthAgg as any)[k] * monthScale);
+  }
+  monthAgg.cost = Number((monthAgg.cost * monthScale).toFixed(4));
+  const monthDenom = monthAgg.read + monthAgg.input;
+  monthAgg.hitRate = monthDenom > 0 ? monthAgg.read / monthDenom : 0;
+  monthAgg.coverage = monthDenom + monthAgg.write > 0 ? monthAgg.read / (monthDenom + monthAgg.write) : 0;
+  const out = {
+    updatedAt: localStamp(NOW),
+    showCost: true,
+    current: series[series.length - 1],
+    today: rangeAgg,
+    availableDays: Array.from({ length: 42 }, (_, i) =>
+      iso(new Date(NOW.getTime() - i * 86400000))
+    ).reverse(),
+    hasOlderData: true,
+    lastDataDate: iso(new Date(NOW.getTime() - 86400000)),
+    month: { ...monthAgg, days: 30 },
+    range,
+    model: model || "",
+    models: BY_MODEL.map((m) => m.model),
+    rangeLabel: "今日",
+    prevLabel: "昨日",
+    rangeStart: today,
+    rangeEnd: today,
+    seriesKind: dayMode ? "day" : "minute",
+    series,
+    byModel: BY_MODEL,
+    byService: BY_SERVICE,
+    byAccount: [],
+    rangeAgg,
+    prevAgg,
+  };
+  STATS_CACHE[key] = out;
+  return out;
+}
+
+function buildDaily(start: string, end: string) {
+  const s = new Date(`${start}T00:00:00`);
+  const e = new Date(`${end}T00:00:00`);
+  const out: any[] = [];
+  const days = Math.max(1, Math.round((e.getTime() - s.getTime()) / 86400000) + 1);
+  for (let i = 0; i < days; i++) {
+    const d = new Date(s.getTime() + i * 86400000);
+    const r = rnd(i + 5);
+    const requests = Math.round(r * 380);
+    out.push({
+      date: iso(d),
+      requests,
+      tokens: requests * (1200 + Math.round(rnd(i + 13) * 6400)),
+      cost: Number((requests * (0.004 + rnd(i + 21) * 0.006)).toFixed(4)),
+    });
+  }
+  return { daily: out };
+}
+
+/** 实时刷新：每次读都把时间轴整体往前挪一点，让「数据在动」看得出来。 */
+function shiftLive() {
+  const t = new Date();
+  return LIVE.map((r, i) => {
+    const d = new Date(t.getTime() - i * 47_000);
+    return {
+      ...r,
+      timestamp: `${iso(d)}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`,
+    };
+  });
+}
+
+// ---------- 命令表 ----------
+const handlers: Record<string, Handler> = {
+  read_config: () => JSON.parse(JSON.stringify(CONFIG)),
+  save_config: () => null,
+  get_status: () => ({
+    root: "F:\\workspace\\demo\\o2a-proxy",
+    statsDir: "F:\\workspace\\demo\\o2a-proxy\\data\\cache_stats",
+    accounts: ACCOUNTS.map((a) => ({ id: a.id, name: a.name })),
+    services: [
+      {
+        id: "__entry__",
+        serviceId: "svc-entry",
+        kind: "entry",
+        name: "聚合",
+        comment: "聚合",
+        running: true,
+        enabled: true,
+        port: 10999,
+        listen_address: 10999,
+        listen_host: "127.0.0.1",
+        host: "127.0.0.1",
+        mode: "entry",
+        model: "按模型名路由",
+        isEntry: true,
+        task: { active: false, active_streams: 1 },
+        accounts: ["oc-go", "ds"],
+        members: ["oc-go", "ds", "codex-ds"],
+      },
+      ...SERVICES.map((s) => ({
+        id: s.id,
+        name: s.comment,
+        comment: s.comment,
+        running: RUNNING.has(s.id),
+        enabled: true,
+        port: s.listen_address,
+        listen_address: s.listen_address,
+        listen_host: "127.0.0.1",
+        host: "127.0.0.1",
+        mode: "claude",
+        model: s.model,
+        context_1m: !!s.context_1m,
+        task: { active: RUNNING.has(s.id), active_streams: RUNNING.has(s.id) ? 2 : 0 },
+      })),
+    ],
+    entry: {
+      enabled: true,
+      id: "svc-entry",
+      kind: "entry",
+      name: "聚合",
+      port: 10999,
+      configPort: 10999,
+      running: true,
+      accounts: ["oc-go", "ds"],
+      members: ["oc-go", "ds", "codex-ds"],
+      task: { active: false, active_streams: 1 },
+    },
+  }),
+  is_port_open: () => false,
+  get_quota: (a) => ({
+    // 形状对齐 crates/o2a-quota/src/base.rs 的 make_snapshot / empty_window
+    adapterId: "opencode-go",
+    scope: "account",
+    source: "remote",
+    fetched_at: NOW.toISOString().slice(0, 19),
+    stale: false,
+    windows: [
+      { kind: "rolling", unit: "requests", used: 128_400, limit: 400_000, pct: 32.1, reset_at: new Date(NOW.getTime() + 3_600_000 * 2.4).toISOString() },
+      { kind: "weekly", unit: "requests", used: 1_942_000, limit: 4_000_000, pct: 48.6, reset_at: new Date(NOW.getTime() + 86_400_000 * 2.1).toISOString() },
+    ],
+    plan: { name: "OpenCode Go", included: { unit: "requests", amount: 4_000_000 } },
+    account: a?.account || "acc-4",
+  }),
+  reload_engine: () => ({ ok: true, reloaded: 2 }),
+  start_service: () => null,
+  stop_service: () => null,
+  toggle_service: () => null,
+  start_entry: () => null,
+  stop_entry: () => null,
+  get_stats: (a) => buildStats(String(a?.range || "today"), a?.model || ""),
+  get_daily: (a) => buildDaily(String(a?.start || today), String(a?.end || today)),
+  get_live: () => ({ records: shiftLive(), updatedAt: localStamp(NOW) }),
+  fetch_models: () => ({ ok: true, models: ["deepseek-v4.1-flash", "qwen3.8-flash", "glm-5.3-flash", "deepseek-v4-flash"] }),
+  open_config_file: () => null,
+  read_proxy_log: (args: any) => {
+    const files = [
+      { name: "proxy___entry__.log", size: 5016900, modified: Date.now() },
+      { name: "proxy_oc-go.log", size: 1415151, modified: Date.now() - 86400e3 * 2 },
+      { name: "proxy_ds.log", size: 88120, modified: Date.now() - 86400e3 * 5 },
+    ];
+    const out: any = { dir: "F:\\workspace\\demo\\o2a-proxy\\logs", files };
+    if (args?.name) {
+      out.name = args.name;
+      out.truncated = true;
+      out.text = [
+        "[2026-11-14 16:31:02.114] INFO  o2a_engine::proxy: 请求 model=deepseek-v4.1-flash stream=true",
+        "[2026-11-14 16:31:02.117] INFO  o2a_engine::route: 选中服务 oc-go (:11011) account=acc-4",
+        "[2026-11-14 16:31:02.480] DEBUG o2a_engine::upstream: 上游响应 200 首字 412ms",
+        "[2026-11-14 16:31:03.901] INFO  o2a_engine::usage: in=6412 read=2348 write=0 out=410 cost=0.0052",
+        "[2026-11-14 16:32:14.007] WARN  o2a_engine::retry: 429 命中可重试错误，退避 1000ms 后重放",
+        "[2026-11-14 16:32:15.112] INFO  o2a_engine::upstream: 上游响应 200 首字 388ms",
+        "[2026-11-14 16:33:44.220] ERROR o2a_engine::proxy: 上游连接失败 error=connection reset by peer",
+      ].join("\n");
+    }
+    return out;
+  },
+  get_config_location: () => ({
+    root: "F:\\workspace\\demo\\o2a-proxy",
+    source: "default",
+    locked: false,
+    config: "F:\\workspace\\demo\\o2a-proxy\\config.json",
+    auth: "F:\\workspace\\demo\\o2a-proxy\\auth.json",
+    pricing: "F:\\workspace\\demo\\o2a-proxy\\pricing.json",
+    plans: "F:\\workspace\\demo\\o2a-proxy\\plans.json",
+    stats: "F:\\workspace\\demo\\o2a-proxy\\data\\cache_stats",
+    envLocked: false,
+    envOverrides: [],
+  }),
+  set_config_location: () => ({ ok: true }),
+  toggle_float_for: () => true,
+  toggle_panel: () => true,
+  hide_panel: () => null,
+  set_float_size: () => null,
+  quit_app: () => null,
+};
+
+/** 浏览器 dev 态：Tauri 未注入时才挂假后端。 */
+export const DEV_MOCK =
+  typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window);
+
+/** 假命令调用：未知命令一律返回 null 而不是抛错（避免某个没覆盖到的入口把界面打红）。 */
+export async function mockCall<T = any>(command: string, args?: Record<string, any>): Promise<T> {
+  const fn = handlers[command];
+  if (!fn) {
+    // 便于发现遗漏：控制台留痕，但界面不报错
+    // eslint-disable-next-line no-console
+    console.warn(`[devmock] 未覆盖的命令：${command}`);
+    return null as unknown as T;
+  }
+  // 模拟真实 IPC 的异步时序
+  await new Promise((r) => setTimeout(r, 24));
+  return fn(args) as T;
+}
+
+/** 假事件订阅：返回空取消函数（dev 态没有 Rust 侧事件）。 */
+export async function mockListen(): Promise<() => void> {
+  return () => {};
+}
+
+export async function mockEmit(): Promise<void> {}
+

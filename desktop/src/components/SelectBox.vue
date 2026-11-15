@@ -273,18 +273,18 @@ onBeforeUnmount(() => {
 }
 .sb-input input {
   width: 100%;
-  background: var(--bg);
-  border: 1px solid var(--border-soft);
+  background: var(--ink-1);
+  border: 1px solid var(--line);
   border-radius: 8px;
   padding: 7px 28px 7px 9px;
-  font-size: 12px;
-  color: var(--text);
+  font-size: var(--fs-body);
+  color: var(--txt);
   outline: none;
   transition: border-color 0.15s, box-shadow 0.15s;
 }
 .sb-input input:focus {
-  border-color: var(--blue);
-  box-shadow: 0 0 0 3px rgba(79, 140, 255, 0.15);
+  border-color: var(--acc);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--acc) 15%, transparent);
 }
 .sb-chevron-btn {
   position: absolute;
@@ -296,12 +296,12 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  color: var(--muted);
+  color: var(--txt-2);
   border-radius: 6px;
 }
 .sb-chevron-btn:hover {
-  color: var(--text);
-  background: var(--bg3);
+  color: var(--txt);
+  background: var(--ink-2);
 }
 .sb-btn {
   display: flex;
@@ -309,25 +309,26 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 6px;
   width: 100%;
-  background: var(--bg);
-  border: 1px solid var(--border-soft);
+  background: var(--ink-1);
+  border: 1px solid var(--line);
   border-radius: 8px;
   padding: 6px 9px;
-  font-size: 12px;
-  color: var(--text);
+  font-size: var(--fs-body);
+  color: var(--txt);
   position: relative;
   transition: border-color 0.15s, box-shadow 0.15s;
 }
 .sb-btn:hover,
 .sb.open .sb-btn {
-  border-color: var(--blue);
+  border-color: var(--acc);
 }
 .sb-md .sb-btn {
   padding: 7px 9px;
 }
 .sb-sm .sb-btn {
   padding: 3px 8px;
-  font-size: 11px;
+  min-height: 30px;
+  font-size: var(--fs-label);
 }
 .sb-label {
   flex: 1;
@@ -342,7 +343,7 @@ onBeforeUnmount(() => {
 .sb-chevron-btn svg,
 .sb-btn > svg {
   transition: transform 0.15s;
-  color: var(--muted);
+  color: var(--txt-2);
 }
 .sb-chevron-btn svg.flip,
 .sb-btn > svg.flip {
@@ -351,8 +352,10 @@ onBeforeUnmount(() => {
 .sb-menu {
   position: fixed;
   z-index: 1000;
-  background: var(--bg3);
-  border: 1px solid var(--border);
+  /* 浮层表面用 --ink-1（和弹窗同档）：深色下比面板亮一档、浅色下是纯白，
+     浮在面板上才有「抬起来」的层级感；--ink-2 是凹进去的内部槽色，用在菜单上会显得脏。 */
+  background: var(--ink-1);
+  border: 1px solid var(--line-2);
   border-radius: 10px;
   box-shadow: var(--shadow);
   overflow-y: auto;
@@ -384,49 +387,49 @@ onBeforeUnmount(() => {
   text-align: left;
   padding: 7px 9px;
   border-radius: 7px;
-  font-size: 12px;
-  color: var(--text);
+  font-size: var(--fs-body);
+  color: var(--txt);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .sb-opt:hover {
-  background: var(--blue-dim);
+  background: var(--acc-2);
 }
 .sb-opt.active {
-  background: var(--blue-dim);
-  color: var(--blue);
+  background: var(--acc-2);
+  color: var(--acc);
 }
 .sb-opt.highlighted {
-  background: var(--blue-dim);
+  background: var(--acc-2);
 }
 .sb-opt.highlighted:not(.active) {
-  color: var(--text);
-  outline: 1px solid rgba(79, 140, 255, 0.5);
+  color: var(--txt);
+  outline: 1px solid color-mix(in srgb, var(--acc) 50%, transparent);
   outline-offset: -1px;
 }
 .sb-empty {
   padding: 8px;
-  font-size: 11px;
-  color: var(--muted-2);
+  font-size: var(--fs-label);
+  color: var(--txt-3);
   text-align: center;
 }
 .sb-search {
   padding: 2px 2px 4px;
-  border-bottom: 1px solid var(--border-soft);
+  border-bottom: 1px solid var(--line);
   margin-bottom: 3px;
 }
 .sb-search input {
   width: 100%;
-  background: var(--bg);
-  border: 1px solid var(--border-soft);
+  background: var(--ink-1);
+  border: 1px solid var(--line);
   border-radius: 6px;
   padding: 4px 8px;
-  font-size: 11.5px;
-  color: var(--text);
+  font-size: var(--fs-body);
+  color: var(--txt);
   outline: none;
 }
 .sb-search input:focus {
-  border-color: var(--blue);
+  border-color: var(--acc);
 }
 </style>

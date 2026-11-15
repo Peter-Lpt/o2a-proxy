@@ -11,16 +11,58 @@
         <span class="logo"><Icon name="swap" :size="15" /></span>
         <div class="brand-txt">
           <div class="title">o2a-proxy</div>
-          <div class="sub" id="headSub">{{ headSubText }}</div>
+          <!-- 状态行：胶囊点 + 状态字 · 竖线 · 端口串。运行态才上色，停止时整行转灰，
+               比原来「一行文字 + 右侧一颗孤立信号灯」更好读，也少一个悬浮元素。 -->
+          <div class="sub" id="headSub" :title="headSubTitle">
+            <span class="state" :class="headOrbCls" :title="headOrbTitle">
+              <span class="d"></span>{{ headStateText }}
+            </span>
+            <i></i>
+            <span class="sub-rest">{{ headRestText }}</span>
+            <span v-if="selected !== ALL && activeSvc?.context_1m" class="on-tag">1M</span>
+            <span v-if="offError" class="off-err" :title="offError">{{ offError }}</span>
+          </div>
         </div>
-        <span class="orb" :class="headOrbCls" :title="headOrbTitle"></span>
       </div>
       <div class="head-actions">
         <button class="icon-btn" :title="themeTitle" @click="onToggleTheme">
           <Icon :name="themeIcon" :size="14" />
         </button>
-        <button class="btn btn-sm" title="添加服务" @click="addService"><Icon name="plus" :size="12" /> 添加服务</button>
-        <button class="float-btn" :title="floatService ? '为「' + floatService + '」开启悬浮看板' : '开启全部悬浮看板'" @click="onToggleFloat"><Icon name="float" :size="12" /> 悬浮</button>
+        <button class="icon-btn" title="添加服务" @click="addService"><Icon name="plus" :size="14" /></button>
+        <button
+          class="icon-btn"
+          :title="floatService ? '为「' + floatService + '」开启悬浮看板' : '开启全部悬浮看板'"
+          @click="onToggleFloat"
+        ><Icon name="float" :size="14" /></button>
+        <div ref="moreWrap" class="more-wrap">
+          <button
+            class="icon-btn"
+            :class="{ active: moreOpen }"
+            title="更多：导入/导出配置、日志、帮助"
+            aria-haspopup="menu"
+            :aria-expanded="moreOpen"
+            @click="toggleMore"
+          >
+            <Icon name="more" :size="14" />
+          </button>
+          <Transition name="morefade">
+            <div v-if="moreOpen" class="more-menu" role="menu" @keydown.esc.stop="closeMore">
+              <button class="more-item" role="menuitem" @click="openIO('import')">
+                <Icon name="upload" :size="12" /><span>导入配置…</span>
+              </button>
+              <button class="more-item" role="menuitem" @click="openIO('export')">
+                <Icon name="download" :size="12" /><span>导出配置…</span>
+              </button>
+              <div class="more-sep" role="separator"></div>
+              <button class="more-item" role="menuitem" @click="openLogs">
+                <Icon name="scroll" :size="12" /><span>查看日志</span>
+              </button>
+              <button class="more-item" role="menuitem" @click="openHelp">
+                <Icon name="help" :size="12" /><span>帮助与诊断</span>
+              </button>
+            </div>
+          </Transition>
+        </div>
       </div>
     </header>
 
@@ -79,26 +121,21 @@
           <div class="card slv-card">
             <ServiceListView ref="listViewRef" :services="listRows" @open="openServiceFromList" @toggle="toggleSvc"
                              @clone="cloneById" @remove="removeById"
-                             @reorder="reorderServices" @reorder-end="onReorderEnd" />
+                             @reorder="reorderServices" @reorder-end="onReorderEnd"
+                             @batch-start="(ids) => batchRun(ids, true)" @batch-stop="(ids) => batchRun(ids, false)"
+                             @batch-remove="batchRemove" />
           </div>
         </div>
       </div>
     </Transition>
 
-    <div v-if="!anyRunning" class="bar off-bar">
-      <span class="dot off"></span>
-      <span>{{ offMeta }}</span>
-      <span v-if="offError" class="off-err">{{ offError }}</span>
-    </div>
-    <div v-else class="bar on-bar">
-      <span class="dot on"></span>
-      <span>{{ onMeta }}</span>
-      <span v-if="selected !== ALL && activeSvc?.context_1m" class="on-tag">1M</span>
-    </div>
 
     <nav class="tabs">
       <button class="tab" :class="{ active: page === 'stats' }" @click="goPage('stats')">统计</button>
-      <button class="tab" :class="{ active: page === 'config' }" @click="goPage('config')">配置</button>
+      <button class="tab" :class="{ active: page === 'config' }" @click="goPage('config')">
+        配置
+        <span v-if="dirty" class="tab-dirty" role="status" :title="dirtyCount + ' 处改动未保存'"></span>
+      </button>
       <button class="tab" :class="{ active: page === 'accounts' }" @click="goPage('accounts')">账号</button>
     </nav>
 
@@ -112,8 +149,14 @@
         <EntryView v-if="selected === ENTRY_KEY" @save="saveConfig()" />
         <ServicesView
           v-else
+          :saving="saving"
+          :restarting="restarting"
+          :save-errors="saveErrors"
           @save="saveConfig()"
           @save-and-restart="saveAndRestart"
+          @discard="discardChanges()"
+          @restart-service="restartActive"
+          @stop-service="stopActive"
           @clone="cloneService()"
           @remove="removeSvc()"
           @refresh-models="refreshModels(true)"
@@ -130,17 +173,28 @@
       <span>o2a-proxy · v0.4.0</span>
       <button class="link-btn" @click="quitApp">退出应用</button>
     </footer>
-    <div id="toast" class="toast" :class="{ show: !!toast, [toastType]: !!toast }">
+    <div
+      id="toast"
+      class="toast"
+      :class="{ show: !!toast, [toastType]: !!toast }"
+      role="status"
+      aria-live="polite"
+      aria-atomic="true"
+    >
       <span class="toast-msg">{{ toast }}</span>
       <button v-if="toastAction" class="toast-act" @click="onToastAction">{{ toastAction.label }}</button>
       <button v-if="toast && toastAction" class="toast-x" @click="dismissToast">×</button>
     </div>
+    <HelpDialog :open="helpOpen" @close="helpOpen = false" />
+    <ConfigIODialog :open="ioOpen" :mode="ioMode" @close="ioOpen = false" />
+    <LogView :open="logOpen" @close="logOpen = false" />
     <ConfirmDialog
       :open="!!confirmBox"
       :title="confirmBox?.title || ''"
       :message="confirmBox?.message || ''"
-      :ok-text="confirmBox?.okText || '确认'"
-      @confirm="onConfirmOk"
+      :choices="confirmBox?.choices || []"
+      :focus-index="confirmBox?.focusIndex || 0"
+      @pick="onConfirmChoice"
       @cancel="confirmBox = null"
     />
   </div>
@@ -150,7 +204,10 @@
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { emit, listen } from "./transport";
 import { api } from "./api";
+import ConfigIODialog from "./components/ConfigIODialog.vue";
 import ConfirmDialog from "./components/ConfirmDialog.vue";
+import HelpDialog from "./components/HelpDialog.vue";
+import LogView from "./components/LogView.vue";
 import Icon from "./components/Icon.vue";
 import ServiceListView, { type ServiceRow } from "./components/ServiceListView.vue";
 import AccountsView from "./views/AccountsView.vue";
@@ -178,6 +235,7 @@ import {
   anyRunning,
   busyMap,
   commitComment,
+  commentErr,
   commitModelsMap,
   entryDisplayName,
   findAccountByRef,
@@ -185,7 +243,21 @@ import {
   runningMap,
   serviceList,
 } from "./stores/services";
-import { dirty, ensureSvcIds, newSvcId, page, selected, selectedSvc, snapCfg, status, cfg, ALL } from "./stores/config";
+import {
+  dirty,
+  dirtyCount,
+  ensureSvcIds,
+  ensureUiBlocks,
+  newSvcId,
+  page,
+  rollbackCfg,
+  selected,
+  selectedSvc,
+  snapCfg,
+  status,
+  cfg,
+  ALL,
+} from "./stores/config";
 import {
   ensureEntryCfg,
   entryAccounts,
@@ -215,9 +287,10 @@ import {
   toastType,
   toastAction,
   askConfirm,
+  askUnsaved,
   dismissToast,
   errText,
-  onConfirmOk,
+  onConfirmChoice,
   onToastAction,
   showToast,
   toastError,
@@ -274,6 +347,12 @@ function onTabsWheel(e: WheelEvent) {
 const offError = ref("");
 /** 配置/密钥读取失败的原因（非空时面板顶部常驻横幅，避免"看起来配置是空的"）。 */
 const configLoadError = ref("");
+/** 保存/校验失败时逐条列出的问题（配置页顶部渲染，改一条少一条）。 */
+const saveErrors = ref<string[]>([]);
+/** 保存 / 重启的进行中标记：两个按钮各自防重入，且互不锁死。 */
+const saving = ref(false);
+const restarting = ref(false);
+const PAGE_LABEL: Record<string, string> = { stats: "统计", config: "配置", accounts: "账号" };
 const theme = ref<Theme>(getTheme());
 const tabEdgeL = ref(false);
 const tabEdgeR = ref(false);
@@ -488,9 +567,26 @@ const headOrbCls = computed(() => (anyBusy.value ? "busy" : anyRunning.value ? "
 const headOrbTitle = computed(() =>
   anyBusy.value ? "正在处理请求" : anyRunning.value ? "运行中" : "已停止"
 );
-const headSubText = computed(() =>
-  anyBusy.value ? "代理处理中" : anyRunning.value ? "代理运行中" : "代理已停止"
+/** 头部状态行：运行中显示「N 个运行中」，否则「已停止」。 */
+const headStateText = computed(() =>
+  anyBusy.value ? "处理中" : anyRunning.value ? `${runningList.value.length + (entryRunning.value ? 1 : 0)} 个运行中` : "已停止"
 );
+/** 状态行右半段：有端口就列端口（等宽），一个都没跑就给服务总数。 */
+const headPorts = computed(() => {
+  const ports = runningList.value.map((s: any) => s.listen_address).filter(Boolean);
+  if (entryRunning.value) ports.unshift(entryPortLive.value);
+  return ports;
+});
+/** 状态行右半段：跑着就列端口；没跑时给「N 个服务」，选中单个服务时补上它的端口与模型。 */
+const headRestText = computed(() => {
+  if (headPorts.value.length) return headPorts.value.join(" · ");
+  if (selected.value !== ALL) {
+    const s = activeSvc.value;
+    if (s) return [s.listen_address ? ":" + s.listen_address : "", s.model || ""].filter(Boolean).join(" · ") || "未配置";
+  }
+  return `${serviceList.value.length} 个服务`;
+});
+const headSubTitle = computed(() => headPorts.value.length ? "监听端口：" + headPorts.value.join(" / ") : headStateText.value);
 function selectService(s: any) {
   selectedSvc.value = s;
   selected.value = s.id || s.comment;
@@ -507,14 +603,19 @@ function selectAll() {
 function goPage(p: "stats" | "config" | "accounts") {
   if (p === page.value) return;
   if (dirty.value) {
-    askConfirm(
-      "有未保存的改动",
-      "当前修改尚未保存，切换页面后将丢失。是否继续？",
+    askUnsaved(
+      // 保留：先落盘（失败就停在原页，不带着未保存状态跳走）
+      async () => {
+        if (await saveConfig()) page.value = p;
+      },
+      // 丢弃：真回滚到上次保存的内容，再跳页
       () => {
-        snapCfg(); // 丢弃改动（回到快照）
+        discardChanges();
         page.value = p;
       },
-      "丢弃并切换"
+      `当前修改尚未保存。切换到「${PAGE_LABEL[p]}」前请选择如何处理：
+· 保留并继续 = 先写入 config.json，再切页
+· 丢弃改动 = 还原到上次保存的内容，再切页`
     );
     return;
   }
@@ -567,6 +668,45 @@ function toggleListView() {
   useListView.value = !useListView.value;
   localStorage.setItem(LIST_PREF_KEY, useListView.value ? "1" : "0");
 }
+// ---------- 更多菜单（导入导出 / 日志 / 帮助） ----------
+const moreWrap = ref<HTMLElement | null>(null);
+const moreOpen = ref(false);
+const helpOpen = ref(false);
+const ioOpen = ref(false);
+const ioMode = ref<"export" | "import">("export");
+const logOpen = ref(false);
+
+function closeMore() {
+  moreOpen.value = false;
+}
+
+function toggleMore() {
+  moreOpen.value = !moreOpen.value;
+}
+
+function openIO(mode: "export" | "import") {
+  closeMore();
+  ioMode.value = mode;
+  ioOpen.value = true;
+}
+
+function openHelp() {
+  closeMore();
+  helpOpen.value = true;
+}
+
+function openLogs() {
+  closeMore();
+  logOpen.value = true;
+}
+
+// 点外面 / Esc 关闭菜单：菜单不是模态层，点到面板别处就该收起
+function onDocPointerDown(e: PointerEvent) {
+  if (!moreOpen.value) return;
+  if (!moreWrap.value) return;
+  if (!moreWrap.value.contains(e.target as Node)) closeMore();
+}
+
 const listRows = computed<ServiceRow[]>(() => [
   // 聚合（统一入口）作为构造出来的服务排在最前：与真实服务同一行格式、同一端口列
   ...(entryCfg.value.enabled
@@ -603,6 +743,80 @@ const listRows = computed<ServiceRow[]>(() => [
 const ENTRY_KEY = "__entry__";
 function isEntryRow(id: string) {
   return id === ENTRY_KEY;
+}
+
+// ---------- 批量操作 ----------
+// 列表多选后的启动 / 停止 / 删除。逐个执行而不是并发：引擎侧每个服务都要走一次
+// 端口探测 + 站点启动，打并发只会互相抢端口，进度也不可控。
+const batchBusy = ref(false);
+async function batchRun(ids: string[], start: boolean) {
+  if (batchBusy.value || !ids.length) return;
+  batchBusy.value = true;
+  let ok = 0;
+  const fails: string[] = [];
+  try {
+    for (const id of ids) {
+      if (isEntryRow(id)) continue;
+      const svc = (cfg.services || []).find((x: any) => (x.id || x.comment) === id);
+      const st = (status.services || []).find(
+        (x: any) =>
+          (x.id && x.id === id) ||
+          (x.name && svc && x.name === svc.comment) ||
+          (svc && x.port && String(x.port) === String(svc.listen_address))
+      );
+      const key = st?.id || st?.name || id;
+      if (!st) {
+        fails.push(svc?.comment || id);
+        continue;
+      }
+      try {
+        if (start) await api.startService(key);
+        else await api.stopService(key);
+        ok++;
+      } catch {
+        fails.push(svc?.comment || id);
+      }
+    }
+    await loadStatus();
+    const label = start ? "启动" : "停止";
+    if (fails.length) {
+      showToast(`已${label} ${ok} 个，${fails.length} 个失败：${fails.join("、")}`, "error");
+    } else {
+      showToast(`已${label} ${ok} 个服务`, "success");
+    }
+  } finally {
+    batchBusy.value = false;
+  }
+}
+
+function batchRemove(ids: string[]) {
+  const list = ids.filter((id) => !isEntryRow(id));
+  if (!list.length) return;
+  const names = list
+    .map((id) => (cfg.services || []).find((x: any) => (x.id || x.comment) === id)?.comment || id)
+    .join("、");
+  askConfirm(
+    "批量删除服务",
+    `确定删除 ${list.length} 个服务？
+${names}
+保存配置后生效。`,
+    () => {
+      const removed = (cfg.services || []).filter((x: any) => list.includes(x.id || x.comment));
+      cfg.services = (cfg.services || []).filter((x: any) => !list.includes(x.id || x.comment));
+      if (removed.some((s: any) => s === selectedSvc.value)) {
+        selectedSvc.value = null;
+        selected.value = ALL;
+      }
+      showToast(`已删除 ${removed.length} 个服务，点击保存生效`, "success", {
+        label: "撤销",
+        fn: () => {
+          cfg.services = [...removed, ...(cfg.services || [])];
+          showToast(`已恢复 ${removed.length} 个服务`, "success");
+        },
+      });
+    },
+    "删除"
+  );
 }
 
 function openServiceFromList(id: string) {
@@ -648,21 +862,78 @@ function onReorderEnd() {
 // ---------- comment 改名 draft 提交 ----------
 // 改名输入绑本地 draft，@change / 失焦 / 保存时才写回；
 // 校验失败 → 输入框下方红字，不写回、不 toast（回绑问题已由 id 身份物理消除）
-// 「保存并重启」：引擎启动时一次性读取配置，运行中改的配置需重启该服务生效
+// 「保存并重启」：引擎启动时一次性读取配置。与「保存」是两个独立动作——
+// 保存只管落盘 + 热加载；保存并重启 = 保存后把该服务重启一遍，适用于必须重启才生效的字段。
+// 服务没在跑时它就是「保存并启动」：语义一致（让新配置生效），不会把自己锁死。
 async function saveAndRestart() {
   const s = activeSvc.value;
-  if (!s) return;
+  if (!s || restarting.value) return;
+  restarting.value = true;
+  try {
+    const ok = await saveConfig();
+    if (!ok) return;
+    const key = s.id || s.comment;
+    const wasRunning = !!runningMap.value[key];
+    await api.stopService(key);
+    await api.startService(key);
+    await loadStatus();
+    showToast(
+      wasRunning
+        ? `「${s.comment}」已保存并重启，新配置已生效`
+        : `「${s.comment}」已保存并启动`,
+      "success"
+    );
+  } catch (e) {
+    toastError("重启失败", e);
+  } finally {
+    restarting.value = false;
+  }
+}
+
+/** 只重启当前服务（不改配置）：运行中被锁住的字段想改，先点这里。 */
+async function restartActive() {
+  const s = activeSvc.value;
+  if (!s || restarting.value) return;
   const key = s.id || s.comment;
-  await saveConfig();
+  restarting.value = true;
   try {
     await api.stopService(key);
     await api.startService(key);
     await loadStatus();
-    showToast(`「${s.comment}」已保存并重启，新配置已生效`, "success");
+    showToast(`「${s.comment}」已重启`, "success");
   } catch (e) {
     toastError("重启失败", e);
+  } finally {
+    restarting.value = false;
   }
 }
+
+/** 停止当前服务（解锁该服务的字段级编辑）。 */
+async function stopActive() {
+  const s = activeSvc.value;
+  if (!s) return;
+  try {
+    await api.stopService(s.id || s.comment);
+    await loadStatus();
+    showToast(`已停止「${s.comment}」，现在可以编辑`, "info");
+  } catch (e) {
+    toastError("停止失败", e);
+  }
+}
+
+/** 丢弃未保存改动：必须回滚数据本体（只重置脏基线会让改动下次保存又落盘）。 */
+function discardChanges(scopeLabel = "未保存的改动") {
+  if (!rollbackCfg()) {
+    showToast("回滚失败：配置快照不可用", "error");
+    return;
+  }
+  commitComment();
+  snapCfg();
+  restartOnlySnapshot = restartOnlySignature();
+  saveErrors.value = [];
+  showToast(`已回滚${scopeLabel}，配置已还原到上次保存的内容`, "info");
+}
+
 function goAccounts() {
   page.value = "accounts";
 }
@@ -672,20 +943,6 @@ function goAccounts() {
 const runningList = computed(() =>
   serviceList.value.filter((s: any) => runningMap.value[s.id || s.comment])
 );
-const onMeta = computed(() => {
-  const ports = runningList.value.map((s: any) => s.listen_address);
-  if (entryRunning.value) ports.unshift(entryPortLive.value); // 聚合端口排在最前
-  return ports.length ? "运行中 · " + ports.join(" / ") : "运行中";
-});
-const offMeta = computed(() => {
-  if (selected.value === ALL) {
-    return "代理未启动 · 共 " + serviceList.value.length + " 个服务";
-  }
-  const s = activeSvc.value;
-  return s
-    ? "代理未启动 · 端口 " + (s.listen_address ?? "?") + " · " + (s.model || "")
-    : "代理未启动";
-});
 // ---------- 服务身份 id（id 化；生成/补齐移至 stores/config.ts） ----------
 
 async function loadConfig() {
@@ -705,6 +962,10 @@ async function loadConfig() {
     // 聚合若已写成 services[] 里的一条服务，先把它的字段同步进 entry 块：
     // 配置页显示的就是实际生效的值，之后的编辑在保存时再同步回那条服务。
     syncEntryFromExplicitService();
+    // 配置页的可编辑块（retry / proxy）在视图里是 v-model 绑定到 cfg 上的：
+    // 若缺省就现补，视图一打开就会写脏 cfg（打开配置页 = 立刻「有未保存改动」）。
+    // 所以在加载时就把默认形态补齐，快照里就带着它们。
+    ensureUiBlocks(cfg);
     // 配置重载后重新关联选中服务：优先按 id（稳定身份，改名不丢选中），
     // 其次按名称 / 端口（兼容）；找不到则回到“全部”，不静默跳到第一个服务。
     // 聚合选中不受影响（prevEntry 时 prevId/prevName 均为 null，走最后分支）。
@@ -907,7 +1168,14 @@ function removeSvc(target?: any) {
   );
 }
 
-function validateConfig(): string | null {
+/**
+ * 配置校验：返回**全部**问题而不是第一条。
+ *
+ * 只报第一条的体验很糟——用户改完一处保存，又冒出下一处。这里逐条收集，
+ * 保存时一次性列在配置页顶部，改完一起消失。
+ */
+function validateConfigList(): string[] {
+  const errs: string[] = [];
   const svcs = cfg.services || [];
   const seen = new Set<string>();
   const hostPort = new Map<string, string>(); // host:port → 首个占用服务名（端口冲突检测）
@@ -916,22 +1184,25 @@ function validateConfig(): string | null {
     // 主模型与白名单由下面的聚合校验负责。
     if (isEntryService(s)) continue;
     const comment = String(s.comment || "").trim();
-    if (!comment) return "服务备注 comment 不能为空";
-    if (seen.has(comment)) return "服务备注重复：" + comment;
-    seen.add(comment);
-    if (!accountById(s.account)) return `服务 ${comment} 未绑定有效账号`;
-    if (!String(s.model || "").trim()) {
-      return `服务 ${comment} 未配置主模型 model（必填）`;
+    if (!comment) {
+      errs.push("服务备注 comment 不能为空");
+      continue; // 没有名字，后面的逐条报错全都会变成「服务  的」，没有可读性
     }
+    if (seen.has(comment)) errs.push(`服务备注重复：${comment}`);
+    seen.add(comment);
+    if (!accountById(s.account)) errs.push(`服务「${comment}」未绑定有效账号`);
+    if (!String(s.model || "").trim()) errs.push(`服务「${comment}」未配置主模型 model（必填）`);
     const port = Number(s.listen_address);
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      return `服务 ${comment} 的监听端口无效（需为 1-65535 整数）`;
+      errs.push(`服务「${comment}」的监听端口无效（需为 1-65535 整数）`);
     }
     const host = String(s.listen_host || "127.0.0.1").trim() || "127.0.0.1";
     const key = `${host}:${port}`;
     const firstOwner = hostPort.get(key);
     if (firstOwner) {
-      return `端口冲突：服务「${firstOwner}」与「${comment}」同时监听 ${key}（第二个绑定时会启动失败），请修改其一的端口`;
+      errs.push(
+        `端口冲突：服务「${firstOwner}」与「${comment}」同时监听 ${key}（第二个绑定时会启动失败），请修改其一的端口`
+      );
     }
     hostPort.set(key, comment);
     // 形状与端点的匹配：OpenAI 形状的客户端（client=openai）必须有 OpenAI 端点。
@@ -941,18 +1212,20 @@ function validateConfig(): string | null {
     const cli = String(s.client || "auto").trim();
     const accOfSvc = accountById(s.account);
     if (cli === "openai" && !String(accOfSvc?.openai_url || "").trim()) {
-      return `服务 ${comment} 选了 OpenAI 形状客户端，但账号「${accOfSvc?.name || s.account}」没有 OpenAI 端点：` +
-        "引擎会在运行时报 400 无法接入。请给账号补 openai_url，或把客户端形状改为 auto / anthropic";
+      errs.push(
+        `服务「${comment}」选了 OpenAI 形状客户端，但账号「${accOfSvc?.name || s.account}」没有 OpenAI 端点：` +
+          "引擎会在运行时报 400 无法接入。请给账号补 openai_url，或把客户端形状改为 auto / anthropic"
+      );
     }
     if (s.max_tokens !== undefined && s.max_tokens !== null && s.max_tokens !== "") {
       const mt = Number(s.max_tokens);
-      if (!Number.isInteger(mt) || mt < 1) return `服务 ${comment} 的 max_tokens 无效`;
+      if (!Number.isInteger(mt) || mt < 1) errs.push(`服务「${comment}」的 max_tokens 无效`);
     }
   }
   for (const a of cfg.accounts || []) {
-    if (!String(a.name || "").trim()) return "账号名称不能为空";
+    if (!String(a.name || "").trim()) errs.push("账号名称不能为空");
     if (!String(a.openai_url || "").trim() && !String(a.anthropic_url || "").trim()) {
-      return `账号 ${a.name || a.id} 未配置任何端点（OpenAI / Anthropic 至少填一个）`;
+      errs.push(`账号「${a.name || a.id}」未配置任何端点（OpenAI / Anthropic 至少填一个）`);
     }
   }
   // 聚合（统一入口）按服务形状校验：它与普通服务共用端口、账号与名字空间
@@ -961,18 +1234,18 @@ function validateConfig(): string | null {
     // 与统计页/标签栏同口径（entryDisplayNameOf 已做空值回退）
     const comment = String(entry.comment).trim() || DEFAULT_ENTRY_NAME;
     if (seen.has(comment)) {
-      return `聚合的显示名「${comment}」与服务备注重名：聚合也占一个名字空间，请改名其一`;
+      errs.push(`聚合的显示名「${comment}」与服务备注重名：聚合也占一个名字空间，请改名其一`);
     }
     const port = Number(entry.listen_address);
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      return "聚合的监听端口无效（需为 1-65535 整数）";
+      errs.push("聚合的监听端口无效（需为 1-65535 整数）");
     }
     const host = String(entry.listen_host || "127.0.0.1").trim() || "127.0.0.1";
     const key = `${host}:${port}`;
     if (entry.enabled) {
       const owner = hostPort.get(key);
       if (owner) {
-        return `端口冲突：聚合与服务「${owner}」同时监听 ${key}（聚合启动时会失败），请修改其一的端口`;
+        errs.push(`端口冲突：聚合与服务「${owner}」同时监听 ${key}（聚合启动时会失败），请修改其一的端口`);
       }
       hostPort.set(key, comment);
     }
@@ -980,26 +1253,24 @@ function validateConfig(): string | null {
     for (const m of members) {
       const k = String(m || "").trim();
       if (!k) continue;
-      const hit = !!findAccountByRef(k);
-      if (!hit) {
-        return `聚合的参与账号「${k}」不存在（写账号 id 或显示名；留空 = 全部账号参与，会让聚合变空）`;
+      if (!findAccountByRef(k)) {
+        errs.push(`聚合的参与账号「${k}」不存在（写账号 id 或显示名；留空 = 全部账号参与，会让聚合变空）`);
       }
     }
     const models: any[] = Array.isArray(entry.models) ? entry.models : [];
     if (models.some((m: any) => !String(m ?? "").trim())) {
-      return "聚合的模型白名单里有空条目，请删除后再保存";
+      errs.push("聚合的模型白名单里有空条目，请删除后再保存");
     }
     const providers = entry.providers && typeof entry.providers === "object" ? entry.providers : {};
     for (const [name, target] of Object.entries(providers)) {
-      if (!String(name || "").trim()) return "聚合的重名指定里有空模型名，请删除后再保存";
+      if (!String(name || "").trim()) errs.push("聚合的重名指定里有空模型名，请删除后再保存");
       const t = String(target ?? "").trim();
-      const hit = !!findAccountByRef(t);
-      if (!t || !hit) {
-        return `聚合的重名指定「${name}」的提供方「${t || "（空）"}」不是已配置的账号（写账号 id 或显示名）`;
+      if (!t || !findAccountByRef(t)) {
+        errs.push(`聚合的重名指定「${name}」的提供方「${t || "（空）"}」不是已配置的账号（写账号 id 或显示名）`);
       }
     }
   }
-  return null;
+  return errs;
 }
 
 /** 聚合当前生效的"服务形状"（services[] 里显式声明的入口优先，否则由 entry 块派生）。 */
@@ -1215,17 +1486,41 @@ function restartOnlySignature(): string {
 }
 let restartOnlySnapshot = "";
 
-async function saveConfig() {
-  // 保存前先提交 comment draft 与 models_map 草稿；校验失败则阻止保存
+/**
+ * 保存配置。返回是否成功（「保存并重启」据此决定要不要继续重启）。
+ *
+ * 三个刻意的选择：
+ * 1. 校验失败时把所有问题一次性列出来（saveErrors → 配置页顶部），不是只报第一条；
+ * 2. saving 防重入：连点保存会并发写 config.json，第二次可能读到第一次的中间态；
+ * 3. 热重载失败必须显式报 error —— 「配置已写入」不等于「已生效」，说半句真话最坑人。
+ */
+async function saveConfig(): Promise<boolean> {
+  if (saving.value) return false;
+  saving.value = true;
+  try {
+    return await saveConfigInner();
+  } finally {
+    saving.value = false;
+  }
+}
+
+async function saveConfigInner(): Promise<boolean> {
+  // 保存前先提交 comment draft 与 models_map 草稿
   if (!commitComment() || !commitModelsMap()) {
+    saveErrors.value = [commentErr.value || "别名映射 models_map 格式有误，请检查后再保存"];
     showToast("表单校验未通过，请修正后再保存", "error");
-    return;
+    return false;
   }
-  const err = validateConfig();
-  if (err) {
-    showToast(err, "error");
-    return;
+  const errList = validateConfigList();
+  if (errList.length) {
+    saveErrors.value = errList;
+    showToast(
+      errList.length === 1 ? errList[0] : `配置有 ${errList.length} 处问题，见配置页顶部列表`,
+      "error"
+    );
+    return false;
   }
+  saveErrors.value = [];
   precheckPorts().then((busy) => {
     if (busy.length) {
       toastError("端口已被外部进程占用（启动会失败）", busy.join("、"));
@@ -1246,7 +1541,7 @@ async function saveConfig() {
     for (const n of removed) {
       await api.stopService(n).catch(() => {});
     }
-    //  热加载：优先触发热重载（原地生效，无需重启）；失败则回退"重启生效"提示
+    // 热加载：优先触发热重载（原地生效，无需重启）；失败则回退"重启生效"提示
     if (entryWasEnabled && entryWasRunning && !entryCfg.value.enabled) {
       // 配置里已关闭聚合：Rust 侧保存后会停掉进程，这里只做明确反馈
       showToast("聚合已关闭：入口进程已停止监听", "info");
@@ -1266,6 +1561,7 @@ async function saveConfig() {
           .join("、")}」是 Responses 原生透传，仅 Codex 这类 Responses 客户端可接入（Chat / Anthropic 客户端会 400）`
       : "";
     if (anyRunning.value) {
+      let reloadFailed = false;
       try {
         const res: any = await api.reloadEngine();
         const errs: string[] = res?.errors || [];
@@ -1281,16 +1577,23 @@ async function saveConfig() {
         } else {
           showToast("配置已写入 config.json，运行中的服务重启后生效" + shapeHint, "info");
         }
-        if (errs.length) toastError("部分服务热重载失败", errs.join("；"));
-      } catch {
-        showToast("配置已写入 config.json，运行中的服务重启后生效", "info");
+        if (errs.length) {
+          reloadFailed = true;
+          toastError("部分服务热重载失败", errs.join("；"));
+        }
+      } catch (e) {
+        reloadFailed = true;
+        toastError("热重载失败（配置已写入，重启服务后才生效）", e);
       }
+      if (reloadFailed) saveErrors.value = ["热重载失败：运行的代理仍在使用旧配置，请点「保存并重启」或手动重启服务"];
     } else {
       showToast("配置已保存" + shapeHint, "success");
     }
     snapCfg();
+    return true;
   } catch (e) {
     toastError("保存失败", e);
+    return false;
   }
 }
 
@@ -1407,19 +1710,48 @@ function onVisibilityChange() {
 
 // ----------  键盘流：Ctrl+K 打开服务列表快速跳转；Esc 关面板 ----------
 const listViewRef = ref<InstanceType<typeof ServiceListView> | null>(null);
+/** 焦点是否落在可编辑控件里（输入框/文本域/下拉/可编辑区域）。 */
+function isEditableTarget(t: EventTarget | null): boolean {
+  const el = t as HTMLElement | null;
+  if (!el || !el.tagName) return false;
+  const tag = el.tagName.toLowerCase();
+  if (tag === "input" || tag === "textarea" || tag === "select") return true;
+  return el.isContentEditable === true;
+}
+
 function onGlobalKeydown(e: KeyboardEvent) {
+  // 已被更内层控件处理过的按键（如搜索框里按 Esc 清空）不再接力，
+  // 否则「清空搜索」会顺带把整个面板收起来。
+  if (e.defaultPrevented) return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
     if (!useListView.value) toggleListView();
     nextTick(() => listViewRef.value?.focusList());
   } else if (e.key === "Escape") {
-    // Esc 分层：确认弹层 → 提示条 → 面板本身。顺序反了就会「在输入框里按 Esc，整个面板消失」。
+    // Esc 分层：更多菜单 → 弹层（帮助/导入导出/日志）→ 确认弹层 → 提示条 → 面板本身。
+    // 顺序反了就会「在输入框里按 Esc，整个面板消失」。
+    if (moreOpen.value) {
+      closeMore();
+      return;
+    }
+    if (helpOpen.value || ioOpen.value || logOpen.value) {
+      helpOpen.value = false;
+      ioOpen.value = false;
+      logOpen.value = false;
+      return;
+    }
     if (confirmBox.value) {
       confirmBox.value = null;
       return;
     }
     if (toastAction.value) {
       toastAction.value = null;
+      return;
+    }
+    // 最后一道闸：焦点还在输入类控件里时不隐藏窗口。
+    // 否则在「添加服务」表单里按 Esc 想取消输入，整个面板会直接消失。
+    if (isEditableTarget(e.target)) {
+      (e.target as HTMLElement).blur();
       return;
     }
     api.hidePanel().catch(() => {});
@@ -1448,6 +1780,7 @@ onMounted(async () => {
   }).catch(() => {});
   document.addEventListener("visibilitychange", onVisibilityChange);
   document.addEventListener("keydown", onGlobalKeydown);
+  document.addEventListener("pointerdown", onDocPointerDown, true);
   // 主题：跨窗口同步（Tauri event）+ 系统深浅跟随
   listen<string>("o2a-theme", (e) => {
     if (e.payload !== theme.value) {
@@ -1464,6 +1797,7 @@ onUnmounted(() => {
   unlistenPanel?.();
   document.removeEventListener("visibilitychange", onVisibilityChange);
   document.removeEventListener("keydown", onGlobalKeydown);
+  document.removeEventListener("pointerdown", onDocPointerDown, true);
   if (heartbeat) clearInterval(heartbeat);
 });
 </script>
