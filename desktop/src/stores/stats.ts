@@ -243,7 +243,9 @@ export const rangeSelectOptions = computed(() => {
     { value: "30d", label: "近 30 天" },
   ];
   if (!presetKey.value && range.value === "custom") {
-    opts.push({ value: "custom", label: `自定义 ${rangeLabel.value}` });
+    // 下拉收起时就 84px 宽，前面再挂「自定义」会把日期挤掉，直接显示日期；
+    // 选中态是否手选，看控件行的「重置」按钮即可
+    opts.push({ value: "custom", label: rangeLabel.value });
   }
   return opts;
 });

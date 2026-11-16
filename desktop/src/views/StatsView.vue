@@ -152,6 +152,7 @@
           <div class="chart-ctl">
             <span class="range-lbl">时间</span>
             <SelectBox
+              class="sb-range"
               :model-value="rangeSelectValue"
               :options="rangeSelectOptions"
               size="sm"
@@ -161,6 +162,8 @@
             <button class="cal-btn" :class="{ active: calOpen }" :title="calOpen ? '收起日历' : '自定义日期区间'" @click="calOpen = !calOpen">
               {{ calOpen ? '收起' : '日历' }}<span class="cal-caret">{{ calOpen ? '▲' : '▼' }}</span>
             </button>
+            <!-- 手选区间生效时给一个始终可见的撤回入口：日历收起后也能一键回到今日 -->
+            <button v-if="manualRange" class="cal-btn reset-btn" title="清除手选区间，回到今日" @click="resetRange()">重置</button>
             <span class="ctl-gap"></span>
             <SelectBox v-model="modelFilter" :options="filterOptions" size="sm" :title="'按模型过滤整页统计（' + rangeLabel + '）'" />
             <button class="icon-btn" :class="{ spinning: statsLoading }" title="刷新" @click="loadStats()"><Icon name="refresh" :size="11" /></button>
@@ -225,24 +228,18 @@
               <div class="main">
                 <span class="nm" :title="m.model">{{ m.model }}</span>
                 <span class="sub">
-                  {{ fmtNum(m.requests) }} 次<span class="sep">·</span>{{ fmtNum(m.input + m.read + m.write + m.output) }} tok
-                  <span class="sep">·</span>命中 {{ fmtPct(m.hitRate) }}
+                  {{ fmtNum(m.requests) }} 次<span class="sep">·</span>命中 {{ fmtPct(m.hitRate) }}
+                  <template v-if="showCost">
+                    <span class="sep">·</span><span class="est" :title="'费用是按 pricing.json 单价估算的，token 才是实际用量'">≈¥{{ fmtCost(m.cost) }}</span>
+                  </template>
                 </span>
               </div>
+              <!-- token 是实际用量，放右列做主角；费用只是估算，退到副行 -->
               <div class="end">
-                <b v-if="showCost">¥{{ fmtCost(m.cost) }}</b>
-                <span class="s">{{ pctOf(m.input + m.read + m.write + m.output, modelTokTotal) }}</span>
+                <b class="tok">{{ fmtNum(m.input + m.read + m.write + m.output) }}<span class="u">tok</span></b>
+                <span class="share">{{ pctOf(m.input + m.read + m.write + m.output, modelTokTotal) }}</span>
               </div>
             </div>
-          </div>
-          <!-- 合计行：总量单独收尾，不用把上面的行加起来才算得出整体 -->
-          <div class="ledger-total">
-            <span class="lbl">合计</span>
-            <span class="sum">
-              {{ fmtNum(modelTotals.requests) }} 次<span class="sep">·</span>{{ fmtNum(modelTotals.tokens) }} tok
-              <span class="sep">·</span>命中 {{ fmtPct(modelTotals.hitRate) }}
-            </span>
-            <b v-if="showCost">¥{{ fmtCost(modelTotals.cost) }}</b>
           </div>
         </section>
         <section v-else class="slab" style="--i: 3">
@@ -376,6 +373,7 @@ import {
   calOpen,
   chartResetKey,
   customRange,
+  presetKey,
   resetRange,
   liveRecords,
   loadStats,
@@ -559,19 +557,8 @@ const modelStats = computed(() => {
   const arr = stats.byModel || [];
   return (arr as any[]).filter((m: any) => !modelFilter.value || m.model === modelFilter.value);
 });
-// 按模型卡的合计（卡尾那一行）：次数/token/命中率/费用一把给全，
-// 汇总口径与上面各行的「副行 + 金额」一致
-const modelTotals = computed(() => {
-  let requests = 0, tokens = 0, cost = 0, read = 0, miss = 0;
-  for (const m of modelStats.value as any[]) {
-    requests += Number(m.requests || 0);
-    tokens += Number(m.input || 0) + Number(m.read || 0) + Number(m.write || 0) + Number(m.output || 0);
-    cost += Number(m.cost || 0);
-    read += Number(m.read || 0);
-    miss += Number(m.input || 0);
-  }
-  return { requests, tokens, cost, read, miss, hitRate: read + miss > 0 ? read / (read + miss) : 0 };
-});
+// 手选区间（不含近7天/近30天这类预设）：控件行据此露出「重置」
+const manualRange = computed(() => !!customRange.value && !presetKey.value);
 
 // 「全部」视图：按服务汇总（后端 byService）；「聚合」视图：聚合单位是账号
 // （后端 byAccount，名称已按 config.json 的 accounts 解析好）。
@@ -775,24 +762,27 @@ const liveSum = computed(() => {
 /* slab-h 右侧的操作组：文字按钮退成 mono 小字，和英文小标同一档 */
 .slab-h .m { display: inline-flex; align-items: center; gap: 6px; }
 .slab-h .icon-btn { width: 22px; height: 22px; min-width: 22px; }
-/* 按模型卡的合计行：账本收尾，上面一条发丝线，金额比行里的小金额高一档 */
-.ledger-total {
-  display: flex; align-items: baseline; gap: 6px;
-  margin-top: 2px; padding: 8px 0 2px;
-  border-top: 1px solid var(--line);
-  font-size: var(--fs-fine);
+/* 按模型行：token 是实际用量，右列放大加粗做主角；
+   费用只是按单价估算，压到副行的灰色小字里 */
+.model-stats-card .end { align-items: center; }
+.model-stats-card .end .tok {
+  font-size: var(--fs-title); font-weight: 700; color: var(--txt);
+  letter-spacing: -0.01em;
 }
-.ledger-total .lbl { font-family: var(--font-mono); color: var(--txt-3); letter-spacing: 0.04em; }
-.ledger-total .sum {
-  font-family: var(--font-mono); color: var(--txt-2);
-  font-variant-numeric: tabular-nums;
+.model-stats-card .end .tok .u {
+  margin-left: 2px; font-size: var(--fs-fine); font-weight: 600;
+  color: var(--txt-3); letter-spacing: 0;
 }
-.ledger-total .sep { margin: 0 4px; opacity: 0.5; }
-.ledger-total b {
-  margin-left: auto;
-  font-family: var(--font-mono); font-size: var(--fs-title); font-weight: 700;
-  color: var(--txt); font-variant-numeric: tabular-nums;
+/* 占比做成小徽标：跟端口徽章同一套（--acc-2 底 + --acc 字），一眼看见谁占大头 */
+.model-stats-card .end .share {
+  /* 定宽 + 居中：占比从 9.1% 到 100.0% 字数不同，不定宽的话上面 tok 的右边缘会歪 */
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 42px;
+  padding: 1px 4px; border-radius: var(--r-xs);
+  background: var(--acc-2); color: var(--acc);
+  font-size: var(--fs-fine); font-weight: 600;
 }
+.model-stats-card .sub .est { color: var(--txt-3); }
 .link-mono {
   font-family: var(--font-mono); font-size: var(--fs-fine);
   color: var(--txt-3); padding: 0; min-height: 18px;
@@ -804,8 +794,18 @@ const liveSum = computed(() => {
 .chart-ctl { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; margin-bottom: 2px; }
 .chart-ctl .range-lbl { flex: none; }
 .chart-ctl .sb { width: 84px; flex: none; }
+/* 区间框要放得下「11-09 ~ 11-11」这种自定义日期，模型框保持窄的 */
+.chart-ctl .sb.sb-range { width: 112px; }
 .chart-ctl .ctl-gap { flex: 1; }
+/* 日历收起时图表紧贴在控件行下面（只隔 2px），图例/切换那行看着像挂在选择框上；
+   展开时靠 .cal 的上内边距分隔，这里只补收起状态的留白 */
+.chart-ctl + .tc { margin-top: 12px; }
 .chart-ctl .icon-btn { width: 30px; height: 30px; min-width: 30px; flex: none; }
+
+/* 「重置」只在手选区间生效时出现：跟日历按钮同高同圆角，但更轻，
+   免得和「收起」的高亮状态抢视觉 */
+.chart-ctl .reset-btn { padding: 0 8px; color: var(--txt-3); }
+.chart-ctl .reset-btn:hover { color: var(--txt); }
 
 /* 首启引导：.band.info 已经是通用结构，这里只压一下动作区 */
 .guide .acts { flex-direction: column; align-items: stretch; gap: 4px; }
