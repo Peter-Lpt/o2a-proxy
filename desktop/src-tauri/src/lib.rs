@@ -162,7 +162,10 @@ fn shell_integrity_rid() -> Option<u32> {
 
 /// 面板默认逻辑尺寸（与 `WebviewWindowBuilder::inner_size(430.0, 740.0)` 保持一致）：
 /// 仅当 `outer_size()` 这种 getter 取不到时用作定位兜底。
+/// 只被 Windows 的托盘定位分支用到，其它平台加 cfg 免得报 dead_code。
+#[cfg(target_os = "windows")]
 const PANEL_W: i32 = 430;
+#[cfg(target_os = "windows")]
 const PANEL_H: i32 = 740;
 
 pub struct AppState {

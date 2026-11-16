@@ -96,7 +96,10 @@
 
 [data-theme="light"] {
   color-scheme: light;
-  --ink-0: #eef1f6;
+  /* 外壳白底，跟悬浮窗同一种底色。--ink-0 同时是外壳、动作栏、日志井的底色，
+     原来给它单独的灰（#eef1f6），结果两个窗口并排时像两套主题；
+     抬起的表面（--ink-1）本来就是纯白，靠 --line 描边区分，不靠底色差。 */
+  --ink-0: #ffffff;
   --ink-1: #ffffff;
   --ink-2: #f4f6fb;
   --ink-3: #e7ebf3;
@@ -652,18 +655,18 @@ main::-webkit-scrollbar-thumb { background: var(--scrollbar); border-radius: 3px
 
 /* ---------- 时间区间控件 ----------
    v2 把「标题 + 区间 + 模型过滤」压进 slab-h 右侧的一个操作组：
-   区间用最小号的下拉，日历是图标态，整行只占 26px。
+   区间用最小号的下拉，日历是图标态，整行高度 30px（与 .sb-sm 同高）。
    （.chart-head / .chart-left / .chart-reset 已随旧图表头废弃，控制行现在由
    TrendChart 的 .tc-head 与页面层 .cc/.cfoot 负责。） */
 .range-lbl { font-size: var(--fs-fine); color: var(--txt-3); flex: none; font-family: var(--font-mono); }
-/* 日历按钮与 SelectBox 并排，必须同表面色同边框（--ink-1 底 + --line 边），
-   否则一行里会同时出现「有底」和「透底」两种按钮。 */
+/* 日历按钮与 SelectBox 并排：表面色、边框、高度、圆角都得跟 .sb-sm .sb-btn 一致，
+   否则一行里会同时出现「有底/透底」「30px/26px」两种控件。 */
 .cal-btn {
   display: inline-flex; align-items: center; gap: 4px;
-  padding: 0 8px; min-height: 26px;
+  padding: 0 9px; min-height: 30px;
   font-size: var(--fs-label); color: var(--txt-2);
   background: var(--ink-1); border: 1px solid var(--line);
-  border-radius: var(--r-sm);
+  border-radius: 8px;
   transition: color var(--t-hover), border-color var(--t-hover), background var(--t-hover);
   white-space: nowrap;
 }
@@ -817,15 +820,29 @@ main::-webkit-scrollbar-thumb { background: var(--scrollbar); border-radius: 3px
 .lf-grid.lf-float .c-rd { width: 44px; } .lf-grid.lf-float .c-ms { width: 44px; }
 .lf-grid.lf-float .c-wr { width: 36px; } .lf-grid.lf-float .c-ou { width: 36px; }
 .lf-grid.lf-float .c-du { width: 40px; } .lf-grid.lf-float .c-h { width: 30px; }
-.lf-grid.lf-float td { padding: 3.5px 0; }
+/* 列间留 5px 空隙：数字列全是右对齐，空隙靠 padding-right 撑在「上一列内容」和
+   「下一列内容」之间；不撑的话「149/s」和「98%」会挤成一个词。最后一列不留。 */
+.lf-grid.lf-float td { padding: 3.5px 5px 3.5px 0; }
+.lf-grid.lf-float td.h { padding-right: 0; }
+.lf-grid.lf-float td.svc { padding-right: 8px; }
 /* 窄窗口（Tauri 下限 300×170）：只收列宽，8 列始终单行，不折行不裁字段。
-   固定列 46+36+36+26+26+30+22 = 222，窗口 300 − 边框 − 内边距后服务列仍有余量。 */
+   固定列 52+42+42+30+30+34+28 = 258，窗口 340 时服务列还剩 ~50，够放 aliyun / codex-ds。 */
 @media (max-width: 399px) {
-  .lf-grid.lf-float .c-t { width: 46px; }
-  .lf-grid.lf-float .c-rd { width: 36px; } .lf-grid.lf-float .c-ms { width: 36px; }
-  .lf-grid.lf-float .c-wr { width: 26px; } .lf-grid.lf-float .c-ou { width: 26px; }
-  .lf-grid.lf-float .c-du { width: 30px; } .lf-grid.lf-float .c-h { width: 22px; }
+  .lf-grid.lf-float .c-t { width: 52px; }
+  .lf-grid.lf-float .c-rd { width: 42px; } .lf-grid.lf-float .c-ms { width: 42px; }
+  .lf-grid.lf-float .c-wr { width: 30px; } .lf-grid.lf-float .c-ou { width: 30px; }
+  .lf-grid.lf-float .c-du { width: 34px; } .lf-grid.lf-float .c-h { width: 28px; }
   .lf-grid.lf-float td { font-size: var(--fs-fine); }
+}
+/* 最窄档（300~339，Tauri 下限 300）：服务名还得放得下 6 个字，只好把数字列收到极限、
+   空隙压到 3px；个别宽数字会往空隙里溢出 1~3px，肉眼看不出来，但不折行、不裁字。 */
+@media (max-width: 339px) {
+  .lf-grid.lf-float .c-t { width: 48px; }
+  .lf-grid.lf-float .c-rd { width: 38px; } .lf-grid.lf-float .c-ms { width: 36px; }
+  .lf-grid.lf-float .c-wr { width: 26px; } .lf-grid.lf-float .c-ou { width: 26px; }
+  .lf-grid.lf-float .c-du { width: 30px; } .lf-grid.lf-float .c-h { width: 24px; }
+  .lf-grid.lf-float td { padding-right: 3px; }
+  .lf-grid.lf-float td.svc { padding-right: 4px; }
 }
 
 /* ---------- 配置页 ----------

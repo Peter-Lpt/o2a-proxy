@@ -19,6 +19,14 @@ const localStamp = (d: Date) =>
   `${iso(d)}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 const today = iso(NOW);
 
+/** 浏览器 dev 态：URL 带 `?empty-today=1` 时模拟「今日无数据、历史有记录」。
+ *  真实库只在新的一天还没写入时才会出现这个状态，而它正是历史入口最容易断的场景，
+ *  加个开关让这类 UI 改动能在浏览器里直接复核。 */
+const EMPTY_TODAY =
+  typeof window !== "undefined" && new URLSearchParams(window.location.search).has("empty-today");
+/** 最近有数据的那天：当日无数据时往前挪两天（对应提示条里的「最近 X」）。 */
+const LAST_DATA_DAY = iso(new Date(NOW.getTime() - 2 * 86400000));
+
 /** 确定性伪随机：同一个 index 每次都得到同一个值，避免刷新后图形跳动。 */
 function rnd(seed: number): number {
   const x = Math.sin(seed * 12.9898) * 43758.5453;
@@ -244,8 +252,45 @@ const LIVE = Array.from({ length: 12 }, (_, i) => {
 
 const STATS_CACHE: Record<string, any> = {};
 
-function buildStats(range: string, model?: string) {
-  const key = `${range}|${model || ""}`;
+/** 自定义区间（日历手选/昨日/近7天）的按天序列：同一天数字恒定，切区间不会乱跳。 */
+function dayPoints(start: string, end: string) {
+  const s = new Date(`${start}T00:00:00`).getTime();
+  const e = new Date(`${end}T00:00:00`).getTime();
+  const days = Math.min(90, Math.max(1, Math.round((e - s) / 86400000) + 1));
+  const out: any[] = [];
+  for (let i = 0; i < days; i++) {
+    const d = new Date(s + i * 86400000);
+    const date = iso(d);
+    const seed = Math.round(d.getTime() / 86400000);
+    const empty = EMPTY_TODAY && date > LAST_DATA_DAY;
+    const requests = empty ? 0 : Math.round(60 + rnd(seed) * 320);
+    const input = requests * (700 + Math.round(rnd(seed + 1) * 1200));
+    const read = requests * (1900 + Math.round(rnd(seed + 2) * 4800));
+    const write = requests * Math.round(rnd(seed + 3) * 160);
+    const output = requests * (210 + Math.round(rnd(seed + 4) * 380));
+    const denom = read + input;
+    out.push({
+      requests,
+      errors: empty ? 0 : rnd(seed + 5) > 0.9 ? 1 : 0,
+      input,
+      read,
+      write,
+      output,
+      cost: Number(((input * 2 + read * 0.2 + output * 8) / 1e6).toFixed(4)),
+      avgDurationMs: Math.round(1800 + rnd(seed + 6) * 2600),
+      hitRate: denom > 0 ? read / denom : null,
+      coverage: denom + write > 0 ? read / (denom + write) : 0,
+      avgFirstTokenMs: Math.round(380 + rnd(seed + 7) * 520),
+      avgTokensPerSec: Math.round(40 + rnd(seed + 8) * 55),
+      label: `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`,
+      date,
+    });
+  }
+  return out;
+}
+
+function buildStats(range: string, model?: string, start?: string, end?: string) {
+  const key = `${range}|${model || ""}|${start || ""}|${end || ""}`;
   if (STATS_CACHE[key]) return STATS_CACHE[key];
   const dayMode = range === "week" || range === "month" || range === "lastweek" || range === "lastmonth";
   const n = dayMode ? (range === "month" ? 30 : 7) : 90;
@@ -279,7 +324,7 @@ function buildStats(range: string, model?: string) {
       iso(new Date(NOW.getTime() - i * 86400000))
     ).reverse(),
     hasOlderData: true,
-    lastDataDate: iso(new Date(NOW.getTime() - 86400000)),
+    lastDataDate: EMPTY_TODAY ? LAST_DATA_DAY : iso(new Date(NOW.getTime() - 86400000)),
     month: { ...monthAgg, days: 30 },
     range,
     model: model || "",
@@ -296,6 +341,28 @@ function buildStats(range: string, model?: string) {
     rangeAgg,
     prevAgg,
   };
+  if (EMPTY_TODAY) {
+    // 今日归零、本月保留（本月是跨天累计的数）：提示条 + 历史日历才是这一屏的主角
+    const zero = {
+      requests: 0, errors: 0, input: 0, read: 0, write: 0, output: 0, cost: 0,
+      hitRate: 0, coverage: 0, avgDurationMs: 0, avgFirstTokenMs: 0, avgTokensPerSec: 0,
+    };
+    out.today = { ...zero };
+    out.current = { ...zero };
+    out.rangeAgg = { ...zero };
+    out.series = series.map((x) => ({ ...x, ...zero, cost: 0, hitRate: null }));
+  }
+  // 自定义区间：后端按起止日期出数，rangeAgg 就是这段时间的汇总（整页 KPI 跟着走）
+  if (start && end) {
+    const days = dayPoints(start, end);
+    out.series = days;
+    out.seriesKind = "day";
+    out.rangeStart = start;
+    out.rangeEnd = end;
+    out.rangeAgg = sumSeries(days);
+    out.current = out.rangeAgg;
+    out.prevAgg = { ...out.rangeAgg };
+  }
   STATS_CACHE[key] = out;
   return out;
 }
@@ -308,13 +375,16 @@ function buildDaily(start: string, end: string) {
   for (let i = 0; i < days; i++) {
     const d = new Date(s.getTime() + i * 86400000);
     const r = rnd(i + 5);
-    const requests = Math.round(r * 380);
-    out.push({
-      date: iso(d),
-      requests,
-      tokens: requests * (1200 + Math.round(rnd(i + 13) * 6400)),
-      cost: Number((requests * (0.004 + rnd(i + 21) * 0.006)).toFixed(4)),
-    });
+    let requests = Math.round(r * 380);
+    let tokens = requests * (1200 + Math.round(rnd(i + 13) * 6400));
+    let cost = Number((requests * (0.004 + rnd(i + 21) * 0.006)).toFixed(4));
+    // 「今日无数据」场景：最近有数据那天之后的日子留空，热力图才对得上提示条
+    if (EMPTY_TODAY && iso(d) > LAST_DATA_DAY) {
+      requests = 0;
+      tokens = 0;
+      cost = 0;
+    }
+    out.push({ date: iso(d), requests, tokens, cost });
   }
   return { daily: out };
 }
@@ -409,7 +479,7 @@ const handlers: Record<string, Handler> = {
   toggle_service: () => null,
   start_entry: () => null,
   stop_entry: () => null,
-  get_stats: (a) => buildStats(String(a?.range || "today"), a?.model || ""),
+  get_stats: (a) => buildStats(String(a?.range || "today"), a?.model || "", a?.start, a?.end),
   get_daily: (a) => buildDaily(String(a?.start || today), String(a?.end || today)),
   get_live: () => ({ records: shiftLive(), updatedAt: localStamp(NOW) }),
   fetch_models: () => ({ ok: true, models: ["deepseek-v4.1-flash", "qwen3.8-flash", "glm-5.3-flash", "deepseek-v4-flash"] }),

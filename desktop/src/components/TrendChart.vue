@@ -115,6 +115,9 @@ const visible = ref<Record<string, boolean>>({
   read: true,
   output: true,
   hit: true,
+  // 「请求」模式的面积也走这条开关；漏了它会让 layerKeys() 返回空数组，
+  // buildNodes 就不生成 #tcg-requests 渐变，面积 fill 落到未解析的 url() → 整块变黑
+  requests: true,
 });
 
 const legendSeries = computed(() => {
@@ -635,8 +638,8 @@ function draw() {
         nd.dotG.appendChild(c);
       });
     }
-  } else {
-    // 请求模式：单层面积
+  } else if (visible.value.requests) {
+    // 请求模式：单层面积（关掉「请求」chip 时不画面积，只留命中率虚线）
     const top: [number, number][] = [];
     const bot: [number, number][] = [];
     idxs.forEach((i) => {

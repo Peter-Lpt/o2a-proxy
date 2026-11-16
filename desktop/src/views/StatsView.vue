@@ -129,16 +129,18 @@
           </template>
         </section>
 
-        <!-- 当前区间为空但存在历史数据：提示用户查看旧数据 -->
-        <div v-if="kpiMain.requests === 0 && stats.hasOlderData && !isHistoricalRange" class="hist-hint">
+        <!-- 当前区间为空但存在历史数据：提示条只是补充一句说明，
+             不能顶掉下面的图表板块——时间区间、日历、模型过滤是唯一的历史入口，
+             被顶掉时「查看历史」点了也没地方渲染日历。 -->
+        <div v-if="showHistHint" class="hist-hint">
           <Icon name="sparkles" :size="12" />
           <span>今日暂无数据，但历史共有 <b>{{ fmtNum(stats.availableDays?.length) }}</b> 天记录<template v-if="stats.lastDataDate">（最近 {{ stats.lastDataDate }}）</template>。</span>
-          <button class="btn sm" @click="calOpen = true">查看历史</button>
+          <button class="btn sm" @click="openHistory">{{ calOpen ? "收起" : "查看历史" }}</button>
         </div>
 
         <!-- 图表板块：标题在左，时间区间 / 模型过滤 / 刷新收进右侧一行；
              图例与指标切换仍由 TrendChart 自己管（它的 tc-head 已改成 .seg / .chip 语言）。 -->
-        <section v-else class="slab chart-slab" style="--i: 2">
+        <section v-if="!statsLoading || stats.updatedAt" ref="chartSlab" class="slab chart-slab" style="--i: 2">
           <!-- 标题行只放标题与口径；控件另起一行，窄窗下也不会把标题挤成两行 -->
           <div class="slab-h">
             <span class="t">
@@ -334,7 +336,7 @@
 <script setup lang="ts">
 //  统计页视图：从 PanelApp 零行为变更迁出。
 // 统计数据与轮询来自 stores/stats；服务运行态来自 stores/services。
-import { computed, ref } from "vue";
+import { computed, nextTick, ref } from "vue";
 import { api, fmtCost, fmtNum, fmtPct } from "../api";
 import { hitTier, todayLiveRecords } from "../format";
 import { cfg, selected } from "../stores/config";
@@ -428,6 +430,19 @@ function totalOf(o: any): number {
 const isHistoricalRange = computed(
   () => range.value === "custom" || ["yesterday", "week", "lastweek", "month", "lastmonth"].includes(range.value)
 );
+// 今日/当前区间为空但库里还有旧记录：提示条与图表区并列显示，不互相顶掉
+const showHistHint = computed(
+  () => kpiMain.value.requests === 0 && !!stats.hasOlderData && !isHistoricalRange.value
+);
+
+// 「查看历史」：展开日历并把它滚进视野（面板本身是滚动容器，日历在图区下方）
+const chartSlab = ref<HTMLElement | null>(null);
+async function openHistory() {
+  calOpen.value = !calOpen.value;
+  if (!calOpen.value) return;
+  await nextTick();
+  chartSlab.value?.scrollIntoView({ behavior: "smooth", block: "start" });
+}
 // 顶部 hero 主值：默认今日锚点；历史/自定义区间改用所选区间汇总（rangeAgg）。
 // 请求/错误/命中率/费用进 hero 卡 chips 与大数，token 分解见下方 hero。
 const kpiMain = computed(() => {
@@ -738,7 +753,7 @@ const liveSum = computed(() => {
 .chart-ctl .range-lbl { flex: none; }
 .chart-ctl .sb { width: 84px; flex: none; }
 .chart-ctl .ctl-gap { flex: 1; }
-.chart-ctl .icon-btn { width: 26px; height: 26px; min-width: 26px; flex: none; }
+.chart-ctl .icon-btn { width: 30px; height: 30px; min-width: 30px; flex: none; }
 
 /* 首启引导：.band.info 已经是通用结构，这里只压一下动作区 */
 .guide .acts { flex-direction: column; align-items: stretch; gap: 4px; }
