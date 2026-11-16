@@ -209,7 +209,7 @@ const ariaLabel = computed(
   align-items: center;
   gap: 4px;
   width: 100%;
-  font-size: 9.5px;
+  font-size: var(--fs-fine);
   line-height: 12px;
 }
 .ms-name {
@@ -219,13 +219,13 @@ const ariaLabel = computed(
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: var(--font-mono);
-  color: var(--text);
+  color: var(--txt);
 }
 .ms-pct {
   flex: none;
   font-family: var(--font-mono);
-  font-size: 9px;
-  color: var(--muted);
+  font-size: var(--fs-fine);
+  color: var(--txt-2);
   font-variant-numeric: tabular-nums;
 }
 .ms-ring-wrap {
@@ -238,7 +238,7 @@ const ariaLabel = computed(
   stroke-linecap: butt;
 }
 .ms-track {
-  stroke: var(--border-soft);
+  stroke: var(--line);
 }
 .ms-seg {
   transition: opacity 0.12s ease;
@@ -250,28 +250,28 @@ const ariaLabel = computed(
 /* 色板复用主题变量：深浅两套主题下对比度都够，不新增硬编码颜色 */
 .ms-seg.c0,
 .ms-dot.c0 {
-  stroke: var(--blue);
-  background: var(--blue);
+  stroke: var(--acc);
+  background: var(--acc);
 }
 .ms-seg.c1,
 .ms-dot.c1 {
-  stroke: var(--green);
-  background: var(--green);
+  stroke: var(--ok);
+  background: var(--ok);
 }
 .ms-seg.c2,
 .ms-dot.c2 {
-  stroke: var(--amber);
-  background: var(--amber);
+  stroke: var(--warn);
+  background: var(--warn);
 }
 .ms-seg.c3,
 .ms-dot.c3 {
-  stroke: var(--cyan);
-  background: var(--cyan);
+  stroke: var(--c-write);
+  background: var(--c-write);
 }
 .ms-seg.other,
 .ms-dot.other {
-  stroke: var(--muted-2);
-  background: var(--muted-2);
+  stroke: var(--txt-3);
+  background: var(--txt-3);
 }
 .ms-center {
   position: absolute;
@@ -285,14 +285,14 @@ const ariaLabel = computed(
 }
 .ms-center b {
   font-family: var(--font-mono);
-  font-size: 9.5px;
+  font-size: var(--fs-fine);
   font-weight: 700;
-  color: var(--text);
+  color: var(--txt);
   line-height: 1;
 }
 .ms-center span {
-  font-size: 7.5px;
-  color: var(--muted-2);
+  font-size: var(--fs-fine);
+  color: var(--txt-3);
   line-height: 1;
 }
 .ms-dot {
@@ -321,8 +321,8 @@ const ariaLabel = computed(
   flex-direction: column;
   gap: 3px;
   padding: 6px 8px 5px;
-  background: var(--bg3);
-  border: 1px solid var(--border);
+  background: var(--ink-2);
+  border: 1px solid var(--line-2);
   border-radius: 8px;
   box-shadow: var(--shadow);
 }
@@ -331,17 +331,17 @@ const ariaLabel = computed(
   display: flex;
   justify-content: space-between;
   gap: 10px;
-  font-size: 9px;
-  color: var(--muted-2);
+  font-size: var(--fs-fine);
+  color: var(--txt-3);
   font-family: var(--font-mono);
 }
 .ms-tip-head {
   padding-bottom: 3px;
-  border-bottom: 1px solid var(--border-soft);
+  border-bottom: 1px solid var(--line);
 }
 .ms-tip-foot {
   padding-top: 3px;
-  border-top: 1px solid var(--border-soft);
+  border-top: 1px solid var(--line);
 }
 .ms-tip-row {
   display: flex;
@@ -350,12 +350,12 @@ const ariaLabel = computed(
   padding: 1px 3px;
   margin: 0 -3px;
   border-radius: 4px;
-  font-size: 9.5px;
+  font-size: var(--fs-fine);
   line-height: 12px;
   transition: background 0.12s ease;
 }
 .ms-tip-row.on {
-  background: var(--blue-dim);
+  background: var(--acc-2);
 }
 .ms-tip-name {
   flex: 1;
@@ -365,12 +365,12 @@ const ariaLabel = computed(
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: var(--font-mono);
-  color: var(--text);
+  color: var(--txt);
 }
 .ms-tip-val {
   flex: none;
   font-family: var(--font-mono);
-  color: var(--text);
+  color: var(--txt);
   font-variant-numeric: tabular-nums;
 }
 .ms-tip-pct {
@@ -378,8 +378,8 @@ const ariaLabel = computed(
   min-width: 20px;
   text-align: right;
   font-family: var(--font-mono);
-  font-size: 9px;
-  color: var(--muted);
+  font-size: var(--fs-fine);
+  color: var(--txt-2);
   font-variant-numeric: tabular-nums;
 }
 </style>

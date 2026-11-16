@@ -12,12 +12,14 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import { emit as tauriEmit, listen as tauriListen } from "@tauri-apps/api/event";
+import { DEV_MOCK, mockCall, mockEmit, mockListen } from "./devmock";
 
 /** 命令调用：与 Tauri `invoke` 同形（command 名 + 可选参数字典）。 */
 export async function call<T = any>(
   command: string,
   args?: Record<string, unknown>
 ): Promise<T> {
+  if (DEV_MOCK) return mockCall<T>(command, args);
   return invoke<T>(command, args);
 }
 
@@ -26,10 +28,12 @@ export async function listen<T = any>(
   event: string,
   handler: (event: { event: string; payload: T }) => void
 ): Promise<() => void> {
+  if (DEV_MOCK) return mockListen();
   return tauriListen<T>(event, handler);
 }
 
 /** 前端 → 全部窗口的广播事件（主题切换等）。 */
 export async function emit(event: string, payload?: unknown): Promise<void> {
+  if (DEV_MOCK) return mockEmit();
   return tauriEmit(event, payload);
 }

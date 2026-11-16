@@ -29,6 +29,7 @@
               :class="cellCls(cell)"
               :style="cell.style"
               :title="cell.title"
+              :aria-label="cell.title"
               :disabled="cell.disabled"
               @click="pick(cell.date)"
             ></button>
@@ -71,7 +72,7 @@ const scopeHintTitle = computed(
   () => `${scopeHint.value}（与上方 KPI、图表同一份过滤后的记录）`
 );
 
-const BLUE = [79, 140, 255]; // --blue
+/* 热力色统一走 --acc：写死 rgb 会让浅色主题仍旧用深色盘的那支蓝 */
 const DOWS = ["一", "二", "三", "四", "五", "六", "日"];
 
 const daily = ref<Record<string, { requests: number; tokens: number; cost: number }>>({});
@@ -156,10 +157,10 @@ function heatStyle(
 ): string {
   const v = dim.value === "cost" ? info.cost : info.tokens;
   const max = dim.value === "cost" ? maxCost : maxTok;
-  if (v <= 0) return `background: rgba(${BLUE[0]},${BLUE[1]},${BLUE[2]},0.07)`;
+  if (v <= 0) return "background: color-mix(in srgb, var(--acc) 7%, transparent)";
   const t = max > 0 ? v / max : 0;
-  const a = 0.2 + t * 0.8;
-  return `background: rgba(${BLUE[0]},${BLUE[1]},${BLUE[2]},${a.toFixed(2)})`;
+  const pct = (20 + t * 80).toFixed(0);
+  return `background: color-mix(in srgb, var(--acc) ${pct}%, transparent)`;
 }
 
 // 选中样式：今天细描边，起点/终点粗描边，区间内格子内边框高亮
@@ -269,15 +270,14 @@ watch(
 </script>
 
 <style scoped>
+/* 日历不是卡片：它只是图表的一次临时展开，所以只用一条上方发丝线与内容分隔。 */
 .cal {
   display: flex;
   flex-direction: column;
   gap: 7px;
-  padding: 8px 10px 9px;
-  background: var(--bg2);
-  border: 1px solid var(--border-soft);
-  border-radius: 10px;
-  margin: 0 0 9px;
+  padding: 9px 0 4px;
+  margin: 0 0 8px;
+  border-top: 1px solid var(--line);
 }
 .cal-top {
   display: flex;
@@ -286,67 +286,69 @@ watch(
   gap: 5px;
 }
 .cal-nav {
-  width: 16px;
-  height: 16px;
-  font-size: 8px;
+  width: 17px;
+  height: 17px;
+  font-size: var(--fs-fine);
   line-height: 1;
-  color: var(--muted);
+  color: var(--txt-3);
   background: transparent;
-  border: 1px solid var(--border-soft);
-  border-radius: 4px;
-  transition: all 0.15s;
+  border: 1px solid transparent;
+  border-radius: var(--r-xs);
+  transition: color var(--t-hover) ease, border-color var(--t-hover) ease;
   padding: 0;
 }
 .cal-nav:hover {
-  border-color: var(--blue);
-  color: var(--text);
+  border-color: var(--line-2);
+  color: var(--txt);
 }
 .cal-title {
-  font-size: 10.5px;
+  font-size: var(--fs-label);
   font-weight: 600;
-  color: var(--text);
+  color: var(--txt);
   min-width: 62px;
   text-align: center;
 }
+/* 维度切换 = 互斥选择，用分段控件（与状态筛选、日志的文件选择同一套语言） */
 .cal-dim {
   display: inline-flex;
+  gap: 1px;
   margin-left: 4px;
-  border: 1px solid var(--border-soft);
-  border-radius: 6px;
-  overflow: hidden;
+  padding: 1px;
+  background: var(--ink-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
 }
 .cal-dim-btn {
   padding: 2px 7px;
-  font-size: 9.5px;
-  color: var(--muted);
+  font-size: var(--fs-fine);
+  color: var(--txt-3);
   background: transparent;
-  transition: all 0.15s;
-}
-.cal-dim-btn + .cal-dim-btn {
-  border-left: 1px solid var(--border-soft);
+  border-radius: var(--r-xs);
+  transition: color var(--t-hover) ease, background var(--t-hover) ease;
 }
 .cal-dim-btn:hover {
-  color: var(--text);
+  color: var(--txt);
 }
 .cal-dim-btn.active {
-  background: var(--blue-dim);
-  color: var(--blue);
+  background: var(--ink-0);
+  color: var(--txt);
   font-weight: 600;
+  box-shadow: var(--sh-soft);
 }
 .cal-legend {
   display: inline-flex;
   align-items: center;
   gap: 2px;
   margin-left: auto;
-  font-size: 8.5px;
-  color: var(--muted);
+  font-size: var(--fs-fine);
+  color: var(--txt-2);
 }
 .cal-legend .lg {
   display: inline-block;
   width: 7px;
   height: 7px;
   border-radius: 1.5px;
-  background: rgb(79, 140, 255);
+  background: var(--acc);
 }
 /* 左右布局：左侧操作列 + 右侧月历，无背景直接融入卡片 */
 .cal-body {
@@ -365,17 +367,16 @@ watch(
 }
 .cal-q {
   padding: 5px 0;
-  font-size: 10.5px;
-  color: var(--muted);
+  font-size: var(--fs-fine);
+  color: var(--txt-2);
   background: transparent;
-  border: 1px solid var(--border-soft);
-  border-radius: 6px;
-  transition: all 0.15s;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  transition: color var(--t-hover) ease, border-color var(--t-hover) ease;
 }
 .cal-q:hover {
-  border-color: var(--blue);
-  color: var(--text);
-  background: var(--blue-dim);
+  border-color: var(--line-2);
+  color: var(--txt);
 }
 .cal-right {
   flex: 1;
@@ -391,15 +392,15 @@ watch(
 }
 .cal-hint {
   margin-top: 3px;
-  font-size: 8.5px;
-  color: var(--muted-2);
+  font-size: var(--fs-fine);
+  color: var(--txt-3);
   text-align: center;
 }
 .cal-dow span {
   height: 12px;
   line-height: 12px;
-  font-size: 8.5px;
-  color: var(--muted-2);
+  font-size: var(--fs-fine);
+  color: var(--txt-3);
   text-align: center;
 }
 .cal-grid {
@@ -419,6 +420,13 @@ watch(
 .cal-cell:hover {
   filter: brightness(1.15);
 }
+/* 日历格子天生是 16×16（网格密度决定，放大就串行），所以显式给键盘焦点环，
+   至少保证「能看见焦点在哪」；点击目标问题在这里用 :focus-visible 兜底。 */
+.cal-cell:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+  filter: brightness(1.25);
+}
 .cal-blank {
   visibility: hidden;
 }
@@ -427,16 +435,16 @@ watch(
   visibility: hidden;
 }
 .cal-cell.cal-today {
-  outline: 1px solid var(--blue);
+  outline: 1px solid var(--acc);
   outline-offset: 0;
 }
 /* 选中区间：端点粗描边，区间内格子内边框高亮 */
 .cal-cell.cal-in-range {
-  box-shadow: inset 0 0 0 1.5px rgba(79, 140, 255, 0.9);
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--acc) 90%, transparent);
 }
 .cal-cell.cal-end {
-  outline: 2px solid var(--blue);
+  outline: 2px solid var(--acc);
   outline-offset: 0;
-  box-shadow: inset 0 0 0 1.5px rgba(79, 140, 255, 0.9);
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--acc) 90%, transparent);
 }
 </style>

@@ -1,147 +1,153 @@
 <template>
-        <!-- 首启引导：无服务 / 有服务无账号 -->
-        <div v-if="guide === 'services'" class="card guide-card">
-          <div class="guide-title">开始使用 o2a-proxy</div>
-          <div class="guide-steps">
-            <div class="guide-step"><b>1</b><span>添加服务（选择协议与监听端口）</span><button class="btn btn-sm" @click="$emit('add-service')">添加服务</button></div>
-            <div class="guide-step"><b>2</b><span>在「账号」页配置 API Key 与端点</span><button class="btn btn-sm" @click="$emit('go-accounts')">去配置账号</button></div>
-            <div class="guide-step"><b>3</b><span>在服务标签上点击 ▶ 启动代理，这里开始出现实时统计</span></div>
+        <!-- 首启引导：无服务 / 有服务无账号。
+             不再是一张蓝渐变卡片，而是一条 info band：只有一个动作，其余是说明。 -->
+        <div v-if="guide === 'services'" class="band info guide">
+          <Icon name="sparkles" :size="13" class="ic" />
+          <div class="body">
+            <b>开始使用 o2a-proxy</b>
+            <div class="u">
+              <div>添加服务：选择协议与监听端口</div>
+              <div>在「账号」页配置 API Key 与端点</div>
+              <div>在服务标签上点 ▶ 启动代理，这里开始出数</div>
+            </div>
+          </div>
+          <div class="acts">
+            <button class="btn sm" @click="$emit('add-service')">添加服务</button>
+            <button class="btn sm" @click="$emit('go-accounts')">去配置账号</button>
           </div>
         </div>
-        <div v-else-if="guide === 'accounts'" class="card guide-card">
-          <div class="guide-title">还差一个账号</div>
-          <div class="guide-steps">
-            <div class="guide-step"><b>1</b><span>账号 = API Key + OpenAI / Anthropic 端点</span><button class="btn btn-sm" @click="$emit('go-accounts')">去配置账号</button></div>
-            <div class="guide-step"><b>2</b><span>回到服务标签绑定该账号后即可启动</span></div>
+        <div v-else-if="guide === 'accounts'" class="band info guide">
+          <Icon name="sparkles" :size="13" class="ic" />
+          <div class="body">
+            <b>还差一个账号</b>
+            <div class="u">
+              <div>账号 = API Key + OpenAI / Anthropic 端点</div>
+              <div>回到服务标签绑定该账号后即可启动</div>
+            </div>
+          </div>
+          <div class="acts">
+            <button class="btn sm" @click="$emit('go-accounts')">去配置账号</button>
           </div>
         </div>
 
         <!--  骨架屏：首次统计加载未就绪时占位，避免 5s 轮询闪白 -->
-        <div v-if="statsLoading && !stats.updatedAt" class="card hero skel" aria-hidden="true">
-          <span class="skel-line"></span><b class="skel-bar"></b><span class="skel-line short"></span>
-          <span class="skel-bar wide"></span>
+        <div v-if="statsLoading && !stats.updatedAt" class="slab kpi-slab skel" aria-hidden="true">
+          <span class="skel-line"></span><b class="skel-bar"></b><span class="skel-bar wide"></span>
         </div>
-        <div v-if="statsLoading && !stats.updatedAt" class="card chart-box skel" aria-hidden="true">
+        <div v-if="statsLoading && !stats.updatedAt" class="slab chart-slab skel" aria-hidden="true">
           <span class="skel-bar wide"></span>
         </div>
 
-        <!-- 今日·Token 总览 hero 卡：总消耗大数 + 命中/未命中/缓存写/输出 四段堆叠条，
-             明细全部内联（原五张 KPI 的 hover 明细归零）。
-             历史/自定义区间时口径跟随所选区间（rangeAgg），标题同步 rangeLabel。 -->
-        <div v-if="!statsLoading || stats.updatedAt" class="card hero">
-          <div class="hero-head">
-            <span class="hero-title">{{ heroTitle }} · Token 总览</span>
-            <span class="hero-chips">
-              <span class="hero-chip" :title="`请求 ${fmtNum(kpiMain.requests)} 次（${heroTitle}）`">请求 <b>{{ fmtNum(kpiMain.requests) }}</b></span>
-              <span class="hero-chip" :title="`错误 ${fmtNum(kpiMain.errors)} 次（${heroTitle}）`">错误 <b :class="errCls(kpiMain.errors)">{{ fmtNum(kpiMain.errors) }}</b></span>
-              <span
-                v-if="showCost"
-                class="hero-chip"
-                title="费用按当前 pricing.json 重算（记录里的 cost 是写入当时的快照）"
-              >费用 <b class="cost">¥{{ fmtCost(kpiMain.cost) }}</b></span>
-            </span>
+        <!-- KPI 板块：左边一颗 30px 大数（总消耗），右边三格用竖线分开（请求 / 命中率 / 费用）。
+             旧版是三张并排卡片，各自还带标题和边框，一行里出现三次同样的框。 -->
+        <section v-if="!statsLoading || stats.updatedAt" class="slab kpi-slab" style="--i: 0">
+          <div class="slab-h">
+            <span class="t">{{ heroTitle }} · Token 总览</span>
+            <span class="m">覆盖率 {{ fmtPct(hero.coverage) }}</span>
           </div>
-          <div class="hero-main">
-            <div class="hero-total">
-              <b class="hero-num">{{ fmtNum(hero.total) }}</b>
-              <span class="hero-unit">tok</span>
-              <span class="hero-scope">总消耗 = 命中 + 未命中 + 缓存写 + 输出</span>
+          <div class="kpi">
+            <div class="kpi-main">
+              <div class="eyebrow">总消耗</div>
+              <b class="big">{{ fmtNum(hero.total) }}<span>tok</span></b>
             </div>
-            <div class="hero-hit">
-              <b class="hero-num" :class="hitClass(kpiMain.hitRate)">{{ fmtPct(kpiMain.hitRate) }}</b>
-              <span class="hero-scope">命中率（读 / 输入+读）</span>
+            <div class="kpi-side">
+              <div class="kv">
+                <span>请求</span>
+                <b :title="`${fmtNum(kpiMain.requests)} 次请求`">{{ fmtNum(kpiMain.requests) }}</b>
+              </div>
+              <div class="kv">
+                <span>命中率</span>
+                <b :class="hitClass(kpiMain.hitRate)" :title="'命中率 = 缓存读 /（缓存读 + 输入）'">{{ fmtPct(kpiMain.hitRate) }}</b>
+              </div>
+              <div v-if="showCost" class="kv">
+                <span>费用</span>
+                <b class="warn" :title="'费用按当前 pricing.json 重算'">¥{{ fmtCost(kpiMain.cost) }}</b>
+              </div>
             </div>
           </div>
-          <div class="tbar">
+          <!-- 四段占比条 + 图例：与趋势图、明细表同一套数据墨 -->
+          <div class="meter">
             <i
               v-for="s in hero.segs"
               :key="s.cls"
               v-show="s.share > 0"
-              class="tseg"
-              :class="s.cls"
+              :class="s.cls.replace('seg-', '')"
               :style="{ width: s.sharePct }"
               :title="`${s.label} ${fmtNum(s.v)}（${s.sharePct}）`"
             ></i>
           </div>
-          <div class="hero-legend">
-            <span v-for="s in hero.segs" :key="s.cls" class="hl">
-              <i class="dotc" :class="s.cls"></i>{{ s.label }}
-              <b>{{ fmtNum(s.v) }}</b>
-              <em>{{ s.sharePct }}{{ s.note ? " " + s.note : "" }}</em>
+          <div class="legend">
+            <div v-for="s in hero.segs" :key="s.cls" :title="s.note ? `${s.label} · ${s.note}` : s.label">
+              <span class="k"><i :class="s.cls.replace('seg-', '')"></i>{{ s.label }}</span>
+              <span class="v"><b>{{ fmtNum(s.v) }}</b><em>{{ s.sharePct }}</em></span>
+            </div>
+          </div>
+          <!-- 脚注：把原来独立的「性能条」压回这一行等宽小字里 -->
+          <div class="cfoot">
+            <span>
+              本小时 {{ fmtNum(totalOf(stats.current)) }}<b>·</b>本月 {{ fmtNum(totalOf(stats.month)) }}<b>·</b>覆盖率 {{ fmtPct(hero.coverage) }}
+            </span>
+            <span class="r">
+              {{ perf.duration ? fmtMs(perf.duration) : "—" }} 耗时<b>·</b>{{ perf.firstToken ? fmtMs(perf.firstToken) : "—" }} 首字<b>·</b>{{ perf.speed ? fmtSpeed(perf.speed) : "—" }}
             </span>
           </div>
-          <div class="hero-foot">
-            本小时 {{ fmtNum(totalOf(stats.current)) }} · 本月 {{ fmtNum(totalOf(stats.month)) }} ·
-            覆盖率 {{ fmtPct(hero.coverage) }}
-            <span class="hero-foot-note">覆盖率 = 读 /（读 + 输入 + 写）</span>
-          </div>
-        </div>
+        </section>
 
-        <!--  订阅制服务的额度卡（pricing=none 时费用卡隐藏，这里展示额度） -->
-        <div v-if="quotaVisible && isAllScope(selected)" class="quota-grid">
-          <div class="quota-head-row">
-            <button type="button" class="quota-grid-head" :class="{ open: quotaOpen }" @click="quotaOpen = !quotaOpen">
-              <span class="quota-grid-title">订阅额度</span>
-              <span class="quota-grid-sub">订阅制账号的用量 / 余量集中展示</span>
-              <Icon name="chevron-down" :size="12" class="quota-caret" />
-            </button>
-            <button type="button" class="icon-btn quota-refresh" :class="{ spinning: quotaRefreshing }" :disabled="quotaRefreshing" title="刷新订阅额度" @click="refreshQuota">
-              <Icon name="refresh" :size="12" />
-            </button>
+        <!--  订阅制服务的额度（pricing=none 时费用卡隐藏，这里展示额度） -->
+        <section v-if="quotaVisible && isAllScope(selected)" class="slab quota-slab" style="--i: 1">
+          <div class="slab-h">
+            <span class="t">订阅额度</span>
+            <span class="m">
+              <button type="button" class="link-mono" :class="{ open: quotaOpen }" @click="quotaOpen = !quotaOpen">{{ quotaOpen ? "收起" : "展开" }}</button>
+              <button type="button" class="icon-btn" :class="{ spinning: quotaRefreshing }" :disabled="quotaRefreshing" title="刷新订阅额度" @click="refreshQuota">
+                <Icon name="refresh" :size="11" />
+              </button>
+            </span>
           </div>
           <template v-if="quotaOpen">
-            <div v-if="quotaSnapshots.length" class="quota-grid-body">
+            <div v-if="quotaSnapshots.length" class="quota-grid">
               <div v-for="snap in quotaSnapshots" :key="snap.account || snap.accountName" class="quota-grid-item">
-                <div class="quota-account">{{ snap.accountName }}</div>
-                <QuotaCard :snapshot="snap" />
+                <QuotaCard :snapshot="snap" :name="snap.accountName" />
               </div>
             </div>
             <div v-else class="quota-empty">暂无额度数据</div>
           </template>
-        </div>
-        <div v-else-if="quotaVisible" class="quota-single-wrap">
-          <div class="quota-head-row">
-            <button type="button" class="quota-grid-head" :class="{ open: quotaOpen }" @click="quotaOpen = !quotaOpen">
-              <span class="quota-grid-title">订阅额度</span>
-              <span class="quota-grid-sub">当前账号用量</span>
-              <Icon name="chevron-down" :size="12" class="quota-caret" />
-            </button>
-            <button type="button" class="icon-btn quota-refresh" :class="{ spinning: quotaRefreshing }" :disabled="quotaRefreshing" title="刷新订阅额度" @click="refreshQuota">
-              <Icon name="refresh" :size="12" />
-            </button>
+        </section>
+        <section v-else-if="quotaVisible" class="slab quota-slab" style="--i: 1">
+          <div class="slab-h">
+            <span class="t">订阅额度</span>
+            <span class="m">
+              <button type="button" class="link-mono" :class="{ open: quotaOpen }" @click="quotaOpen = !quotaOpen">{{ quotaOpen ? "收起" : "展开" }}</button>
+              <button type="button" class="icon-btn" :class="{ spinning: quotaRefreshing }" :disabled="quotaRefreshing" title="刷新订阅额度" @click="refreshQuota">
+                <Icon name="refresh" :size="11" />
+              </button>
+            </span>
           </div>
           <template v-if="quotaOpen">
             <QuotaCard v-if="quotaSnapshot" :snapshot="quotaSnapshot" />
             <div v-else class="quota-empty">订阅额度不可用</div>
           </template>
-        </div>
-
-        <!-- 性能条：耗时 / 首字 / 速度（近一段时间） -->
-        <div class="perf-row">
-          <div class="perf-chip" :title="'平均单次耗时（含流式总时长）'">
-            <span class="perf-l">耗时</span>
-            <b class="perf-v">{{ fmtMs(perf.duration) || "—" }}</b>
-          </div>
-          <div class="perf-chip" :title="'平均首 token 延迟（流式请求）'">
-            <span class="perf-l">首字</span>
-            <b class="perf-v">{{ fmtMs(perf.firstToken) || "—" }}</b>
-          </div>
-          <div class="perf-chip" :title="'平均输出 token 速度'">
-            <span class="perf-l">速度</span>
-            <b class="perf-v">{{ perf.speed ? fmtSpeed(perf.speed) : "—" }}</b>
-          </div>
-          <span class="perf-note">{{ isHistoricalRange ? "区间" : "当前" }} · {{ fmtNum(perf.samples) }} 次</span>
-        </div>
+        </section>
 
         <!-- 当前区间为空但存在历史数据：提示用户查看旧数据 -->
         <div v-if="kpiMain.requests === 0 && stats.hasOlderData && !isHistoricalRange" class="hist-hint">
           <Icon name="sparkles" :size="12" />
           <span>今日暂无数据，但历史共有 <b>{{ fmtNum(stats.availableDays?.length) }}</b> 天记录<template v-if="stats.lastDataDate">（最近 {{ stats.lastDataDate }}）</template>。</span>
-          <button class="btn btn-sm" @click="calOpen = true">查看历史</button>
+          <button class="btn sm" @click="calOpen = true">查看历史</button>
         </div>
 
-        <div class="chart-head">
-          <div class="chart-left">
+        <!-- 图表板块：标题在左，时间区间 / 模型过滤 / 刷新收进右侧一行；
+             图例与指标切换仍由 TrendChart 自己管（它的 tc-head 已改成 .seg / .chip 语言）。 -->
+        <section v-else class="slab chart-slab" style="--i: 2">
+          <!-- 标题行只放标题与口径；控件另起一行，窄窗下也不会把标题挤成两行 -->
+          <div class="slab-h">
+            <span class="t">
+              Token 消耗与命中率
+              <span v-if="deltaText" class="chart-delta" :class="deltaCls">{{ deltaText }}</span>
+            </span>
+            <span class="m">TOKEN · {{ kindLabel }}</span>
+          </div>
+          <div class="chart-ctl">
             <span class="range-lbl">时间</span>
             <SelectBox
               :model-value="rangeSelectValue"
@@ -153,141 +159,153 @@
             <button class="cal-btn" :class="{ active: calOpen }" :title="calOpen ? '收起日历' : '自定义日期区间'" @click="calOpen = !calOpen">
               {{ calOpen ? '收起' : '日历' }}<span class="cal-caret">{{ calOpen ? '▲' : '▼' }}</span>
             </button>
-            <button v-if="range !== 'today'" class="cal-btn" title="重置为今日" @click="setRange('today')">
-              <Icon name="refresh" :size="10" />重置
-            </button>
-          </div>
-          <div class="chart-head-right">
+            <span class="ctl-gap"></span>
             <SelectBox v-model="modelFilter" :options="filterOptions" size="sm" :title="'按模型过滤整页统计（' + rangeLabel + '）'" />
-            <button class="icon-btn" :class="{ spinning: statsLoading }" title="刷新" @click="loadStats()"><Icon name="refresh" :size="12" /></button>
+            <button class="icon-btn" :class="{ spinning: statsLoading }" title="刷新" @click="loadStats()"><Icon name="refresh" :size="11" /></button>
+          </div>
+          <CalendarHeat v-if="calOpen" :service="statsService" :show-cost="showCost" :model="modelFilter" @select="onCalSelect" @quick="onCalQuick">
+            <template #aside="{ dim }">
+              <ModelShare :models="stats.byModel || []" :dim="dim" />
+            </template>
+          </CalendarHeat>
+          <TrendChart
+            :labels="chartLabels"
+            :input="chartInput"
+            :read="chartRead"
+            :output="chartOutput"
+            :requests="chartRequests"
+            :hit-rate="chartHit"
+            :theme="theme"
+            :reset-key="chartResetKey"
+            :pending="chartPending"
+            :height="188"
+          />
+          <div class="cfoot">
+            <span>命中率 = 缓存读 /（缓存读 + 输入）<b>·</b>滚轮缩放 · 双击复位</span>
+            <span class="r">{{ stats.updatedAt ? "更新于 " + stats.updatedAt.replace('T', ' ').slice(11, 19) : "—" }}</span>
+          </div>
+        </section>
+
+        <!-- 取数失败：错误态（带重试），与「暂无数据」空态严格区分 -->
+        <div v-if="statsError" class="band err" role="alert">
+          <Icon name="alert" :size="13" class="ic" />
+          <div class="body">
+            <b>统计读取失败</b>
+            <div class="u"><div>{{ statsError }}</div></div>
+          </div>
+          <div class="acts">
+            <button type="button" class="btn sm" :disabled="statsLoading" @click="loadStats()">
+              <Icon name="refresh" :size="11" :class="{ spinning: statsLoading }" />{{ statsLoading ? "重试中…" : "重试" }}
+            </button>
+            <button type="button" class="btn sm" @click="openConfigFile()">打开 config.json</button>
           </div>
         </div>
-        <CalendarHeat v-if="calOpen" :service="statsService" :show-cost="showCost" :model="modelFilter" @select="onCalSelect" @quick="onCalQuick">
-          <!-- 右侧留白：模型消耗占比环形图（口径跟随日历「请求 / 费用」维度） -->
-          <template #aside="{ dim }">
-            <ModelShare :models="stats.byModel || []" :dim="dim" />
-          </template>
-        </CalendarHeat>
 
-        <div v-if="statsError" class="stats-err"><Icon name="alert" :size="12" />{{ statsError }}</div>
-
-        <div class="card chart-box">
-          <div class="chart-title">
-            <span>缓存命中率 & Token 消耗（{{ chartTitle }}）</span>
-            <span v-if="deltaText" class="chart-delta" :class="deltaCls">{{ deltaText }}</span>
-            <button class="chart-reset" title="复位缩放与平移" @click="chartResetKey++"><Icon name="refresh" :size="10" /> 复位</button>
+        <!-- 按模型：账本行（竖脊 + 名称/副行 + 右对齐金额） -->
+        <section v-if="modelStats.length" class="slab model-stats-card" style="--i: 3">
+          <div class="slab-h">
+            <span class="t">{{ rangeLabel }}按模型</span>
+            <span v-if="showCost" class="m" :title="'费用按当前 pricing.json 逐条重算；记录里的 cost 是写入当时的快照'">总费用 ¥{{ fmtCost(modelStats.reduce((a, m) => a + (m.cost || 0), 0)) }}</span>
           </div>
-          <LineChart :labels="chartLabels" :input="chartInput" :read="chartRead" :output="chartOutput" :hit-rate="chartHit" :theme="theme" :reset-key="chartResetKey" />
-          <div class="chart-note">命中率 = 缓存读 /（缓存读 + 输入）· 滚轮缩放 · 拖拽平移 · 双击复位</div>
-          <div class="updated">{{ stats.updatedAt ? "更新于 " + stats.updatedAt.replace('T', ' ').slice(0, 19) : "—" }}</div>
-        </div>
-
-        <div v-if="modelStats.length" class="card model-stats-card">
-          <div class="fc-h">
-            <span>{{ rangeLabel }}按模型</span>
-            <span
-              v-if="showCost"
-              class="model-stats-total"
-              :title="'费用按当前 pricing.json 逐条重算；记录里的 cost 是写入当时的快照，' +
-                '价目表（含分时/阶梯/额度规则）更新后历史数字会随之变化'"
-            >总费用 ¥{{ fmtCost(modelStats.reduce((a, m) => a + (m.cost || 0), 0)) }}</span>
-          </div>
-          <div class="model-stats-list">
-            <div v-for="m in modelStats" :key="m.model" class="ms-item">
-              <div class="ms-row">
-                <span class="m" :title="m.model">{{ m.model }}</span>
-                <span class="n" :title="`${fmtNum(m.requests)} 次请求`">{{ fmtNum(m.requests) }} 次</span>
-                <span class="n" :title="`总消耗 ${fmtNum(m.input + m.read + m.write + m.output)} tok（未命中+命中+缓存写+输出）`">{{ fmtNum(m.input + m.read + m.write + m.output) }} tok</span>
-                <span v-if="showCost" class="c" :title="`费用 ¥${fmtCost(m.cost)}`">¥{{ fmtCost(m.cost) }}</span>
+          <div class="ledger">
+            <div v-for="m in modelStats" :key="m.model" class="row">
+              <div class="gut"></div>
+              <div class="main">
+                <span class="nm" :title="m.model">{{ m.model }}</span>
+                <span class="sub">
+                  {{ fmtNum(m.requests) }} 次<span class="sep">·</span>{{ fmtNum(m.input + m.read + m.write + m.output) }} tok
+                  <span class="sep">·</span>命中 {{ fmtPct(m.hitRate) }}
+                </span>
               </div>
-              <div class="ms-sub">
-                <span class="seg-txt read">读{{ fmtNum(m.read) }}</span>
-                <span class="seg-txt miss">未中{{ fmtNum(m.input) }}</span>
-                <span v-if="m.write > 0" class="seg-txt write">写{{ fmtNum(m.write) }}</span>
-                <span class="seg-txt out">出{{ fmtNum(m.output) }}</span>
-                <span class="seg-note">命中 {{ fmtPct(m.hitRate) }}</span>
+              <div class="end">
+                <b v-if="showCost">¥{{ fmtCost(m.cost) }}</b>
+                <span class="s">{{ pctOf(m.input + m.read + m.write + m.output, modelTokTotal) }}</span>
               </div>
             </div>
           </div>
-        </div>
-        <div v-else class="card">
+        </section>
+        <section v-else class="slab" style="--i: 3">
           <div class="empty-tip">还没有按模型数据，服务跑起来后这里展示各模型用量。</div>
-        </div>
+        </section>
 
-        <div v-if="isAllScope(selected) && breakdownRows.length" class="card svc-stats-card">
-          <div class="fc-h">
-            <span>{{ rangeLabel }}{{ accountMode ? "按账号" : "按服务" }}</span>
-            <span
-              class="model-stats-total"
-              :title="accountMode
-                ? '按参与账号合计（每个账号一行，记录只计一次）'
-                : '按服务合计（每条记录只计一次）：入口流量是「聚合」那一行，与直连服务行平级，各行相加即总量'"
-            >共 {{ fmtNum(breakdownTotal) }} 次</span>
+        <!-- 按服务 / 按账号：同一套账本行 -->
+        <section v-if="isAllScope(selected) && breakdownRows.length" class="slab svc-stats-card" style="--i: 4">
+          <div class="slab-h">
+            <span class="t">{{ rangeLabel }}{{ accountMode ? "按账号" : "按服务" }}</span>
+            <span class="m" :title="accountMode ? '按参与账号合计（每个账号一行，记录只计一次）' : '按服务合计（每条记录只计一次）'">共 {{ fmtNum(breakdownTotal) }} 次</span>
           </div>
-          <div class="model-stats-list">
+          <div class="ledger">
             <!-- 聚合视图：聚合单位是账号，同一入口下的账号各一行 -->
             <template v-if="accountMode">
-              <div v-for="a in accountStats" :key="a.account" class="ms-item">
-                <div class="ms-row">
-                  <span class="m svc" :title="a.accountName">{{ a.accountName }}</span>
-                  <span class="n" :title="`${fmtNum(a.requests)} 次请求`">{{ fmtNum(a.requests) }} 次</span>
-                  <span class="n" :title="`错误 ${fmtNum(a.errors)} 次`">{{ fmtNum(a.errors) }} 错</span>
-                  <span class="n" :title="`总消耗 ${fmtNum(a.input + a.read + a.write + a.output)} tok（未命中+命中+缓存写+输出）`">{{ fmtNum(a.input + a.read + a.write + a.output) }} tok</span>
-                  <span v-if="showCost" class="c" :title="`费用 ¥${fmtCost(a.cost)}`">¥{{ fmtCost(a.cost) }}</span>
+              <div v-for="a in accountStats" :key="a.account" class="row">
+                <div class="gut"></div>
+                <div class="main">
+                  <span class="nm" :title="a.accountName">{{ a.accountName }}</span>
+                  <span class="sub">
+                    {{ fmtNum(a.requests) }} 次
+                    <template v-if="a.errors > 0"><span class="sep">·</span><span class="seg-txt err">{{ fmtNum(a.errors) }} 错</span></template>
+                    <span class="sep">·</span>{{ fmtNum(a.input + a.read + a.write + a.output) }} tok
+                    <span class="sep">·</span>命中 {{ fmtPct(a.hitRate) }}
+                    <template v-if="a.avgDurationMs"><span class="sep">·</span>{{ fmtMs(a.avgDurationMs) }}</template>
+                  </span>
                 </div>
-                <div class="ms-sub">
-                  <span class="seg-txt read">读{{ fmtNum(a.read) }}</span>
-                  <span class="seg-txt miss">未中{{ fmtNum(a.input) }}</span>
-                  <span v-if="a.write > 0" class="seg-txt write">写{{ fmtNum(a.write) }}</span>
-                  <span class="seg-txt out">出{{ fmtNum(a.output) }}</span>
-                  <span class="seg-note">命中 {{ fmtPct(a.hitRate) }}</span>
-                  <span v-if="a.avgDurationMs" class="seg-note" :title="`平均耗时 ${fmtMs(a.avgDurationMs)}`">· {{ fmtMs(a.avgDurationMs) }}</span>
+                <div class="end">
+                  <b v-if="showCost">¥{{ fmtCost(a.cost) }}</b>
+                  <span class="s">{{ pctOf(a.input + a.read + a.write + a.output, breakdownTokTotal) }}</span>
                 </div>
               </div>
             </template>
             <template v-else>
               <!-- 按服务：入口（聚合）与直连服务同为普通行，不再有父子/子集标注 -->
-              <div v-for="s in serviceRows" :key="s.service" class="ms-item">
-                <div class="ms-row">
-                  <!-- 行首归因三态：当前配置/运行态里的服务 → 显示监听端口；
-                       参与账号（引擎合成的账号直达转发，记录挂在账号显示名下）→ 「账号直达」；
-                       两者都不是 → 已从配置移除的历史服务名，不能再显示成「账号直达」，
-                       否则用户会去找一个并不存在的入口转发 -->
-                  <span class="m svc" :title="s.attr.tip">{{ s.service }}<template v-if="s.attr.kind === 'service'"><span class="svc-port" title="监听端口">:{{ s.attr.port }}</span></template><span v-else-if="s.attr.kind === 'account'" class="svc-port" title="账号直达：没有独立监听端口，经聚合入口直转">·账号直达</span><span v-else class="svc-port" title="该服务已从配置中移除，历史记录保留原名（当前没有同名服务或账号）">·历史（已不在配置中）</span></span>
-                  <span class="n" :title="`${fmtNum(s.requests)} 次请求`">{{ fmtNum(s.requests) }} 次</span>
-                  <span class="n" :title="`错误 ${fmtNum(s.errors)} 次`">{{ fmtNum(s.errors) }} 错</span>
-                  <span class="n" :title="`总消耗 ${fmtNum(s.input + s.read + s.write + s.output)} tok（未命中+命中+缓存写+输出）`">{{ fmtNum(s.input + s.read + s.write + s.output) }} tok</span>
-                  <span v-if="showCost" class="c" :title="`费用 ¥${fmtCost(s.cost)}`">¥{{ fmtCost(s.cost) }}</span>
+              <div v-for="s in serviceRows" :key="s.service" class="row">
+                <!-- 竖脊上的点只表达一件事：这一行现在是否在跑 -->
+                <div class="gut"><span class="dot" :class="rowDot(s)"></span></div>
+                <div class="main">
+                  <span class="nm" :title="s.attr.tip">
+                    {{ s.service }}
+                    <span v-if="s.attr.kind === 'service'" class="port" title="监听端口">:{{ s.attr.port }}</span>
+                    <span v-else-if="s.attr.kind === 'account'" class="tag" title="账号直达：没有独立监听端口，经聚合入口直转">直达</span>
+                    <span v-else class="tag" title="该服务已从配置中移除，历史记录保留原名">历史</span>
+                  </span>
+                  <span class="sub">
+                    {{ fmtNum(s.requests) }} 次
+                    <template v-if="s.errors > 0"><span class="sep">·</span><span class="seg-txt err">{{ fmtNum(s.errors) }} 错</span></template>
+                    <span class="sep">·</span>{{ fmtNum(s.input + s.read + s.write + s.output) }} tok
+                    <span class="sep">·</span>命中 {{ fmtPct(s.hitRate) }}
+                    <template v-if="s.avgDurationMs"><span class="sep">·</span>{{ fmtMs(s.avgDurationMs) }}</template>
+                  </span>
                 </div>
-                <div class="ms-sub">
-                  <span class="seg-txt read">读{{ fmtNum(s.read) }}</span>
-                  <span class="seg-txt miss">未中{{ fmtNum(s.input) }}</span>
-                  <span v-if="s.write > 0" class="seg-txt write">写{{ fmtNum(s.write) }}</span>
-                  <span class="seg-txt out">出{{ fmtNum(s.output) }}</span>
-                  <span class="seg-note">命中 {{ fmtPct(s.hitRate) }}</span>
-                  <span v-if="s.avgDurationMs" class="seg-note" :title="`平均耗时 ${fmtMs(s.avgDurationMs)}`">· {{ fmtMs(s.avgDurationMs) }}</span>
+                <div class="end">
+                  <b v-if="showCost">¥{{ fmtCost(s.cost) }}</b>
+                  <span class="s">{{ pctOf(s.input + s.read + s.write + s.output, breakdownTokTotal) }}</span>
                 </div>
               </div>
             </template>
           </div>
-        </div>
+        </section>
 
-        <!-- 有当天记录就显示（停机后历史仍可看）；在跑但还没请求时显示占位，
-             不依赖 status.services 里那条聚合伪服务行（旧后端可能没有） -->
-        <div v-if="liveFeed.length || anyRunning || entryRunning" class="card live-card">
-          <div class="live-head">
-            <span class="live-title"><span class="live-dot"></span>实时调用</span>
-            <span>{{ liveSum }}</span>
+        <!-- 实时调用：标题行带绿点，正文是无表头定宽表 -->
+        <section v-if="liveFeed.length || anyRunning || entryRunning" class="slab live-card" style="--i: 5">
+          <div class="slab-h">
+            <span class="t"><span class="live-dot"></span>实时调用</span>
+            <span class="m">{{ liveSum }}</span>
           </div>
           <ActivityBars :records="livePool" :height="26" show-axis show-legend />
           <div class="live-feed">
-            <!-- 无表头 9 列定宽表：行内彩色单字标签自解释，列列对齐可竖向扫读；
-                 总/首字 收进整行 title。错误行合并 token 四列内联显示原因（不悬停也可读），
-                 耗时保留（长耗时=超时线索），速度列留白 -->
+            <!-- 无表头 9 列定宽表：行内不再带「读/未/写/出」前缀字，
+                 列义由 sr-only 表头 + 列色表达，宽度省下来给数字本身。
+                 错误行合并 token 四列内联显示原因（不悬停也可读）。 -->
             <table class="lf-grid">
               <colgroup>
                 <col class="c-t" /><col class="c-s" /><col class="c-rd" /><col class="c-ms" /><col class="c-wr" /><col class="c-ou" /><col class="c-du" /><col class="c-sp" /><col class="c-h" />
               </colgroup>
+              <thead class="sr-only">
+                <tr>
+                  <th scope="col">时间</th><th scope="col">服务</th><th scope="col">缓存读</th>
+                  <th scope="col">未命中输入</th><th scope="col">缓存写入</th><th scope="col">输出</th>
+                  <th scope="col">耗时</th><th scope="col">速度</th><th scope="col">命中率</th>
+                </tr>
+              </thead>
               <tr v-for="r in liveFeed" :key="r.key" :class="{ err: r.isErr }" :title="r.isErr ? r.err : `总 ${fmtNum(r.total)} tok · 命中率 ${r.hitPctFull} · 首字 ${fmtMs(r.firstToken)}`">
                 <td class="t">{{ r.time }}</td>
                 <td class="svc">{{ r.label }}</td>
@@ -298,10 +316,10 @@
                   <td class="h hb">✗</td>
                 </template>
                 <template v-else>
-                  <td class="rd">读{{ fmtNum(r.cacheRead) }}</td>
-                  <td class="ms">未{{ fmtNum(r.miss) }}</td>
-                  <td class="wr">{{ r.cacheWrite > 0 ? "写" + fmtNum(r.cacheWrite) : "" }}</td>
-                  <td class="ou">出{{ fmtNum(r.output) }}</td>
+                  <td class="rd">{{ fmtNum(r.cacheRead) }}</td>
+                  <td class="ms">{{ fmtNum(r.miss) }}</td>
+                  <td class="wr">{{ r.cacheWrite > 0 ? fmtNum(r.cacheWrite) : "" }}</td>
+                  <td class="ou">{{ fmtNum(r.output) }}</td>
                   <td class="du">{{ r.duration > 0 ? fmtMs(r.duration) : "—" }}</td>
                   <td class="sp">{{ r.speed > 0 ? fmtSpeed(r.speed) : "—" }}</td>
                   <td class="h" :class="r.hitCls">{{ r.hitPct + "%" }}</td>
@@ -309,7 +327,7 @@
               </tr>
             </table>
           </div>
-        </div>
+        </section>
 
 </template>
 
@@ -317,7 +335,7 @@
 //  统计页视图：从 PanelApp 零行为变更迁出。
 // 统计数据与轮询来自 stores/stats；服务运行态来自 stores/services。
 import { computed, ref } from "vue";
-import { fmtCost, fmtNum, fmtPct } from "../api";
+import { api, fmtCost, fmtNum, fmtPct } from "../api";
 import { hitTier, todayLiveRecords } from "../format";
 import { cfg, selected } from "../stores/config";
 import {
@@ -325,6 +343,7 @@ import {
   entryDisplayName,
   entryPortLive,
   entryRunning,
+  runningMap,
   serviceList,
 } from "../stores/services";
 import {
@@ -347,7 +366,6 @@ import {
   rangeLabel,
   rangeSelectOptions,
   rangeSelectValue,
-  setRange,
   showCost,
   stats,
   statsError,
@@ -359,7 +377,7 @@ import {
 } from "../stores/stats";
 import CalendarHeat from "../components/CalendarHeat.vue";
 import Icon from "../components/Icon.vue";
-import LineChart from "../components/LineChart.vue";
+import TrendChart from "../components/TrendChart.vue";
 import ModelShare from "../components/ModelShare.vue";
 import QuotaCard from "../components/QuotaCard.vue";
 import SelectBox from "../components/SelectBox.vue";
@@ -367,6 +385,15 @@ import ActivityBars from "../components/ActivityBars.vue";
 
 const quotaOpen = ref(true);
 const quotaRefreshing = ref(false);
+
+/** 统计读取失败时给一条自救路径：直接打开 config.json 改 cache_stats_enabled。 */
+async function openConfigFile() {
+  try {
+    await api.openConfigFile();
+  } catch {
+    /* 浏览器 dev 态无 Tauri 时不弹错 */
+  }
+}
 
 async function refreshQuota() {
   if (quotaRefreshing.value) return;
@@ -480,11 +507,6 @@ function hitClass(r: number): string {
   return hitTier(r, false);
 }
 
-function errCls(n: number | undefined): string {
-  const v = Number(n || 0);
-  return v > 0 ? "mid" : "";
-}
-
 // 模型下拉选项：用后端返回的区间内模型全集（models 不受过滤影响，
 // 保证选中某模型后仍能切换到其他模型）；旧版后端回退到 byModel 推导。
 const modelOptions = computed(() => {
@@ -509,6 +531,16 @@ const serviceStats = computed(() => stats.byService || []);
 const serviceRows = computed(() =>
   (serviceStats.value as any[]).map((s: any) => ({ ...s, attr: svcAttribution(s.service) }))
 );
+// 账本行左侧的圆点：服务在跑就是绿点，没跑是灰点。账号行没有运行态，不画点。
+function rowDot(s: any): string {
+  const name = String(s.service || "");
+  if (name === entryDisplayName.value) return entryRunning.value ? "on" : "";
+  const svc = (serviceList.value as any[]).find(
+    (x: any) => (x.comment || x.id) === name || x.id === name
+  );
+  if (!svc) return "";
+  return runningMap.value[svc.id || svc.comment] ? "on" : "";
+}
 const accountStats = computed(() => stats.byAccount || []);
 const entryScope = computed(() => selected.value === "__entry__");
 // 账号口径只在后端确实给了 byAccount 时生效：半升级（新前端 + 旧后端）下
@@ -519,6 +551,20 @@ const breakdownRows = computed(() => (accountMode.value ? accountStats.value : s
 const breakdownTotal = computed(() =>
   (breakdownRows.value as any[]).reduce((a: number, s: any) => a + Number(s.requests || 0), 0)
 );
+
+// 账本行右侧的占比：分母是该板块自身合计（模型板块对模型总额，服务板块对服务总额）。
+// 无数据时给「—」而不是 0.0%，后者会让人以为有量但极小。
+const modelTokTotal = computed(() =>
+  modelStats.value.reduce((a: number, m: any) => a + Number(m.input || 0) + Number(m.read || 0) + Number(m.write || 0) + Number(m.output || 0), 0)
+);
+const breakdownTokTotal = computed(() =>
+  (breakdownRows.value as any[]).reduce((a: number, r: any) => a + Number(r.input || 0) + Number(r.read || 0) + Number(r.write || 0) + Number(r.output || 0), 0)
+);
+function pctOf(v: number, total: number): string {
+  if (!total) return "—";
+  return ((v / total) * 100).toFixed(1) + "%";
+}
+
 
 // 服务名 → 监听端口（配置里的 listen_address；聚合行用 status 的入口端口）
 /** 归因所需的现场数据（服务列表 / 运行态 / 账号 / 聚合入口），每次调用现取。 */
@@ -553,7 +599,6 @@ const seriesKind = computed(() => String(stats.seriesKind || "minute"));
 const kindLabel = computed(() =>
   seriesKind.value === "minute" ? "逐分钟" : seriesKind.value === "hour" ? "逐小时" : "逐日"
 );
-const chartTitle = computed(() => `${rangeLabel.value}${kindLabel.value}`);
 const deltaText = computed(() => {
   // 同比只在历史档显示（今日/本月为当前期，不比）
   if (range.value === "today" || range.value === "month") return "";
@@ -578,7 +623,11 @@ const chartData = computed(() => {
     input: s.map((x: any) => Number(x.input || 0)),
     read: s.map((x: any) => Number(x.read || 0)),
     output: s.map((x: any) => Number(x.output || 0)),
-    hit: s.map((x: any) => x.hitRate || 0),
+    requests: s.map((x: any) => Number(x.requests || 0)),
+    // 缺值必须是 null（断线），不能落成 0：没数据 ≠ 命中率为 0
+    hit: s.map((x: any) =>
+      x.hitRate == null || !Number.isFinite(Number(x.hitRate)) ? null : Number(x.hitRate)
+    ),
   };
 });
 
@@ -586,7 +635,14 @@ const chartLabels = computed(() => chartData.value.labels);
 const chartInput = computed(() => chartData.value.input);
 const chartRead = computed(() => chartData.value.read);
 const chartOutput = computed(() => chartData.value.output);
+const chartRequests = computed(() => chartData.value.requests);
 const chartHit = computed(() => chartData.value.hit);
+
+// 逐分钟视图里最后一桶通常还没走完（当分钟尚未出账），标成「待结算」，
+// 让曲线不要把半截数字画成真实下探。
+const chartPending = computed(
+  () => seriesKind.value === "minute" && range.value === "today" && chartLabels.value.length > 1
+);
 
 // 实时调用跟随模型过滤与服务作用域：这两层过滤已在 Rust 侧「截断最近 80 条之前」
 // 完成（stores/stats.ts 的 loadLive 把 modelFilter 与当前服务传给后端），
@@ -655,97 +711,52 @@ const liveSum = computed(() => {
 
 
 <style scoped>
-.quota-grid {
-  margin: 10px 0 8px;
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-  gap: 8px;
-}
-.quota-head-row {
-  grid-column: 1 / -1;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.quota-grid-head {
-  flex: 1;
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  font-size: 12px;
-  font-family: inherit;
-  color: inherit;
-  text-align: left;
-  background: none;
-  border: none;
-  padding: 0;
-  cursor: pointer;
-  transition: opacity 0.15s;
-}
-.quota-grid-head:hover {
-  opacity: 0.82;
-}
-.quota-grid-title {
-  font-weight: 600;
-}
-.quota-grid-sub {
-  color: var(--muted-2);
-  font-size: 10.5px;
-}
-.quota-caret {
-  margin-left: auto;
-  color: var(--muted);
-  transition: transform 0.2s ease;
-}
-.quota-grid-head.open .quota-caret {
-  transform: rotate(180deg);
-}
-.quota-refresh {
-  flex: none;
-}
-.quota-grid-item {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
+/* 额度区：帐目式两行制（名称 + 来源 tag / 数值 + 4px 进度条 / 底部 mono 小字）。
+   不再用 260px 起的自适应网格——430px 宽下面它只会折成一列，白白多一层间距。 */
+.quota-grid { display: flex; flex-direction: column; gap: 10px; }
+.quota-grid-item { display: flex; flex-direction: column; gap: 3px; }
 .quota-account {
-  font-size: 11px;
-  color: var(--muted);
-  padding-left: 2px;
-}
-.quota-grid-body {
-  grid-column: 1 / -1;
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-  gap: 8px;
-  margin-top: 2px;
+  font-size: var(--fs-label); color: var(--txt-2); font-weight: 600;
+  display: flex; align-items: center; gap: 6px;
 }
 .quota-empty {
-  grid-column: 1 / -1;
-  background: var(--bg);
-  border: 1px dashed var(--border-soft);
-  border-radius: 10px;
-  padding: 10px 12px;
-  font-size: 11.5px;
-  color: var(--muted-2);
-  margin-top: 2px;
+  padding: 10px 0; font-size: var(--fs-body); color: var(--txt-3);
 }
-.quota-single-wrap {
-  margin: 10px 0 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+
+/* slab-h 右侧的操作组：文字按钮退成 mono 小字，和英文小标同一档 */
+.slab-h .m { display: inline-flex; align-items: center; gap: 6px; }
+.slab-h .icon-btn { width: 22px; height: 22px; min-width: 22px; }
+.link-mono {
+  font-family: var(--font-mono); font-size: var(--fs-fine);
+  color: var(--txt-3); padding: 0; min-height: 18px;
+  transition: color var(--t-hover);
 }
-@media (max-width: 720px) {
-  .quota-grid {
-    grid-template-columns: 1fr;
-  }
-}
-/* 服务行端口角标（按服务列表） */
+.link-mono:hover { color: var(--txt); }
+
+/* 图表控件行：左侧「时间 + 区间 + 日历」，右侧「模型 + 刷新」，一行放下 */
+.chart-ctl { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; margin-bottom: 2px; }
+.chart-ctl .range-lbl { flex: none; }
+.chart-ctl .sb { width: 84px; flex: none; }
+.chart-ctl .ctl-gap { flex: 1; }
+.chart-ctl .icon-btn { width: 26px; height: 26px; min-width: 26px; flex: none; }
+
+/* 首启引导：.band.info 已经是通用结构，这里只压一下动作区 */
+.guide .acts { flex-direction: column; align-items: stretch; gap: 4px; }
+.guide .acts .btn { flex: none; }
+
+/* 错误态用量：只给一条 3px 的左侧红脊，不再整块染红底 */
+.seg-txt.err { color: var(--err); }
+
+/* 旧标记兼容（模板迁移期间可能仍有引用） */
+.note-sep { margin: 0 5px; color: var(--line-2); }
 .svc-port {
   margin-left: 4px;
-  font-size: 10px;
-  color: var(--muted-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-fine);
+  color: var(--txt-3);
   font-variant-numeric: tabular-nums;
+}
+@media (max-height: 660px) {
+  .quota-grid { gap: 7px; }
 }
 </style>

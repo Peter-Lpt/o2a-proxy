@@ -5,7 +5,13 @@
       <span>-{{ halfLabel }}</span>
       <span class="act-now"><i></i>now</span>
     </div>
-    <canvas ref="el" :style="{ height: (height ?? 26) + 'px' }"></canvas>
+    <!-- canvas 对读屏是空白：给 role="img" + 一句话摘要，别让它成为无障碍盲区 -->
+    <canvas
+      ref="el"
+      role="img"
+      :aria-label="ariaLabel"
+      :style="{ height: (height ?? 26) + 'px' }"
+    ></canvas>
     <div v-if="showLegend" class="act-legend">
       <span><i class="lg-g"></i>高命中</span>
       <span><i class="lg-a"></i>中命中</span>
@@ -37,6 +43,12 @@ const el = ref<HTMLCanvasElement | null>(null);
 
 const bucketSec = computed(() => props.bucketSec ?? 15);
 const nBuckets = computed(() => props.nBuckets ?? 20);
+const ariaLabel = computed(() => {
+  const n = props.records?.length ?? 0;
+  return n
+    ? `活动时间轴：最近 ${fmtSpan(bucketSec.value * nBuckets.value)} 共 ${n} 次请求，条高为请求数、填充高度为命中率。`
+    : `活动时间轴：最近 ${fmtSpan(bucketSec.value * nBuckets.value)} 内暂无请求。`;
+});
 const spanLabel = computed(() => fmtSpan(bucketSec.value * nBuckets.value));
 const halfLabel = computed(() => fmtSpan(Math.round((bucketSec.value * nBuckets.value) / 2)));
 
@@ -86,7 +98,7 @@ function draw() {
   // 空窗期（窗口内无任何请求）：整排 2px 灰点既难看又像渲染故障，
   // 改为一行居中提示，明确表达「静默」而非「坏了」。
   if (!buckets.some((b) => b.count > 0)) {
-    ctx.fillStyle = cssVar("--muted-2", "#8b93a3");
+    ctx.fillStyle = cssVar("--txt-3", "#8b93a3");
     ctx.font = "9.5px ui-monospace, Menlo, monospace";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
@@ -94,9 +106,9 @@ function draw() {
     return;
   }
   const colors: Record<string, string> = {
-    good: cssVar("--green", "#1fab6b"),
-    mid: cssVar("--amber", "#f5a623"),
-    bad: cssVar("--dim", "#c3cad6"),
+    good: cssVar("--ok", "#1fab6b"),
+    mid: cssVar("--warn", "#f5a623"),
+    bad: cssVar("--txt-3", "#c3cad6"),
   };
   const slot = w / buckets.length;
   const bw = Math.max(3, slot - 2);
@@ -166,18 +178,15 @@ watch(() => props.records, draw);
 canvas { display: block; width: 100%; }
 .act-axis {
   display: flex; justify-content: space-between;
-  font-size: 9px; color: var(--dim); line-height: 1.2;
+  font-size: var(--fs-fine); color: var(--txt-3); line-height: 1.2;
 }
-.act-now { display: inline-flex; align-items: center; gap: 3px; color: var(--green); }
-.act-now i {
-  width: 5px; height: 5px; border-radius: 50%; background: var(--green);
-  animation: act-pulse 1.6s ease-in-out infinite;
-}
-@keyframes act-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
-.act-legend { display: flex; gap: 10px; font-size: 9px; color: var(--dim); line-height: 1.4; }
+.act-now { display: inline-flex; align-items: center; gap: 3px; color: var(--ok); }
+/* 「现在」这个点不呼吸：位置（最右端）已经说明了时间，闪烁只是噪音 */
+.act-now i { width: 5px; height: 5px; border-radius: 50%; background: var(--ok); }
+.act-legend { display: flex; gap: 10px; font-size: var(--fs-fine); color: var(--txt-3); line-height: 1.4; }
 .act-legend i { display: inline-block; width: 6px; height: 6px; border-radius: 2px; margin-right: 3px; }
-.lg-g { background: var(--green); }
-.lg-a { background: var(--amber); }
-.lg-d { background: var(--dim); }
+.lg-g { background: var(--ok); }
+.lg-a { background: var(--warn); }
+.lg-d { background: var(--txt-3); }
 .lg-note { margin-left: auto; }
 </style>

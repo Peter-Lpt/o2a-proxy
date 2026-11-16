@@ -1,7 +1,9 @@
 <template>
   <div class="quota-card">
+    <!-- 头部就是账目行的第一格：账号名 + 来源 tag，不再额外写「额度」两个字
+         （外层 slab 标题已经说了这是订阅额度）。 -->
     <div class="quota-head">
-      <span class="quota-title">额度</span>
+      <span class="quota-title">{{ name || "额度" }}</span>
       <span class="quota-adapter">{{ snap.adapterId }}</span>
       <span v-if="snap.stale" class="quota-stale">额度数据可能滞后</span>
     </div>
@@ -11,16 +13,27 @@
       {{ snap.plan ? "已包含在你的套餐内" : "暂无额度数据" }}
     </div>
 
+    <!-- 一个窗口 = 一行：左=窗口名，右上=已用/上限（真正要看的数字），
+         下面是 4px 进度条，脚注再补百分比与重置时间。 -->
     <div v-for="(w, i) in windows" :key="i" class="quota-window">
       <div class="quota-row">
         <span class="quota-kind">{{ kindLabel(w) }}</span>
-        <span class="quota-pct" :class="pctClass(w)">{{ pctText(w) }}</span>
+        <span class="quota-val">{{ usedText(w) }}</span>
       </div>
-      <div class="quota-bar">
+      <div
+        class="quota-bar"
+        role="progressbar"
+        :aria-label="kindLabel(w) + ' 用量'"
+        aria-valuemin="0"
+        aria-valuemax="100"
+        :aria-valuenow="w.pct == null ? undefined : Math.round(Math.min(100, Math.max(0, w.pct)))"
+        :aria-valuetext="usedText(w)"
+      >
         <div class="quota-bar-in" :class="pctClass(w)" :style="{ width: barWidth(w) }"></div>
       </div>
       <div class="quota-row quota-sub">
-        <span>{{ usedText(w) }}</span>
+        <!-- 脚注不再重复窗口名（上一行刚写过），只留百分比 + 重置时间 -->
+        <span class="quota-pct" :class="pctClass(w)">{{ pctText(w) }}</span>
         <span v-if="w.reset_at" :title="w.reset_at">重置 {{ shortTime(w.reset_at) }}</span>
       </div>
     </div>
@@ -28,7 +41,7 @@
     <div v-if="snap.plan" class="quota-plan">
       {{ snap.plan.name || "套餐" }}
       <template v-if="snap.plan.included">
-        · 包含 {{ snap.plan.included.amount }} {{ unitLabel(snap.plan.included.unit) }}
+        · 包含 {{ fmtN(snap.plan.included.amount) }} {{ unitLabel(snap.plan.included.unit) }}
       </template>
     </div>
   </div>
@@ -58,7 +71,7 @@ interface QuotaSnapshot {
   plan: { name?: string; included?: { unit: string; amount: number } } | null;
 }
 
-const props = defineProps<{ snapshot: QuotaSnapshot | null }>();
+const props = defineProps<{ snapshot: QuotaSnapshot | null; name?: string }>();
 
 const snap = computed<QuotaSnapshot>(() =>
   props.snapshot || {
@@ -115,92 +128,104 @@ function pctClass(w: QuotaWindow): string {
 </script>
 
 <style scoped>
+/* 一个窗口 = 一组「名称行 / 4px 进度条 / 等宽脚注」，
+   不套卡片边框——外层 slab 已经是板块，再套一层框就是 README 说的「卡片汤」。
+   进度条只 4px：额度是「还剩多少」的粗细参考，不是要抢戏的主角。 */
 .quota-card {
-  background: var(--bg3);
-  border: 1px solid var(--border-soft);
-  border-radius: 10px;
-  padding: 9px 11px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 9px;
+  padding: 2px 0 0;
 }
 .quota-head {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
 }
 .quota-title {
   font-weight: 600;
-  font-size: 12px;
+  font-size: var(--fs-body);
+  color: var(--txt);
 }
 .quota-adapter {
-  font-size: 10px;
-  color: var(--muted);
-  background: var(--bg);
-  border: 1px solid var(--border-soft);
-  border-radius: 7px;
-  padding: 0 6px;
+  font-size: var(--fs-fine);
+  font-family: var(--font-mono);
+  color: var(--txt-3);
+  background: var(--ink-3);
+  border-radius: var(--r-xs);
+  padding: 0 5px;
   line-height: 15px;
 }
 .quota-stale {
-  font-size: 10px;
-  color: var(--amber);
+  font-size: var(--fs-fine);
+  color: var(--warn);
 }
 .quota-included {
-  font-size: 11.5px;
-  color: var(--muted-2);
+  font-size: var(--fs-label);
+  color: var(--txt-3);
 }
 .quota-window {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
 }
 .quota-row {
   display: flex;
   justify-content: space-between;
   align-items: baseline;
-  font-size: 11px;
+  gap: 8px;
+  font-size: var(--fs-label);
 }
 .quota-kind {
-  color: var(--muted-2);
+  color: var(--txt-2);
+}
+.quota-val {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--fs-body);
+  color: var(--txt);
+  font-weight: 600;
 }
 .quota-pct {
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  color: var(--text);
+  color: var(--txt-3);
 }
 .quota-pct.warn {
-  color: var(--amber);
+  color: var(--warn);
 }
 .quota-pct.crit {
-  color: var(--red);
+  color: var(--err);
 }
 .quota-bar {
-  height: 6px;
-  border-radius: 4px;
-  background: var(--bg);
-  border: 1px solid var(--border-soft);
+  height: 4px;
+  border-radius: 2px;
+  background: var(--ink-3);
   overflow: hidden;
 }
 .quota-bar-in {
   height: 100%;
-  border-radius: 4px;
-  background: var(--blue);
+  border-radius: 2px;
+  background: var(--acc);
   transition: width 0.4s ease;
 }
 .quota-bar-in.warn {
-  background: var(--amber);
+  background: var(--warn);
 }
 .quota-bar-in.crit {
-  background: var(--red);
+  background: var(--err);
 }
+/* 脚注：已用/重置这条是等宽小字，和统计页其他角注保持同一档 */
 .quota-sub {
-  font-size: 10px;
-  color: var(--muted-2);
+  font-size: var(--fs-fine);
+  font-family: var(--font-mono);
+  color: var(--txt-3);
+  font-variant-numeric: tabular-nums;
 }
 .quota-plan {
-  font-size: 10.5px;
-  color: var(--muted);
-  border-top: 1px dashed var(--border-soft);
-  padding-top: 5px;
+  font-size: var(--fs-fine);
+  color: var(--txt-3);
+  border-top: 1px solid var(--line);
+  padding-top: 6px;
 }
 </style>

@@ -2088,6 +2088,71 @@ async fn fetch_models(base_url: String, api_key: String) -> Result<serde_json::V
 #[cfg(test)]
 mod tests;
 
+/// 日志视图：列出 logs/ 下的日志文件，并可选读取其中一个的尾部。
+///
+/// 面板原来只能「打开 config.json」，出问题时用户得自己去资源管理器翻 logs/。
+/// 这里把「有哪些日志 / 最新几行是什么」直接送到前端；`name` 为空时只列目录。
+/// 读取上限 256 KB 且从中间截断时对齐到 UTF-8 边界，避免返回半个汉字。
+#[tauri::command]
+fn read_proxy_log(
+    state: State<'_, AppState>,
+    name: Option<String>,
+    max_bytes: Option<usize>,
+) -> Result<serde_json::Value, String> {
+    let dir = logs_dir(&state);
+    let mut files: Vec<serde_json::Value> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            let Ok(md) = e.metadata() else { continue };
+            let modified = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            files.push(serde_json::json!({
+                "name": e.file_name().to_string_lossy(),
+                "size": md.len(),
+                "modified": modified,
+            }));
+        }
+    }
+    files.sort_by(|a, b| {
+        b["modified"]
+            .as_u64()
+            .unwrap_or(0)
+            .cmp(&a["modified"].as_u64().unwrap_or(0))
+    });
+    let mut out = serde_json::json!({
+        "dir": dir.to_string_lossy(),
+        "files": files,
+    });
+    if let Some(n) = name.filter(|n| !n.trim().is_empty()) {
+        // 只允许读 logs/ 下的普通文件名：任何路径分隔符都拒绝，避免目录穿越。
+        if n.contains('/') || n.contains('\\') || n.contains("..") {
+            return Err("非法的日志文件名".into());
+        }
+        let p = dir.join(&n);
+        let bytes = std::fs::read(&p).map_err(|e| format!("读取失败：{e}"))?;
+        let cap = max_bytes.unwrap_or(256 * 1024).clamp(4 * 1024, 4 * 1024 * 1024);
+        let truncated = bytes.len() > cap;
+        let slice = if truncated { &bytes[bytes.len() - cap..] } else { &bytes[..] };
+        let mut start = 0usize;
+        while start < slice.len() && (slice[start] & 0xC0) == 0x80 {
+            start += 1;
+        }
+        let text = String::from_utf8_lossy(&slice[start..]).to_string();
+        out["name"] = serde_json::json!(n);
+        out["text"] = serde_json::json!(text);
+        out["truncated"] = serde_json::json!(truncated);
+    }
+    Ok(out)
+}
+
 #[tauri::command]
 fn open_config_file(state: State<'_, AppState>) -> Result<(), String> {
     let p = config_path(&state);
@@ -2580,6 +2645,7 @@ pub fn run() {
             get_live,
             fetch_models,
             open_config_file,
+            read_proxy_log,
             get_config_location,
             set_config_location,
             toggle_panel,
