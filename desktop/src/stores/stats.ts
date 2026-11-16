@@ -259,6 +259,15 @@ export function onRangeSelect(v: string) {
   // v === "custom"：当前已是自定义，无需处理
 }
 
+// 撤回手选区间：回到今日，日历保持展开（在日历里选错日期想重来时用）
+export function resetRange() {
+  range.value = "today";
+  presetKey.value = null;
+  customRange.value = null;
+  persistRangePref();
+  loadStats();
+}
+
 // 自定义区间：起止日期（YYYY-MM-DD）；保持日历展开，便于用户看到选中区间并可微调。
 // fromPreset：来自"近7天/近30天"快捷（保持预设键以正确显示下拉文案并持久化）
 export function setCustomRange(start: string, end: string, fromPreset = false) {

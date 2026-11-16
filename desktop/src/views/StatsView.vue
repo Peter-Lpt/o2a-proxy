@@ -165,7 +165,17 @@
             <SelectBox v-model="modelFilter" :options="filterOptions" size="sm" :title="'按模型过滤整页统计（' + rangeLabel + '）'" />
             <button class="icon-btn" :class="{ spinning: statsLoading }" title="刷新" @click="loadStats()"><Icon name="refresh" :size="11" /></button>
           </div>
-          <CalendarHeat v-if="calOpen" :service="statsService" :show-cost="showCost" :model="modelFilter" @select="onCalSelect" @quick="onCalQuick">
+          <CalendarHeat
+            v-if="calOpen"
+            :service="statsService"
+            :show-cost="showCost"
+            :model="modelFilter"
+            :sel-start="customRange?.start"
+            :sel-end="customRange?.end"
+            @select="onCalSelect"
+            @quick="onCalQuick"
+            @reset="resetRange"
+          >
             <template #aside="{ dim }">
               <ModelShare :models="stats.byModel || []" :dim="dim" />
             </template>
@@ -207,7 +217,7 @@
         <section v-if="modelStats.length" class="slab model-stats-card" style="--i: 3">
           <div class="slab-h">
             <span class="t">{{ rangeLabel }}按模型</span>
-            <span v-if="showCost" class="m" :title="'费用按当前 pricing.json 逐条重算；记录里的 cost 是写入当时的快照'">总费用 ¥{{ fmtCost(modelStats.reduce((a, m) => a + (m.cost || 0), 0)) }}</span>
+            <span class="m">{{ modelStats.length }} 个模型</span>
           </div>
           <div class="ledger">
             <div v-for="m in modelStats" :key="m.model" class="row">
@@ -224,6 +234,15 @@
                 <span class="s">{{ pctOf(m.input + m.read + m.write + m.output, modelTokTotal) }}</span>
               </div>
             </div>
+          </div>
+          <!-- 合计行：总量单独收尾，不用把上面的行加起来才算得出整体 -->
+          <div class="ledger-total">
+            <span class="lbl">合计</span>
+            <span class="sum">
+              {{ fmtNum(modelTotals.requests) }} 次<span class="sep">·</span>{{ fmtNum(modelTotals.tokens) }} tok
+              <span class="sep">·</span>命中 {{ fmtPct(modelTotals.hitRate) }}
+            </span>
+            <b v-if="showCost">¥{{ fmtCost(modelTotals.cost) }}</b>
           </div>
         </section>
         <section v-else class="slab" style="--i: 3">
@@ -356,6 +375,8 @@ import { status } from "../stores/config";
 import {
   calOpen,
   chartResetKey,
+  customRange,
+  resetRange,
   liveRecords,
   loadStats,
   loadQuota,
@@ -537,6 +558,19 @@ const filterOptions = computed(() => [
 const modelStats = computed(() => {
   const arr = stats.byModel || [];
   return (arr as any[]).filter((m: any) => !modelFilter.value || m.model === modelFilter.value);
+});
+// 按模型卡的合计（卡尾那一行）：次数/token/命中率/费用一把给全，
+// 汇总口径与上面各行的「副行 + 金额」一致
+const modelTotals = computed(() => {
+  let requests = 0, tokens = 0, cost = 0, read = 0, miss = 0;
+  for (const m of modelStats.value as any[]) {
+    requests += Number(m.requests || 0);
+    tokens += Number(m.input || 0) + Number(m.read || 0) + Number(m.write || 0) + Number(m.output || 0);
+    cost += Number(m.cost || 0);
+    read += Number(m.read || 0);
+    miss += Number(m.input || 0);
+  }
+  return { requests, tokens, cost, read, miss, hitRate: read + miss > 0 ? read / (read + miss) : 0 };
 });
 
 // 「全部」视图：按服务汇总（后端 byService）；「聚合」视图：聚合单位是账号
@@ -741,6 +775,24 @@ const liveSum = computed(() => {
 /* slab-h 右侧的操作组：文字按钮退成 mono 小字，和英文小标同一档 */
 .slab-h .m { display: inline-flex; align-items: center; gap: 6px; }
 .slab-h .icon-btn { width: 22px; height: 22px; min-width: 22px; }
+/* 按模型卡的合计行：账本收尾，上面一条发丝线，金额比行里的小金额高一档 */
+.ledger-total {
+  display: flex; align-items: baseline; gap: 6px;
+  margin-top: 2px; padding: 8px 0 2px;
+  border-top: 1px solid var(--line);
+  font-size: var(--fs-fine);
+}
+.ledger-total .lbl { font-family: var(--font-mono); color: var(--txt-3); letter-spacing: 0.04em; }
+.ledger-total .sum {
+  font-family: var(--font-mono); color: var(--txt-2);
+  font-variant-numeric: tabular-nums;
+}
+.ledger-total .sep { margin: 0 4px; opacity: 0.5; }
+.ledger-total b {
+  margin-left: auto;
+  font-family: var(--font-mono); font-size: var(--fs-title); font-weight: 700;
+  color: var(--txt); font-variant-numeric: tabular-nums;
+}
 .link-mono {
   font-family: var(--font-mono); font-size: var(--fs-fine);
   color: var(--txt-3); padding: 0; min-height: 18px;

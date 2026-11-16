@@ -1,17 +1,23 @@
 <template>
   <div class="cal">
+    <!-- 标题行与月历行共用同一套三列栅格（快捷列 / 月历 / 模型占比），
+         月份才会正好落在月历格子上方，维度切换与图例各归一侧，不会挤成一堆。 -->
     <div class="cal-top">
-      <button class="cal-nav" title="上一月" @click="shiftMonth(-1)">◀</button>
-      <span class="cal-title">{{ view.year }}年{{ view.month + 1 }}月</span>
-      <button class="cal-nav" title="下一月" @click="shiftMonth(1)">▶</button>
       <div class="cal-dim" role="group" aria-label="热力维度">
         <button class="cal-dim-btn" :class="{ active: dim === 'tokens' }" @click="dim = 'tokens'">Token</button>
         <button v-if="showCost" class="cal-dim-btn" :class="{ active: dim === 'cost' }" @click="dim = 'cost'">费用</button>
+      </div>
+      <div class="cal-month">
+        <button class="cal-nav" title="上一月" @click="shiftMonth(-1)">◀</button>
+        <span class="cal-title">{{ view.year }}年{{ view.month + 1 }}月</span>
+        <button class="cal-nav" title="下一月" @click="shiftMonth(1)">▶</button>
       </div>
       <span class="cal-legend"><i class="lg" style="opacity:0.15"></i><i class="lg" style="opacity:0.4"></i><i class="lg" style="opacity:0.65"></i><i class="lg" style="opacity:1"></i><span>少→多</span></span>
     </div>
     <div class="cal-body">
       <div class="cal-ops">
+        <!-- 首行是「今日」＝撤回手选区间：日历里选错了能就地重来，不用去下拉里找 -->
+        <button class="cal-q" title="回到今日（清除手选区间）" @click="resetSel">今日</button>
         <button class="cal-q" @click="$emit('quick', 'yesterday')">昨日</button>
         <button class="cal-q" @click="$emit('quick', '7d')">近7天</button>
         <button class="cal-q" @click="$emit('quick', '30d')">近30天</button>
@@ -56,10 +62,15 @@ const props = defineProps<{
   service: string;
   showCost?: boolean;
   model?: string;
+  // 父组件当前生效的区间（YYYY-MM-DD）：重开日历时把已有选中态继续画出来，
+  // 否则关掉再开是一片空白，看着像没生效
+  selStart?: string | null;
+  selEnd?: string | null;
 }>();
 const emit = defineEmits<{
   select: [start: string, end: string];
   quick: [key: string];
+  reset: [];
 }>();
 
 // 卡片底部的口径说明：把当前生效的筛选写清楚，避免用户误以为热力图是全量
@@ -76,8 +87,8 @@ const scopeHintTitle = computed(
 const DOWS = ["一", "二", "三", "四", "五", "六", "日"];
 
 const daily = ref<Record<string, { requests: number; tokens: number; cost: number }>>({});
-const start = ref<string | null>(null); // 区间起点
-const end = ref<string | null>(null); // 区间终点
+const start = ref<string | null>(props.selStart || null); // 区间起点（重开时沿用父组件已生效的区间）
+const end = ref<string | null>(props.selEnd || null); // 区间终点
 const dim = ref<"tokens" | "cost">("tokens"); // 热力维度：消耗 token / 费用
 // 订阅制服务（无价格）时强制回到 token 维度
 watch(
@@ -177,9 +188,21 @@ function cellCls(cell: Cell): Record<string, boolean> {
   };
 }
 
+// 撤回手选：清掉本地起止点，父组件把统计区间切回今日（日历保持展开，方便重新选）
+function resetSel() {
+  start.value = null;
+  end.value = null;
+  emit("reset");
+}
+
 // 点选：无选择或已有完整区间 → 重新开始；仅有起点且点击同一天 → 单选该天
 // （起止同天的一次性选中）；否则 → 点终点生效（面板保持打开可微调）
 function pick(date: string) {
+  // 再点一次已选中的那个单日 = 取消选择（选中态跟着消失，统计回到今日）
+  if (start.value === date && end.value === date) {
+    resetSel();
+    return;
+  }
   if (!start.value || (start.value && end.value)) {
     start.value = date;
     end.value = null;
@@ -267,19 +290,47 @@ watch(
     load();
   }
 );
+// 父组件那边区间变了（重置回今日、或切换到别的档位）：日历里的选中态跟着走，
+// 不然点完「今日」格子里还留着上次的描边
+watch(
+  () => [props.selStart, props.selEnd] as const,
+  ([s, e]) => {
+    if (!s || !e) {
+      start.value = null;
+      end.value = null;
+      return;
+    }
+    if (s !== start.value || e !== end.value) {
+      start.value = s;
+      end.value = e;
+    }
+  }
+);
 </script>
 
 <style scoped>
-/* 日历不是卡片：它只是图表的一次临时展开，所以只用一条上方发丝线与内容分隔。 */
+/* 日历不是卡片：它只是图表的一次临时展开，靠留白与上方控件行分隔，不画线。 */
 .cal {
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  padding: 9px 0 4px;
+  gap: 8px;
+  padding: 13px 0 2px;
   margin: 0 0 8px;
-  border-top: 1px solid var(--line);
 }
-.cal-top {
+/* 标题行和月历行共用一套三列栅格：82（快捷列 70 + 间距）/ 月历 / 104（模型占比）。
+   中间那列两边留白相等，月份、星期行、格子就落在同一条竖轴上；
+   维度切换在图例的左端、图例贴着右侧，三块各归其位，不再挤在中间一条线上。 */
+.cal-top,
+.cal-body {
+  display: grid;
+  grid-template-columns: 82px 1fr 104px;
+  column-gap: 12px;
+  align-items: center;
+}
+.cal-body {
+  align-items: start;
+}
+.cal-month {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -312,7 +363,7 @@ watch(
 .cal-dim {
   display: inline-flex;
   gap: 1px;
-  margin-left: 4px;
+  justify-self: start;
   padding: 1px;
   background: var(--ink-2);
   border: 1px solid var(--line);
@@ -339,7 +390,7 @@ watch(
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  margin-left: auto;
+  justify-self: end;
   font-size: var(--fs-fine);
   color: var(--txt-2);
 }
@@ -350,23 +401,16 @@ watch(
   border-radius: 1.5px;
   background: var(--acc);
 }
-/* 左右布局：左侧操作列 + 右侧月历，无背景直接融入卡片 */
-.cal-body {
-  display: flex;
-  gap: 12px;
-  align-items: flex-start;
-}
+/* 左侧操作列与月历格子同高：padding-top 跳过星期行，四个按钮正好铺满格子高度 */
 .cal-ops {
-  flex: none;
   width: 70px;
   display: flex;
   flex-direction: column;
-  justify-content: center;
-  gap: 5px;
-  padding-top: 12px; /* 与星期行底部对齐 */
+  gap: 4px;
+  padding-top: 14px;
 }
 .cal-q {
-  padding: 5px 0;
+  padding: 4px 0;
   font-size: var(--fs-fine);
   color: var(--txt-2);
   background: transparent;
@@ -379,10 +423,10 @@ watch(
   color: var(--txt);
 }
 .cal-right {
-  flex: 1;
   display: flex;
   flex-direction: column;
   align-items: center;
+  min-width: 0;
 }
 .cal-dow {
   display: grid;
@@ -391,7 +435,7 @@ watch(
   margin-bottom: 2px;
 }
 .cal-hint {
-  margin-top: 3px;
+  margin-top: 0;
   font-size: var(--fs-fine);
   color: var(--txt-3);
   text-align: center;
