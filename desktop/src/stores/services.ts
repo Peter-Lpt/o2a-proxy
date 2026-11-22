@@ -19,7 +19,7 @@ import {
 import { range } from "./stats";
 import { api } from "../api";
 import { errText, showToast, toastError } from "./ui";
-import { cacheKey, modelCache, performFetchModels } from "../composables/useModels";
+import { cacheKey, modelCache, modelCacheVersion, performFetchModels } from "../composables/useModels";
 
 // ---------- 列表与运行态 ----------
 
@@ -116,6 +116,8 @@ export const accountOptions = computed(() =>
 // ---------- 模型缓存读取 ----------
 
 export const fetchedModels = computed<string[]>(() => {
+  // touch 版本号：Map 不是响应式的，不这样读会在 ↻ 拉取成功后仍显示旧缓存
+  modelCacheVersion.value;
   const s = activeSvc.value;
   if (!s) return [];
   const acc = accountById(s.account);
@@ -399,7 +401,6 @@ export function clearUnusedEntryProviders() {
 export const entryAccountsSelected = computed<string[]>(() => entryCfg.value.accounts || []);
 
 /** 未做任何勾选限制 = 全部账号参与。 */
-/** 未做任何勾选限制 = 全部账号参与。 */
 export const entryAccountAll = computed(() => entryAccountsSelected.value.length === 0);
 
 /** entry.accounts 里已经对不上任何已配置账号的条目（账号被删/改名/拼错）。
@@ -485,8 +486,6 @@ export const entryMembers = computed<string[]>(() => {
 });
 
 /**
-/**
-/**
  * 重名检测（对齐引擎 EntryState.acct_bare，聚合单位 = 账号）：参与聚合账号的名字集合
  * （上游模型 ∪ 服务发布对外名）里，同一名字被 2 个以上账号提供 → 需要指定提供方。
  * 同一账号下的服务模型天然不重：owners 按账号去重，同账号多服务同名不算重名。
@@ -555,6 +554,8 @@ export const entryParticipantAccounts = computed<any[]>(() => {
 
 /** 参与账号的上游模型列表（与服务页同一份 modelCache）：账号显示名 → 模型名。 */
 export const entryAccountModels = computed<Map<string, string[]>>(() => {
+  // touch 版本号：拉取完成后要立刻重算（候选列表与重名检测都读这份）
+  modelCacheVersion.value;
   const out = new Map<string, string[]>();
   for (const a of entryParticipantAccounts.value) {
     const disp = String(a.name || a.id || "").trim();
@@ -569,6 +570,16 @@ export const entryAccountModels = computed<Map<string, string[]>>(() => {
 
 /** 有没有拉到任何参与账号的模型列表（没拉过时要提醒去 ↻ 刷新）。 */
 export const entryAccountModelsReady = computed(() => entryAccountModels.value.size > 0);
+
+/**
+ * 手动刷新模型名：先让入口重拉上游名字表（引擎 /_refresh_models），再拉各账号的前端候选。
+ * 两步都要：引擎那张表决定「能不能路由」，前端这份决定「白名单/重名检测能选什么」。
+ * 返回 { names } = 引擎侧刷新后的对外名数；未运行时会抛错由调用方提示。
+ */
+export async function refreshEntryModels(): Promise<{ names: number }> {
+  const r = await api.refreshEntryModels();
+  return { names: Number(r?.names || 0) };
+}
 
 /** 逐参与账号拉上游模型列表（复用服务页的缓存与并发去重）。 */
 export async function fetchEntryAccountModels(): Promise<number> {
@@ -752,7 +763,32 @@ export const entryAccountGroups = computed(() => {
 // ---------- 聚合运行态与顶栏启停 ----------
 export const entryBusy = computed(() => !!status.entry?.task?.active);
 
-/** 顶栏聚合启停：未启用配置时先引导去聚合页。 */
+/**
+ * 引擎侧「上游模型名」的现状（`/status` 里的 upstream_* 字段）。
+ * 桌面端 get_status 已把整份 /status 塞进 status.entry.task，所以这些字段一直拿得到，
+ * 只是以前面板没展示：而裸名只命中单账号、前缀名消失这类退化，根因就是这里列出的账号。
+ */
+export const entryUpstream = computed(() => {
+  const t: any = status.entry?.task || {};
+  const asList = (v: any): string[] =>
+    Array.isArray(v) ? v.map((x: any) => String(x || "").trim()).filter(Boolean) : [];
+  return {
+    total: Number(t.upstream_total || 0),
+    names: Number(t.upstream_names || 0),
+    // 入口当前真正可路由的对外名数（引擎按白名单算好的 candidates）
+    routes: Number(t.names || 0),
+    failed: asList(t.upstream_failed),
+    cached: asList(t.upstream_cached),
+    fetchedAt: String(t.models_fetched_at || "").trim(),
+    // 拉过（total>0）、没有失败账号、也没用过期缓存 = 上游名是完整的
+    ready:
+      Number(t.upstream_total || 0) > 0 &&
+      asList(t.upstream_failed).length === 0 &&
+      asList(t.upstream_cached).length === 0,
+  };
+});
+
+/** 顶栏聚合启停：未启用配置时先勾上「启用聚合」并引导去聚合页保存。 */
 export async function toggleEntryRun() {
   if (entryRunning.value) {
     try {
@@ -764,8 +800,9 @@ export async function toggleEntryRun() {
     return;
   }
   if (!entryCfg.value.enabled) {
-    showToast("聚合未启用：已在聚合配置页勾选启用", "error");
-    // 同时切到聚合页本身（只切 page 会落到当前服务的配置页，看不到入口开关）
+    // 真的把开关打开：以前只提示「已勾选」却没改配置，用户按提示找不到已勾上的开关
+    entryCfg.value.enabled = true;
+    showToast("已勾选「启用聚合」：到聚合页保存后生效", "info");
     selected.value = "__entry__";
     page.value = "config";
     return;

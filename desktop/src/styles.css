@@ -941,6 +941,7 @@ form label.mt { margin-top: 4px; }
 }
 .hint { margin-top: 10px; }
 .model-hint.err { color: var(--err); }
+.model-hint.warn { color: var(--warn); }
 .field-err { color: var(--err); font-size: var(--fs-fine); line-height: 1.5; margin: 3px 0 0 1px; }
 
 /* 勾选框：原生方块在深浅两套主题下都不听话，统一成 15×15 自绘（对齐 mock 的 .ck）。

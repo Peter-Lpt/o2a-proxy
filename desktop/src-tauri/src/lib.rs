@@ -1326,6 +1326,75 @@ async fn reload_engine(app: tauri::AppHandle) -> Result<serde_json::Value, Strin
     .map_err(|e| e.to_string())?
 }
 
+/// 让聚合入口重新拉取上游模型名（引擎 `POST /_refresh_models`）。
+/// 面板上的 ↻ 原先只重拉浏览器侧的候选列表，引擎里那张候选名字表要等重启才会变，
+/// 于是「聚合页能看到的名字」和「入口真能路由的名字」可能长时间不一致。
+/// 入口进程自己拉上游（它知道每个账号的端点与凭证），所以这里只负责叫它刷新一次。
+fn refresh_entry_models_impl(state: &AppState) -> Result<serde_json::Value, String> {
+    if !crate::proxy::entry_enabled(state) {
+        return Err("聚合未启用：勾选「启用聚合」并保存后再刷新".to_string());
+    }
+    if !crate::proxy::entry_running(state) {
+        return Err("聚合未在监听：先启动监听再刷新上游模型".to_string());
+    }
+    let cfg = read_config_value(state)?;
+    let top_token = cfg
+        .get("auth_token")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let token = entry_token_or_top(&cfg, &top_token);
+    let mut last_err = String::new();
+    for cand in crate::proxy::entry_port_candidates(state) {
+        let mut port = cand;
+        if let Some(st) = fetch_task_status("127.0.0.1", cand, &token) {
+            if let Some(p) = st.get("port").and_then(|v| v.as_u64()).filter(|p| *p > 0) {
+                port = p as u16;
+            }
+            crate::proxy::remember_entry_port(state, port);
+        }
+        let url = format!("http://127.0.0.1:{port}/_refresh_models");
+        // 各账号并发拉上游，单个 5s 超时；这边给足 20s，别在慢账号上提前放弃
+        let mut req = ureq::post(&url).timeout(Duration::from_secs(20));
+        if !token.is_empty() {
+            req = req.set("Authorization", &format!("Bearer {token}"));
+        }
+        match req.call() {
+            Ok(resp) if resp.status() == 200 => {
+                let names = resp
+                    .into_string()
+                    .ok()
+                    .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
+                    .and_then(|v| v.get("names").and_then(|n| n.as_u64()))
+                    .unwrap_or(0);
+                crate::proxy::remember_entry_port(state, port);
+                return Ok(serde_json::json!({"port": port, "names": names}));
+            }
+            Ok(resp) => {
+                last_err = format!("聚合 :{port}: HTTP {}", resp.status());
+            }
+            Err(e) => {
+                last_err = format!("聚合 :{port} {e}");
+            }
+        }
+    }
+    Err(if last_err.is_empty() {
+        "聚合未在监听：找不到可用的入口端口".to_string()
+    } else {
+        last_err
+    })
+}
+
+#[tauri::command]
+async fn refresh_entry_models(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        refresh_entry_models_impl(&state)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn get_status(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
     // 异步命令跑在 Tauri 线程池；内部含端口探测（200ms/服务超时），
@@ -2638,6 +2707,7 @@ pub fn run() {
             is_port_open,
             get_quota,
             reload_engine,
+            refresh_entry_models,
             start_service,
             stop_service,
             start_entry,

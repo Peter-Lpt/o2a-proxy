@@ -146,7 +146,16 @@
       </section>
       <!-- 配置（拆分为 views/ServicesView.vue；选中「聚合」时展示统一入口配置 views/EntryView.vue） -->
       <section v-show="page === 'config'" class="panel" :class="{ active: page === 'config' }">
-        <EntryView v-if="selected === ENTRY_KEY" @save="saveConfig()" />
+        <EntryView
+          v-if="selected === ENTRY_KEY"
+          :saving="saving"
+          :restarting="restarting"
+          :save-errors="saveErrors"
+          @save="saveConfig()"
+          @discard="discardChanges()"
+          @save-and-restart="saveAndRestartEntry"
+          @refresh-status="loadStatus()"
+        />
         <ServicesView
           v-else
           :saving="saving"
@@ -218,6 +227,7 @@ import {
   cacheKey,
   fmtModelTime,
   modelCache,
+  putModelCache,
   performFetchModels,
   setModelHint,
 } from "./composables/useModels";
@@ -349,6 +359,17 @@ const offError = ref("");
 const configLoadError = ref("");
 /** 保存/校验失败时逐条列出的问题（配置页顶部渲染，改一条少一条）。 */
 const saveErrors = ref<string[]>([]);
+
+/** 写错误并把红条滚进视野：保存按钮在页底，不滚的话用户只看得到一条 toast。 */
+function setSaveErrors(errs: string[]) {
+  saveErrors.value = errs;
+  if (!errs.length) return;
+  void nextTick(() => {
+    document
+      .querySelector(".panel.active .band.err")
+      ?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  });
+}
 /** 保存 / 重启的进行中标记：两个按钮各自防重入，且互不锁死。 */
 const saving = ref(false);
 const restarting = ref(false);
@@ -543,7 +564,7 @@ async function warmModels() {
   try {
     const res = await api.fetchModels(baseUrl, apiKey);
     if (seq === warmSeq && res.ok) {
-      modelCache.set(cacheKey(baseUrl, apiKey), { models: res.models, fetchedAt: Date.now() });
+      putModelCache(cacheKey(baseUrl, apiKey), res.models);
     }
   } catch (_) {}
 }
@@ -885,6 +906,34 @@ async function saveAndRestart() {
     );
   } catch (e) {
     toastError("重启失败", e);
+  } finally {
+    restarting.value = false;
+  }
+}
+
+// 聚合（统一入口）走同一套「保存并重启」语义：入口是桌面端托管的独立进程，
+// 端口 / 凭证 / 参与账号 / 白名单都只在它启动时读一次，所以要停→启一遍才全部生效。
+async function saveAndRestartEntry() {
+  if (restarting.value) return;
+  restarting.value = true;
+  try {
+    const ok = await saveConfig();
+    if (!ok) return;
+    const wasRunning = entryRunning.value;
+    const nowEnabled = !!entryCfg.value.enabled;
+    if (wasRunning) await api.stopEntry();
+    if (nowEnabled) await api.startEntry();
+    await loadStatus();
+    showToast(
+      nowEnabled
+        ? wasRunning
+          ? "聚合已保存并重启，新配置已生效"
+          : "聚合已保存并启动监听"
+        : "聚合已保存：已关闭启用，入口进程不再监听",
+      "success"
+    );
+  } catch (e) {
+    toastError("聚合重启失败", e);
   } finally {
     restarting.value = false;
   }
@@ -1507,13 +1556,13 @@ async function saveConfig(): Promise<boolean> {
 async function saveConfigInner(): Promise<boolean> {
   // 保存前先提交 comment draft 与 models_map 草稿
   if (!commitComment() || !commitModelsMap()) {
-    saveErrors.value = [commentErr.value || "别名映射 models_map 格式有误，请检查后再保存"];
+    setSaveErrors([commentErr.value || "别名映射 models_map 格式有误，请检查后再保存"]);
     showToast("表单校验未通过，请修正后再保存", "error");
     return false;
   }
   const errList = validateConfigList();
   if (errList.length) {
-    saveErrors.value = errList;
+    setSaveErrors(errList);
     showToast(
       errList.length === 1 ? errList[0] : `配置有 ${errList.length} 处问题，见配置页顶部列表`,
       "error"
@@ -1585,7 +1634,7 @@ async function saveConfigInner(): Promise<boolean> {
         reloadFailed = true;
         toastError("热重载失败（配置已写入，重启服务后才生效）", e);
       }
-      if (reloadFailed) saveErrors.value = ["热重载失败：运行的代理仍在使用旧配置，请点「保存并重启」或手动重启服务"];
+      if (reloadFailed) setSaveErrors(["热重载失败：运行的代理仍在使用旧配置，请点「保存并重启」或手动重启服务"]);
     } else {
       showToast("配置已保存" + shapeHint, "success");
     }

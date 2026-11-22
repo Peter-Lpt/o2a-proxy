@@ -1,9 +1,104 @@
 <template>
   <div>
+    <!-- 校验/保存失败：与配置页其它屏同一套红条，逐条列出，改一条少一条 -->
+    <div v-if="saveErrors.length" class="band err" role="alert">
+      <Icon name="alert" :size="13" class="ic" />
+      <div class="body">
+        <b>{{ saveErrors.length === 1 ? "有 1 处问题需要处理" : `有 ${saveErrors.length} 处问题需要处理` }}</b>
+        <div class="u">
+          <div v-for="(e, i) in saveErrors" :key="i">{{ e }}</div>
+        </div>
+      </div>
+    </div>
+
     <form @submit.prevent="$emit('save')">
+      <!-- 状态在前、开关在后：先回答「现在是什么样」，再让人改。
+           以前五个 section 平铺，运行态只藏在标签的 title 里，进来第一眼看不到入口在不在跑。 -->
       <section class="sec">
-        <div class="sec-h"><span class="t">聚合</span><span class="m">ENTRY</span></div>
-        <div class="model-hint">聚合单位是<b>账号</b>。</div>
+        <div class="sec-h">
+          <span class="t">聚合状态</span>
+          <span class="m">{{ entryRunning ? "RUNNING" : entryCfg.enabled ? "STOPPED" : "DISABLED" }}</span>
+        </div>
+        <div class="estate">
+          <div class="ecell">
+            <span class="ek">状态</span>
+            <b class="ev" :class="entryRunning ? 'ok' : entryCfg.enabled ? 'warn' : ''">
+              <span class="edot" :class="{ on: entryRunning, busy: entryBusy }"></span>
+              {{ entryRunning ? "监听中" : entryCfg.enabled ? "已停止" : "未启用" }}
+            </b>
+          </div>
+          <div class="ecell">
+            <span class="ek">端口</span>
+            <b class="ev mono" :title="entryBaseUrl">{{ entryRunning || entryCfg.port ? `:${entryDisplayPort}` : "—" }}</b>
+          </div>
+          <div class="ecell">
+            <span class="ek">参与账号</span>
+            <b class="ev mono">{{ entryAccountAll ? `${entryAccounts.length} 个（全部）` : `${entryAccounts.length} 个` }}</b>
+          </div>
+          <div class="ecell">
+            <span class="ek">对外名</span>
+            <!-- 监听中以引擎上报的可路由名为准（白名单、失败账号、钉选服务它都算过了）；
+                 未监听时引擎没有 candidates，只能回退面板缓存估算，加 ≈ 说明口径。 -->
+            <b
+              class="ev mono"
+              :class="{ warn: entryRouteIsLive && !entryRouteCount }"
+              :title="entryRouteIsLive ? '引擎上报：/v1/models 当前可路由的对外名' : '聚合未监听：按面板缓存估算，启动后以引擎为准'"
+            >{{ entryRouteIsLive ? "" : "≈" }}{{ entryRouteCount }}</b>
+          </div>
+          <div class="ecell">
+            <span class="ek">上游名</span>
+            <b class="ev mono" :class="upstreamClass">
+              {{ upstreamText }}
+            </b>
+          </div>
+          <div class="ecell">
+            <span class="ek">拉取于</span>
+            <b class="ev mono" :title="entryUpstream.fetchedAt">{{ entryFetchedAt || "—" }}</b>
+          </div>
+        </div>
+        <!-- 哪个账号的上游模型列表没拉到，就在这里点名：裸名只命中单账号、前缀名消失都源于它。
+             cached 与 failed 互斥（缓存补上的账号会从失败清单摘出），所以两种都要单独列，
+             否则「用过期缓存顶着」这种更隐蔽的退化永远看不见。 -->
+        <p
+          v-if="entryRunning && (entryUpstream.failed.length || entryUpstream.cached.length)"
+          class="model-hint"
+          :class="entryUpstream.failed.length ? 'err' : 'warn'"
+        >
+          <span v-if="entryUpstream.failed.length">
+            上游模型列表没拉到的账号：{{ entryUpstream.failed.join(" · ") }}
+            —— 只能按服务发布名路由，跨账号重名会退化成「只命中一个账号」。
+          </span>
+          <span v-if="entryUpstream.cached.length" class="cached">
+            用落盘缓存顶名的账号：{{ entryUpstream.cached.join(" · ") }}
+            —— 名单可能已过期，重试后以新拉取结果为准。
+          </span>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="!entryRunning || modelRefreshing || engineRefreshing"
+            @click="refreshModels"
+          >重试</button>
+        </p>
+        <div class="sec-acts">
+          <button
+            v-if="!entryRunning"
+            type="button"
+            class="btn sm"
+            :disabled="!entryCfg.enabled"
+            :title="entryCfg.enabled ? '' : '先勾选下方「启用聚合」并保存'"
+            @click="startEntry"
+          >启动监听</button>
+          <button v-else type="button" class="btn ghost sm" @click="stopEntry">停止监听</button>
+          <!-- 只在「没在跑」时解释为什么：跑着还说「未启用」会自相矛盾（取消勾选后未保存时就会撞上） -->
+          <span v-if="!entryRunning && !entryCfg.enabled" class="sec-note">未启用：勾选下方开关并保存后才占端口</span>
+          <span v-else-if="!entryRunning" class="sec-note">未在监听：客户端连不上，点「启动监听」</span>
+          <span v-else-if="!entryCfg.enabled" class="sec-note">进程在跑但配置未启用：取消勾选还没保存，或入口是外部启动的</span>
+        </div>
+      </section>
+
+      <section class="sec">
+        <div class="sec-h"><span class="t">入口设置</span><span class="m">ENTRY</span></div>
+        <div class="model-hint">聚合单位是<b>账号</b>：一个端口、一份凭证，按模型名把请求分给各账号下的服务。</div>
         <div v-if="entryExplicitService" class="model-hint">
           当前聚合写在 <code>services[]</code> 里（<code>{{ entryExplicitService.id }}</code>）：
           本页字段保存后会同步到那条服务，端口与普通服务共用同一套冲突校验。
@@ -16,11 +111,12 @@
             <input v-model="entryCfg.auth_token" type="text" placeholder="留空 = 沿用各服务凭证" />
           </label>
         </div>
-        <div class="sec-acts">
-          <button v-if="!entryRunning" type="button" class="btn sm" :disabled="!entryCfg.enabled" :title="entryCfg.enabled ? '' : '先勾选上方「启用聚合」'" @click="startEntry">启动监听</button>
-          <button v-else type="button" class="btn ghost sm" @click="stopEntry">停止监听</button>
-          <button type="submit" class="btn solid sm">保存配置</button>
-          <span v-if="!entryCfg.enabled" class="sec-note">未启用：勾选开关后保存</span>
+        <!-- 配置端口 ≠ 实际监听端口：只在端口已保存、还没重启时出现，否则这行是噪音 -->
+        <p v-if="portMismatch" class="model-hint err">
+          配置端口是 {{ entryCfg.port }}，进程还在 {{ entryPortLive }} 上监听——点「保存并重启」换过去。
+        </p>
+        <div class="model-hint">
+          端口与凭证改完点底部「保存配置」；已经监听时点「保存并重启」让新端口/新凭证立即生效。
         </div>
       </section>
 
@@ -59,7 +155,11 @@
       <section class="sec">
         <div class="sec-h">
           <span class="t">聚合账号</span>
-          <span class="m">{{ accountGroups.length }} 个账号 · {{ rangeLabel }}</span>
+          <!-- 行是按「全部已配置账号」列的（勾选就是在选参与谁），所以这里分开写：参与数 / 总数 -->
+          <span class="m">
+            {{ entryAccountAll ? `全部 ${accountGroups.length} 个参与` : `${accountGroups.length} / ${accountRows.length} 个参与` }}
+            · {{ rangeLabel }}
+          </span>
         </div>
         <label class="inline chk">
           <input
@@ -72,7 +172,7 @@
         <!-- 一行一个账号：勾选 + 名下服务 + 账号级用量。勾选与用量合成一行，
              否则同一批账号名要在页面上出现两遍。 -->
         <div class="acct-list">
-          <label v-for="a in accountRows" :key="a.id || a.name" class="acct-row">
+          <label v-for="a in accountRows" :key="a.id || a.name" class="acct-row" :class="{ off: !a.on }">
             <input
               type="checkbox"
               :checked="a.on"
@@ -81,6 +181,16 @@
             />
             <span class="acct-dot" :class="{ on: a.running, busy: a.busy }"></span>
             <span class="acct-nm">{{ a.name }}</span>
+            <span
+              v-if="entryRunning && a.upFailed && a.on"
+              class="acct-warn err"
+              title="该账号的上游模型列表没拉到：只能按服务发布名路由，跨账号重名会只命中一个账号"
+            >上游拉取失败</span>
+            <span
+              v-else-if="entryRunning && a.upCached && a.on"
+              class="acct-warn"
+              title="本次没拉到上游列表，用的是落盘缓存：名单可能已过期"
+            >上游缓存</span>
             <span class="acct-svc" :title="a.svcText">{{ a.svcText }}</span>
             <span class="acct-use" :title="a.useText">{{ a.useText }}</span>
           </label>
@@ -100,7 +210,7 @@
       <section class="sec">
         <div class="sec-h">
           <span class="t">模型白名单</span>
-          <span class="m">{{ entryWhitelist.length ? `已限制：对外 ${entryNameCount} 个名` : "未启用 · 全部名可见" }}</span>
+          <span class="m">{{ entryWhitelist.length ? `已限制：对外 ${entryRouteCount} 个名` : "未启用 · 全部名可见" }}</span>
         </div>
         <div class="model-hint">非空 = 对外名只看这份清单（勾选顺序即 <code>/v1/models</code> 顺序）；留空 = 不限制。</div>
         <label class="mt">可见模型 models
@@ -114,15 +224,19 @@
             <button
               type="button"
               class="icon-btn"
-              :class="{ spinning: modelRefreshing }"
-              title="从参与账号拉取模型列表"
-              @click="reloadAccountModels"
+              :class="{ spinning: modelRefreshing || engineRefreshing }"
+              :disabled="modelRefreshing || engineRefreshing"
+              :title="entryRunning ? '让聚合重新拉取上游模型名，并刷新下面的候选' : '聚合未在监听：只能刷新候选，上游名字表要监听后才会更新'"
+              @click="refreshModels"
             >
               <Icon name="refresh" :size="12" />
             </button>
           </div>
         </label>
         <p v-if="!entryAccountModelsReady" class="hint">点 ↻ 拉取参与账号的模型列表（也可直接选服务对外名）。</p>
+        <p v-else class="hint">
+          候选来自 {{ entryAccountModels.size }} 个账号的上游列表<span v-if="entryRunning && entryUpstream.names"> · 上游共 {{ entryUpstream.names }} 个名（跨账号去重）</span>。
+        </p>
         <div class="grid2">
           <label>主模型 model
             <SelectBox
@@ -182,7 +296,6 @@
             <SelectBox
               :model-value="''"
               :options="dupBatchOwners"
-              allow-custom
               placeholder="选一个对所有所选都成立的账号"
               @update:model-value="(v: string) => applyBatchProvider(v)"
             />
@@ -203,11 +316,14 @@
                 <div class="dup-name">{{ d.name }}</div>
                 <div class="dup-owners">由 {{ d.owners.map((o: any) => o.comment || o.id).join(" · ") }} 提供</div>
               </div>
+              <!-- 不能用 allow-custom：providers 存的是账号 id，自定义输入框会把内部 id（acc-4）
+                   直接显示出来。这里只在「该名字的提供方」里选，另加一条显式的「不指定」。 -->
               <SelectBox
                 :model-value="entryProviderOf(d.name)"
-                :options="d.owners.map((o: any) => ({ value: o.id || o.comment, label: o.comment }))"
-                allow-custom
-                placeholder="不指定 · 都加前缀"
+                :options="[
+                  { value: '', label: '不指定 · 都加前缀' },
+                  ...d.owners.map((o: any) => ({ value: o.id || o.comment, label: o.comment || o.id })),
+                ]"
                 @update:model-value="(v: string) => setEntryProvider(d.name, v)"
               />
             </div>
@@ -229,17 +345,58 @@
           </template>
         </p>
       </section>
+
+      <!-- 底部动作栏：与配置页其它屏同一套（左状态、右动作，主操作永远最右） -->
+      <div class="actionbar">
+        <span class="stat" :class="{ idle: !dirty }">
+          {{ dirty ? dirtyCount + " 处改动未保存" : entryRunning ? "运行中 · 无未保存改动" : "无未保存改动" }}
+        </span>
+        <span class="btns">
+          <button type="button" class="icon-btn" title="打开 config.json" @click="api.openConfigFile()">
+            <Icon name="scroll" :size="13" />
+          </button>
+          <button
+            v-if="dirty"
+            type="button"
+            class="btn ghost sm"
+            title="还原到上次保存的内容（会真正回滚内存里的改动）"
+            @click="$emit('discard')"
+          >丢弃</button>
+          <span v-if="dirty" class="sep-v"></span>
+          <!-- 未启用且没在跑时没有可重启的东西：此时只留主操作「保存配置」，避免两个同名按钮 -->
+          <button
+            v-if="entryCfg.enabled || entryRunning"
+            type="button"
+            class="btn sm"
+            :disabled="restarting || saving"
+            :aria-busy="restarting"
+            :title="
+              !entryCfg.enabled
+                ? '保存并停止入口进程：未启用聚合时不再监听'
+                : '保存后重启入口进程：端口 / 凭证 / 白名单这类字段要重启入口才全部生效'
+            "
+            @click="$emit('save-and-restart')"
+          >
+            <Icon v-if="restarting" name="refresh" :size="11" class="spin" />
+            {{ restarting ? "重启中…" : !entryCfg.enabled ? "保存并停止" : entryRunning ? "保存并重启" : "保存并启动" }}
+          </button>
+          <button type="submit" class="btn solid lg" :disabled="saving" :aria-busy="saving">
+            <Icon v-if="saving" name="refresh" :size="12" class="spin" />
+            {{ saving ? "保存中…" : "保存配置" }}
+          </button>
+        </span>
+      </div>
     </form>
   </div>
 </template>
 
 <script setup lang="ts">
-// 聚合页：端口 + 启停 + 参与账号勾选 + 模型白名单/主模型（语义对齐单层服务）；
-// 账号级用量按页内 5 秒轮询刷新；重名检测支持筛选 / 批量指定 / 分页。
-// 实时调用与汇总数字只在悬浮窗、统计页看，这里不放。
+// 聚合页：运行状态总览 + 端口/凭证 + 参与账号勾选 + 模型白名单/主模型（语义对齐单层服务）
+// + 重名检测（筛选 / 批量指定 / 分页）。账号级用量按页内 5 秒轮询刷新。
+// 实时调用流水只在悬浮窗、统计页看，这里不放。
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { api } from "../api";
-import { cfg } from "../stores/config";
+import { cfg, dirty, dirtyCount } from "../stores/config";
 import { rangeLabel } from "../stores/stats";
 import {
   entryAccountAll,
@@ -247,6 +404,7 @@ import {
   entryAccountChoices,
   // 账号级分组（含「没有服务」的账号直达行）与无效勾选清理
   entryAccountGroups as accountGroups,
+  entryAccounts,
   entryStaleAccounts,
   clearStaleEntryAccounts,
   entryUnusedProviders,
@@ -254,6 +412,7 @@ import {
   entryCfg,
   entryDupSummary,
   entryDuplicates,
+  entryAccountModels,
   entryAccountModelsReady,
   entryModelChoices,
   entryPinnedServices,
@@ -262,35 +421,133 @@ import {
   entryPortLive,
   entryProviderOf,
   entryRunning,
+  entryBusy,
   entryStaleWhitelist,
+  entryUpstream,
   entryWhitelist,
   fetchEntryAccountModels,
+  refreshEntryModels,
   loadEntryOverview,
   setEntryAllAccounts,
   setEntryProvider,
   toggleEntryAccount,
 } from "../stores/services";
-import { showToast, toastError } from "../stores/ui";
+import { errText, showToast, toastError } from "../stores/ui";
 import { fmtPct } from "../format";
 import MultiSelect from "../components/MultiSelect.vue";
 import SelectBox from "../components/SelectBox.vue";
 import Icon from "../components/Icon.vue";
-import { modelRefreshing } from "../composables/useModels";
+import { fmtModelTime, modelRefreshing } from "../composables/useModels";
 
-defineEmits<{ (e: "save"): void }>();
+withDefaults(
+  defineProps<{
+    saving?: boolean;
+    restarting?: boolean;
+    saveErrors?: string[];
+  }>(),
+  { saving: false, restarting: false, saveErrors: () => [] }
+);
+
+/** 引擎 /_refresh_models 在途：与 modelRefreshing（拉各账号候选）分开，按钮防重入要两个都看。 */
+const engineRefreshing = ref(false);
+
+const emit = defineEmits<{
+  (e: "save"): void;
+  (e: "discard"): void;
+  (e: "save-and-restart"): void;
+  // 启停后让面板立刻重读一次状态（否则要等 3s 心跳，按钮会短暂停在旧状态）
+  (e: "refresh-status"): void;
+}>();
 
 /** 启用白名单后会被挡住的钉选式服务（它们只能以服务名调用）。 */
 const blockedPinned = computed(() =>
   entryPinnedServices.value.filter((n: string) => !entryWhitelist.value.includes(n)),
 );
 
-/** 逐参与账号拉上游模型列表（与服务页共用缓存，10 分钟内直接命中）。 */
-async function reloadAccountModels() {
+/** 状态条上的「上游名」：未监听 / 未拉取 / 有失败账号 / 有缓存账号 / 完整，分开说。 */
+const upstreamText = computed(() => {
+  const u = entryUpstream.value;
+  if (!entryRunning.value) return "未监听";
+  if (!u.total) return "未拉取";
+  if (u.failed.length) return `${u.names} 个 · ${u.failed.length} 账号失败`;
+  if (u.cached.length) return `${u.names} 个 · ${u.cached.length} 用缓存`;
+  return `${u.names} 个`;
+});
+const upstreamClass = computed(() => {
+  const u = entryUpstream.value;
+  if (!entryRunning.value || !u.total) return "";
+  return u.ready ? "ok" : "warn";
+});
+
+/**
+ * 「对外名」的口径：监听中以引擎上报的 candidates（`status.entry.task.names`）为准 ——
+ * 白名单、失败账号回退、钉选服务它都算过了；未监听时引擎没有 candidates，只能按面板
+ * 缓存估算，所以值前加 ≈，避免把估算值当成入口真正能路由的名字数。
+ */
+const entryRouteCount = computed(() =>
+  entryRunning.value ? entryUpstream.value.routes : entryNameCount.value,
+);
+const entryRouteIsLive = computed(() => entryRunning.value);
+
+/** `models_fetched_at` 是 RFC3339 UTC；显示前换成本地 MM-DD HH:mm（已是本地串就原样）。 */
+const entryFetchedAt = computed(() => {
+  const raw = entryUpstream.value.fetchedAt;
+  if (!raw) return "";
+  const d = new Date(raw);
+  return Number.isNaN(d.getTime()) ? raw : fmtModelTime(d.getTime());
+});
+
+/**
+ * 配置里的端口已经存了、但进程还在老端口上监听（保存后没重启就会这样）。
+ * 编辑到一半不提示：那时端口还只是草稿（保存也可能失败），底部「N 处改动未保存」已经说明状态。
+ */
+const portMismatch = computed(
+  () =>
+    !dirty.value &&
+    entryRunning.value &&
+    !!entryCfg.value.port &&
+    Number(entryCfg.value.port) !== Number(entryPortLive.value),
+);
+
+/**
+ * 刷新模型名：先让入口重拉上游名字表（决定「能不能路由」），再拉各账号候选（决定「能选什么」）。
+ * 以前这里只做第二步，于是面板上看到的名字和入口真能路由的名字可以一直不一致。
+ */
+async function refreshModels() {
+  // 引擎刷新成功前不重入；失败也要继续拉候选（两件事各管一段，别让前一段拖死后一段）
+  if (engineRefreshing.value || modelRefreshing.value) return;
+  let names: number | null = null;
+  let upstreamErr = "";
+  if (entryRunning.value) {
+    engineRefreshing.value = true;
+    try {
+      names = (await refreshEntryModels()).names;
+    } catch (e) {
+      upstreamErr = errText(e);
+    } finally {
+      engineRefreshing.value = false;
+    }
+  }
   const n = await fetchEntryAccountModels();
-  showToast(
-    n ? `已刷新 ${n} 个账号的模型列表` : "拉取失败：检查参与账号的 OpenAI 端点与 Key",
-    n ? "success" : "error",
-  );
+  if (!entryRunning.value) {
+    showToast(
+      n ? `已刷新 ${n} 个账号的候选（聚合未监听：启动后才更新入口的名字表）` : "拉取失败：检查参与账号的 OpenAI 端点与 Key",
+      n ? "info" : "error",
+    );
+    return;
+  }
+  if (upstreamErr) {
+    showToast(
+      `上游名字表刷新失败：${upstreamErr}${n ? `；已更新 ${n} 个账号的候选` : ""}`,
+      "error",
+    );
+  } else {
+    showToast(
+      n ? `已刷新：对外名 ${names ?? 0} 个 · ${n} 个账号的候选` : "上游名字表已刷新，但没有拉到任何账号的候选：检查端点与 Key",
+      n ? "success" : "error",
+    );
+  }
+  emit("refresh-status");
 }
 
 /** checkbox 事件只取 checked（模板里少写一串断言）。 */
@@ -303,6 +560,8 @@ const accountRows = computed(() => {
     byKey.set(g.id, g);
     byKey.set(g.name, g);
   }
+  const failed = new Set(entryUpstream.value.failed);
+  const cached = new Set(entryUpstream.value.cached);
   return entryAccountChoices.value.map((a: any) => {
     const g = byKey.get(a.id) || byKey.get(a.name);
     const services: any[] = g?.services || [];
@@ -318,6 +577,8 @@ const accountRows = computed(() => {
       ...a,
       running: services.some((m: any) => m.running),
       busy: services.some((m: any) => m.busy),
+      upFailed: failed.has(a.name),
+      upCached: cached.has(a.name),
       svcText,
       useText,
     };
@@ -325,7 +586,16 @@ const accountRows = computed(() => {
 });
 
 // ---------- 接入方式（地址与凭证） ----------
-const entryBaseUrl = computed(() => `http://127.0.0.1:${entryPortLive.value}`);
+/**
+ * 展示用端口：监听中必须用真实监听端口（客户端要连的就是它）；没在监听时用配置端口，
+ * 否则改完端口还没启动，地址栏还挂着上一次的旧端口，复制出去就是错的。
+ */
+const entryDisplayPort = computed(() =>
+  entryRunning.value || !entryCfg.value.port
+    ? entryPortLive.value
+    : Number(entryCfg.value.port) || entryPortLive.value,
+);
+const entryBaseUrl = computed(() => `http://127.0.0.1:${entryDisplayPort.value}`);
 /** 三类客户端的协议路径（展示与一键复制）。 */
 const entryEndpoints = computed(() => [
   { name: "Anthropic", url: `${entryBaseUrl.value}/v1/messages` },
@@ -425,6 +695,7 @@ async function startEntry() {
   try {
     await api.startEntry();
     showToast("聚合已启动监听", "success");
+    emit("refresh-status");
     refresh();
   } catch (e) {
     toastError("聚合启动失败", e);
@@ -434,6 +705,7 @@ async function stopEntry() {
   try {
     await api.stopEntry();
     showToast("聚合已停止", "success");
+    emit("refresh-status");
   } catch (e) {
     toastError("聚合停止失败", e);
   }
@@ -444,6 +716,8 @@ const fmtN = (v: any) => Number(v || 0).toLocaleString();
 </script>
 
 <style scoped>
+/* 保存/重启按钮里的转圈（与 ServicesView 同一套：keyframes 定义在全局 styles.css） */
+.spin { animation: spin 0.8s linear infinite; }
 /* 协议路径列表：标签行 + 独占一行的完整 URL，避免行内换行挤压按钮 */
 .ep {
   padding: 7px 0;
@@ -482,21 +756,60 @@ const fmtN = (v: any) => Number(v || 0).toLocaleString();
   word-break: break-all;
   user-select: all;
 }
-.dot {
-  display: inline-block;
-  width: 7px;
-  height: 7px;
+/* 状态条：标签在上、值在下。比 KPI 板块轻，进来第一眼就能核对入口在不在跑。
+   六格一行；窄窗（悬浮窗尺寸）折成 3×2，不会把「42 个 · 1 账号失败」挤成省略号。
+   分隔线用格子的 inset 阴影，容器自身透明，折行时不会留下被 gap 底色填满的空格。 */
+.estate {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  overflow: hidden;
+  margin: 2px 0 4px;
+}
+@media (max-width: 860px) {
+  .estate { grid-template-columns: repeat(3, 1fr); }
+}
+.ecell {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 9px;
+  box-shadow: inset -1px -1px 0 var(--line);
+  background: var(--ink-1);
+}
+.ek {
+  font-family: var(--font-mono);
+  font-size: var(--fs-fine);
+  color: var(--txt-3);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.ev {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--txt);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ev.mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.ev.ok { color: var(--ok); }
+.ev.warn { color: var(--warn); }
+.edot {
+  flex: none;
+  width: 5px;
+  height: 5px;
   border-radius: 50%;
   background: var(--txt-3);
-  margin-right: 5px;
-  vertical-align: 1px;
+  opacity: 0.55;
 }
-.dot.on {
-  background: var(--ok);
-}
-.dot.busy {
-  background: var(--warn);
-}
+.edot.on { background: var(--ok); opacity: 1; }
+.edot.busy { background: var(--warn); opacity: 1; }
 /* 账号行：勾选 · 状态点 · 名字 · 服务 · 用量。等宽数字让四行用量右端对齐 */
 .acct-list {
   display: flex; flex-direction: column;
@@ -513,6 +826,8 @@ const fmtN = (v: any) => Number(v || 0).toLocaleString();
   cursor: pointer;
 }
 .acct-row:last-of-type { border-bottom: none; }
+/* 未参与的账号整行压暗：一眼分得出「有哪些账号」和「哪些在聚合里」 */
+.acct-row.off { opacity: 0.55; }
 .acct-row input[type="checkbox"] { flex: none; }
 .acct-dot {
   flex: none; width: 5px; height: 5px; border-radius: 50%;
@@ -521,6 +836,22 @@ const fmtN = (v: any) => Number(v || 0).toLocaleString();
 .acct-dot.on { background: var(--ok); opacity: 1; }
 .acct-dot.busy { background: var(--warn); opacity: 1; }
 .acct-nm { flex: none; font-weight: 600; }
+.acct-warn {
+  flex: none;
+  padding: 0 5px;
+  border-radius: var(--r-xs);
+  font-size: var(--fs-fine);
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+  color: var(--warn);
+  white-space: nowrap;
+}
+/* 同一个提示条里两档退化配色分开：失败红、用缓存琥珀（提示条整体按最严重的那档着色） */
+.model-hint .cached { color: var(--warn); }
+/* 拉取失败比「用缓存顶着」更严重：同一徽标用红/琥珀区分两档退化 */
+.acct-warn.err {
+  background: color-mix(in srgb, var(--err) 14%, transparent);
+  color: var(--err);
+}
 .acct-svc {
   min-width: 0; flex: 1;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -529,21 +860,6 @@ const fmtN = (v: any) => Number(v || 0).toLocaleString();
 .acct-use {
   flex: none; font-family: var(--font-mono); font-size: var(--fs-fine);
   color: var(--txt-3); font-variant-numeric: tabular-nums; white-space: nowrap;
-}
-.acct-group { margin-top: 10px; }
-.acct-group:first-of-type { margin-top: 12px; }
-.acct-h {
-  display: flex; align-items: baseline; gap: 6px;
-  font-size: var(--fs-body); font-weight: 600;
-  padding-bottom: 3px; border-bottom: 1px solid var(--line);
-}
-.acct-h .fc-sub {
-  min-width: 0; flex: 1;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  font-weight: 400;
-}
-.card-actions {
-  margin-top: 8px;
 }
 .dup-filter {
   margin-bottom: 6px;

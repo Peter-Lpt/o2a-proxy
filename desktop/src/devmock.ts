@@ -35,21 +35,22 @@ function rnd(seed: number): number {
 
 // ---------- 配置 ----------
 const ACCOUNTS = [
-  { id: "acc-1", name: "aliyun", openai_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", anthropic_url: "" },
-  { id: "acc-2", name: "oc-zen", openai_url: "https://opencode.ai/zen/v1/chat/completions", anthropic_url: "" },
-  { id: "acc-3", name: "ds", openai_url: "https://api.deepseek.com", anthropic_url: "" },
+  { id: "acc-1", name: "aliyun", openai_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", api_key: "sk-dev", anthropic_url: "" },
+  { id: "acc-2", name: "oc-zen", openai_url: "https://opencode.ai/zen/v1/chat/completions", api_key: "sk-dev", anthropic_url: "" },
+  { id: "acc-3", name: "ds", openai_url: "https://api.deepseek.com", api_key: "sk-dev", anthropic_url: "" },
   {
     id: "acc-4",
     name: "oc-go",
     openai_url: "https://opencode.ai/zen/go/v1",
+    api_key: "sk-dev",
     anthropic_url: "",
     quota: { url: "https://opencode.ai/zen/go/v1" },
     quota_source: "opencode-go",
   },
-  { id: "acc-5", name: "openrouter", openai_url: "https://openrouter.ai/api/v1", anthropic_url: "" },
-  { id: "acc-6", name: "wb", openai_url: "http://127.0.0.1:17888/v1", anthropic_url: "", context_1m: true },
-  { id: "acc-7", name: "step", openai_url: "https://api.stepfun.com/v1/chat/completions", anthropic_url: "" },
-  { id: "acc-8", name: "qoder", openai_url: "http://127.0.0.1:8790/v1", anthropic_url: "", context_1m: true },
+  { id: "acc-5", name: "openrouter", openai_url: "https://openrouter.ai/api/v1", api_key: "sk-dev", anthropic_url: "" },
+  { id: "acc-6", name: "wb", openai_url: "http://127.0.0.1:17888/v1", api_key: "sk-dev", anthropic_url: "", context_1m: true },
+  { id: "acc-7", name: "step", openai_url: "https://api.stepfun.com/v1/chat/completions", api_key: "sk-dev", anthropic_url: "" },
+  { id: "acc-8", name: "qoder", openai_url: "http://127.0.0.1:8790/v1", api_key: "sk-dev", anthropic_url: "", context_1m: true },
 ];
 
 const SERVICES = [
@@ -132,6 +133,17 @@ const CONFIG = {
   proxy: "",
   retry: { enabled: true, max_attempts: 3 },
   services: SERVICES,
+  // 聚合（与 get_status 里那条伪行保持同一份事实：启用、端口 10999、两个参与账号）。
+  // 少了这块，聚合页会显示「进程在跑但配置未启用」「配置端口 ≠ 实际监听端口」两个假告警。
+  entry: {
+    enabled: true,
+    listen: true,
+    port: 10999,
+    auth_token: "",
+    accounts: ["acc-4", "acc-3"],
+    models: [],
+    providers: {},
+  },
 };
 
 // 运行态：前两个服务在跑，用来同时看到「运行中」和「已停止」两种界面
@@ -402,10 +414,41 @@ function shiftLive() {
 }
 
 // ---------- 命令表 ----------
-const handlers: Record<string, Handler> = {
-  read_config: () => JSON.parse(JSON.stringify(CONFIG)),
-  save_config: () => null,
-  get_status: () => ({
+// 聚合入口的 /status 摘要（与 engine/src/entry/http.rs 的 status_response 同形状）：
+// 两个参与账号故意一种「拉取失败」一种「用缓存顶着」，浏览器里才能同时看到红/琥珀两档提示；
+// total 必须等于参与账号数（引擎只对参与账号发起拉取），否则数字自相矛盾。
+// names 是引擎算好的可路由对外名数（candidates），与 upstream_names（上游去重名）不是一个口径。
+const ENTRY_TASK = {
+  active: false,
+  active_streams: 1,
+  selectable: true,
+  names: 47,
+  upstream_total: 2,
+  upstream_failed: ["oc-go"],
+  upstream_names: 42,
+  upstream_cached: ["ds"],
+  // 引擎给的是 RFC3339 UTC：本地时区下应显示为 MM-DD HH:mm
+  models_fetched_at: "2026-11-14T08:20:00Z",
+};
+
+/** 入口是否在监听。start_entry / stop_entry 改这里，get_status 读这里 —— 有了可变状态，
+ *  「启停后状态条是否立刻跟上」才能在浏览器里验。 */
+let entryLive = true;
+/** 实际监听端口：启动时从配置快照过来，保存配置不会改它——这样「保存了但没重启」才会
+ *  出现「配置端口 ≠ 实际监听端口」，与真机行为一致。 */
+let entryLivePort = 10999;
+
+/** 配置里的入口端口（改完点保存即生效于 CONFIG，但要重启才真的换端口）。 */
+function configuredEntryPort(): number {
+  return Number((CONFIG as any).entry?.port) || 10999;
+}
+
+/** 入口 /status 摘要（与 engine/src/entry/http.rs 的 status_response 同形状）。
+ *  port 是实际监听端口（引擎自报），configPort 是配置端口，二者可以不同。 */
+function buildStatus() {
+  const configPort = configuredEntryPort();
+  const entryPort = entryLive ? entryLivePort : configPort;
+  return {
     root: "F:\\workspace\\demo\\o2a-proxy",
     statsDir: "F:\\workspace\\demo\\o2a-proxy\\data\\cache_stats",
     accounts: ACCOUNTS.map((a) => ({ id: a.id, name: a.name })),
@@ -416,16 +459,16 @@ const handlers: Record<string, Handler> = {
         kind: "entry",
         name: "聚合",
         comment: "聚合",
-        running: true,
-        enabled: true,
-        port: 10999,
-        listen_address: 10999,
+        running: entryLive,
+        enabled: !!(CONFIG as any).entry?.enabled,
+        port: entryPort,
+        listen_address: entryPort,
         listen_host: "127.0.0.1",
         host: "127.0.0.1",
         mode: "entry",
         model: "按模型名路由",
         isEntry: true,
-        task: { active: false, active_streams: 1 },
+        task: ENTRY_TASK,
         accounts: ["oc-go", "ds"],
         members: ["oc-go", "ds", "codex-ds"],
       },
@@ -446,18 +489,30 @@ const handlers: Record<string, Handler> = {
       })),
     ],
     entry: {
-      enabled: true,
+      enabled: !!(CONFIG as any).entry?.enabled,
       id: "svc-entry",
       kind: "entry",
       name: "聚合",
-      port: 10999,
-      configPort: 10999,
-      running: true,
+      port: entryPort,
+      configPort,
+      running: entryLive,
       accounts: ["oc-go", "ds"],
       members: ["oc-go", "ds", "codex-ds"],
-      task: { active: false, active_streams: 1 },
+      task: ENTRY_TASK,
     },
-  }),
+  };
+}
+
+const handlers: Record<string, Handler> = {
+  read_config: () => JSON.parse(JSON.stringify(CONFIG)),
+  // 真的把改动并回 CONFIG：保存后 loadConfig 才能读回新值，
+  // 否则「保存 → 脏标清空 → 再读一次」这条链路在浏览器里永远验不了。
+  save_config: (args: any) => {
+    const next = args?.cfg;
+    if (next && typeof next === "object") Object.assign(CONFIG, next);
+    return null;
+  },
+  get_status: buildStatus,
   is_port_open: () => false,
   get_quota: (a) => ({
     // 形状对齐 crates/o2a-quota/src/base.rs 的 make_snapshot / empty_window
@@ -477,8 +532,19 @@ const handlers: Record<string, Handler> = {
   start_service: () => null,
   stop_service: () => null,
   toggle_service: () => null,
-  start_entry: () => null,
-  stop_entry: () => null,
+  start_entry: () => {
+    entryLive = true;
+    entryLivePort = configuredEntryPort();
+    return null;
+  },
+  stop_entry: () => {
+    entryLive = false;
+    return null;
+  },
+  refresh_entry_models: () => ({
+    port: entryLive ? entryLivePort : configuredEntryPort(),
+    names: ENTRY_TASK.names,
+  }),
   get_stats: (a) => buildStats(String(a?.range || "today"), a?.model || "", a?.start, a?.end),
   get_daily: (a) => buildDaily(String(a?.start || today), String(a?.end || today)),
   get_live: () => ({ records: shiftLive(), updatedAt: localStamp(NOW) }),

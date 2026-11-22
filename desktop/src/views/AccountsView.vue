@@ -141,7 +141,7 @@ import {
 } from "../stores/accountDefaults";
 import { askConfirm, errText, showToast } from "../stores/ui";
 import { isNonTokenPricing } from "../stores/quotaScope";
-import { cacheKey, modelCache } from "../composables/useModels";
+import { cacheKey, putModelCache } from "../composables/useModels";
 import Icon from "../components/Icon.vue";
 import SelectBox from "../components/SelectBox.vue";
 
@@ -221,7 +221,7 @@ async function testAccount() {
     const res = await api.fetchModels(baseUrl, apiKey);
     if (seq !== testSeq) return;
     if (res.ok) {
-      modelCache.set(cacheKey(baseUrl, apiKey), { models: res.models, fetchedAt: Date.now() });
+      putModelCache(cacheKey(baseUrl, apiKey), res.models);
       setAccHint(`连接成功：${res.models.length} 个模型可用`, false);
     } else {
       setAccHint("连接失败：" + (res.error || ""), true);

@@ -21,6 +21,19 @@ export interface ModelCacheEntry {
 }
 export const modelCache = new Map<string, ModelCacheEntry>();
 
+/**
+ * 缓存版本号：Map 本身不是响应式的，computed 里直接读它只会在别的依赖变化时才重算。
+ * 任何写入都 bump 一次版本，读缓存的 computed 只要 touch 这个 ref 就能跟着刷新
+ * （聚合页的候选列表 / 重名检测都依赖这一点：点 ↻ 拉完必须立刻看到结果）。
+ */
+export const modelCacheVersion = ref(0);
+
+/** 写缓存并 bump 版本号：拿到新结果的地方都走这里，别再直接 `modelCache.set`（会绕过刷新）。 */
+export function putModelCache(key: string, models: string[], fetchedAt = Date.now()) {
+  modelCache.set(key, { models, fetchedAt });
+  modelCacheVersion.value++;
+}
+
 export function cacheKey(baseUrl: string, apiKey: string): string {
   return `${baseUrl}\n${apiKey}`;
 }
@@ -44,12 +57,17 @@ export async function performFetchModels(baseUrl: string, apiKey: string): Promi
   if (!apiKey) return existing?.models ?? null;
   modelFetchCount++;
   modelRefreshing.value = true;
+  // 复用同一个 entry 对象：inflight 要在整个生命周期里挂在缓存上做并发去重，
+  // 成功时只换 models/fetchedAt 并 bump 版本号（不能整体替换对象，否则 finally 里的
+  // 清理会落到一个已经被换掉的旧对象上）。
   const entry = existing || { models: [], fetchedAt: 0 };
   const promise = (async () => {
     try {
       const res = await api.fetchModels(baseUrl, apiKey);
       if (res.ok) {
-        modelCache.set(key, { models: res.models, fetchedAt: Date.now() });
+        entry.models = res.models;
+        entry.fetchedAt = Date.now();
+        modelCacheVersion.value++;
         return res.models;
       }
       return entry.models || null;
