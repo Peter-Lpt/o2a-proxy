@@ -10,7 +10,9 @@ use crate::state::{EngineState, ServiceState};
 
 use super::direct::account_direct_services;
 use super::state::EntryState;
-use super::upstream::{fetch_upstream_names, upstream_timeout, UpstreamFetch};
+use super::upstream::{
+    fetch_upstream_names_with_cache, models_cache_path, upstream_timeout, UpstreamFetch,
+};
 
 /// 装配入口运行态：参与账号 → 转发单元 → 上游模型名 → 名字表。
 ///
@@ -45,7 +47,16 @@ pub(super) async fn assemble_entry_state(
             .filter(|s| !s.is_entry())
             .collect();
     let members = crate::pick_by_accounts(services, &cfg.accounts);
-    let upstream = fetch_upstream_names(&accounts, timeout, &engine.proxy).await;
+    // 拉名字表：成功即落盘，失败的账号用缓存顶上。
+    let cache_path = models_cache_path(Some(engine.config_path.as_path()));
+    let upstream = fetch_upstream_names_with_cache(
+        &accounts,
+        timeout,
+        &engine.proxy,
+        Some(cache_path.as_path()),
+    )
+    .await;
+    let fetched_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let directs = account_direct_services(&accounts, &members, &top_token);
 
     let mut states: Vec<Arc<ServiceState>> = Vec::new();
@@ -85,11 +96,14 @@ pub(super) async fn assemble_entry_state(
         total,
         failed,
         failed_keys,
+        cached,
     } = upstream;
     let mut es = EntryState::build_with(states, accounts, names, cfg);
     es.upstream_total = total;
     es.upstream_failed = failed;
     es.upstream_failed_keys = failed_keys;
+    es.upstream_cached = cached;
+    es.models_fetched_at = fetched_at;
     // 退化路由留痕：本次有账号拉取失败时，唯一裸名可能还有没取到列表的提供方（只写日志）。
     es.warn_degraded_bare_routes();
     let es = Arc::new(es);
@@ -118,6 +132,13 @@ pub(super) async fn assemble_entry_state(
         es.upstream_names,
         es.upstream_failed.len()
     );
+    if !es.upstream_cached.is_empty() {
+        tracing::warn!(
+            "[entry] 名字表有 {} 个账号的名字来自落盘缓存（可能已过期）：{}",
+            es.upstream_cached.len(),
+            es.upstream_cached.join(", ")
+        );
+    }
     Ok(es)
 }
 
@@ -283,5 +304,65 @@ impl EntryApp {
         *self.inner.write().unwrap_or_else(|e| e.into_inner()) = es;
         tracing::info!("[entry] 热重载完成：{n} 个转发单元 / {names} 个对外名");
         Ok(n)
+    }
+
+    /// 重拉各账号上游 `/models` 并替换名字表（`POST /_refresh_models`）。
+    ///
+    /// 与 [`EntryApp::reload`] 的区别：不重读配置、不重建 `ServiceState`、不动端口与连接池。
+    /// 刷新后名字表为空则不提交，保留旧表。
+    pub async fn refresh_models(&self) -> anyhow::Result<usize> {
+        let Some(ctx) = &self.reload else {
+            anyhow::bail!("该入口实例不支持刷新模型列表");
+        };
+        // 沿用已装载的转发单元，只换名字表。
+        let current = self.state();
+        let accounts = o2a_config::load_accounts_at(&ctx.engine.config_path);
+        let accounts = crate::pick_accounts(accounts, &ctx.accounts);
+        let cfg_raw: Value = std::fs::read_to_string(&ctx.engine.config_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| json!({}));
+        let timeout = upstream_timeout(&cfg_raw);
+        let cache_path = models_cache_path(Some(ctx.engine.config_path.as_path()));
+        let upstream = fetch_upstream_names_with_cache(
+            &accounts,
+            timeout,
+            &ctx.engine.proxy,
+            Some(cache_path.as_path()),
+        )
+        .await;
+        let fetched_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let UpstreamFetch {
+            names,
+            total,
+            failed,
+            failed_keys,
+            cached,
+        } = upstream;
+        let entry_cfg = self.entry_cfg(ctx);
+        let mut next = EntryState::build_with(current.states.clone(), accounts, names, &entry_cfg);
+        if next.candidates.is_empty() {
+            anyhow::bail!(
+                "刷新后没有任何可调用的对外名（上游 {} 个账号全部失败或未配置），保留原名字表",
+                total
+            );
+        }
+        next.upstream_total = total;
+        next.upstream_failed = failed;
+        next.upstream_failed_keys = failed_keys;
+        next.upstream_cached = cached;
+        next.models_fetched_at = fetched_at;
+        let n = next.candidates.len();
+        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+        tracing::info!("[entry] 模型列表刷新完成：{n} 个对外名");
+        Ok(n)
+    }
+
+    /// 本次刷新使用的入口设置（白名单/主模型字段）。
+    fn entry_cfg(&self, ctx: &ReloadCtx) -> EntrySettings {
+        let entry_svc = o2a_config::load_config_at(&ctx.engine.config_path)
+            .into_iter()
+            .find(|s| s.is_entry());
+        entry_settings_for(&ctx.engine, entry_svc.as_ref(), &ctx.accounts)
     }
 }

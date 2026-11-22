@@ -3089,3 +3089,275 @@ async fn anthropic_only_account_contributes_upstream_names() {
         "应带 anthropic-version: {got:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// /v1/models 的形状覆盖、来源标注、落盘缓存与 POST /_refresh_models
+// ---------------------------------------------------------------------------
+
+/// `?shape=` 能覆盖头部启发式，双向都成立。
+#[tokio::test]
+async fn shape_query_param_overrides_header_heuristic() {
+    let (port, _caps) = spawn_entry(sample_services()).await;
+    let base = format!("http://127.0.0.1:{port}/v1/models");
+    let client = reqwest::Client::new();
+
+    // 只带 x-api-key → 默认 Anthropic 形状（Claude Code）
+    let v: Value = client
+        .get(&base)
+        .header("x-api-key", "sk-x")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(v.get("has_more").is_some(), "默认应是 Anthropic 形状: {v}");
+
+    // 同一个请求 + ?shape=openai → 翻成 OpenAI 形状
+    let v: Value = client
+        .get(format!("{base}?shape=openai"))
+        .header("x-api-key", "sk-x")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["object"], "list", "?shape=openai 应覆盖启发式: {v}");
+    assert!(
+        v["data"][0].get("type").is_none(),
+        "OpenAI 条目不该有 type: {v}"
+    );
+
+    // 反向：Bearer（OpenAI 形状）+ ?shape=anthropic
+    let v: Value = client
+        .get(format!("{base}?shape=anthropic"))
+        .bearer_auth("sk-x")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        v["data"][0]["type"], "model",
+        "?shape=anthropic 应覆盖: {v}"
+    );
+    assert_eq!(v["has_more"], false);
+}
+
+/// /v1/models 顶层带 catalog 来源标注。
+#[tokio::test]
+async fn models_listing_carries_catalog_provenance() {
+    let port = spawn_models_stub(r#"{"data":[{"id":"m-a"}]}"#).await;
+    let cfg = json!({
+        "auth_token": "tk",
+        "accounts": [
+            {"id": "acc-ok", "name": "ok", "api_key": "k",
+             "openai_url": format!("http://127.0.0.1:{port}/v1")},
+            {"id": "acc-bad", "name": "bad", "api_key": "k",
+             "openai_url": "http://127.0.0.1:1/v1"},
+        ],
+        "entry": {"enabled": true, "port": 19031, "accounts": ["acc-ok", "acc-bad"]},
+        "services": [
+            {"id": "svc-ok", "comment": "ok", "account": "acc-ok",
+             "listen_address": 11561, "model": "ok-main", "override_model": false},
+            {"id": "svc-bad", "comment": "bad", "account": "acc-bad",
+             "listen_address": 11562, "model": "bad-main", "override_model": false},
+        ],
+    });
+    let (_dir, app) = entry_app_from_config(cfg).await;
+    let router = crate::entry::build_router(app);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let v: Value = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{port}/v1/models"))
+        .bearer_auth("tk")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cat = &v["catalog"];
+    assert_eq!(cat["source"], "degraded", "有账号拉取失败要自报家门: {v}");
+    assert_eq!(cat["stale"], true);
+    assert_eq!(cat["failed_accounts"], json!(["bad"]), "{v}");
+    assert_eq!(cat["names"], v["data"].as_array().unwrap().len(), "{v}");
+    // 降级时也带 fetched_at（最近一次拉取尝试的时间）。
+    assert!(
+        cat["fetched_at"].as_str().is_some_and(|s| !s.is_empty()),
+        "要标注拉取时间: {v}"
+    );
+}
+
+/// 落盘缓存兜底：上游全挂也能沿用上次的名字。
+#[tokio::test]
+async fn disk_cache_keeps_names_when_upstream_is_down() {
+    let cache_dir = tempfile::tempdir().unwrap();
+    let cache_file = cache_dir.path().join("models-cache.json");
+    std::fs::write(
+        &cache_file,
+        json!({
+            "version": 1,
+            "saved_at": "2026-01-01T00:00:00Z",
+            "accounts": {"acc-1": ["cached-a", "cached-b"]},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // 上游完全不可达
+    let mut a = acct_entry("acc-1", "solo");
+    a.openai_url = "http://127.0.0.1:1/v1".to_string();
+    let out = crate::entry::fetch_upstream_names_with_cache(
+        &[a],
+        Duration::from_millis(500),
+        &o2a_config::ProxySettings::default(),
+        Some(cache_file.as_path()),
+    )
+    .await;
+    assert_eq!(
+        out.names.get("acc-1").cloned().unwrap_or_default(),
+        vec!["cached-a".to_string(), "cached-b".to_string()],
+        "缓存里的名字要顶上"
+    );
+    assert_eq!(out.cached, vec!["solo".to_string()], "要记下谁用了缓存");
+    assert!(out.failed.is_empty(), "补上了就不算失败: {:?}", out.failed);
+    assert!(out.failed_keys.is_empty());
+}
+
+/// 全失败不写盘，避免清空旧名单。
+#[tokio::test]
+async fn disk_cache_is_not_clobbered_when_every_fetch_fails() {
+    let cache_dir = tempfile::tempdir().unwrap();
+    let cache_file = cache_dir.path().join("models-cache.json");
+    let original = json!({
+        "version": 1,
+        "accounts": {"acc-1": ["keep-me"]},
+    })
+    .to_string();
+    std::fs::write(&cache_file, &original).unwrap();
+    let mut a = acct_entry("acc-1", "solo");
+    a.openai_url = "http://127.0.0.1:1/v1".to_string();
+    let _ = crate::entry::fetch_upstream_names_with_cache(
+        &[a],
+        Duration::from_millis(500),
+        &o2a_config::ProxySettings::default(),
+        Some(cache_file.as_path()),
+    )
+    .await;
+    let after: Value =
+        serde_json::from_str(&std::fs::read_to_string(&cache_file).unwrap()).unwrap();
+    assert_eq!(
+        after["accounts"]["acc-1"],
+        json!(["keep-me"]),
+        "全失败时不得覆写缓存: {after}"
+    );
+}
+
+/// `POST /_refresh_models`：不重读服务配置、只重拉上游名字，新名字立刻进 /v1/models。
+#[tokio::test]
+async fn refresh_models_endpoint_rereads_upstream_names_only() {
+    // 桩里的名字可在两次请求之间变化（模拟上游新上模型）
+    let list: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec!["old-model".to_string()]));
+    let list_h = list.clone();
+    let stub = axum::Router::new().route(
+        "/v1/models",
+        axum::routing::get(move || {
+            let list = list_h.clone();
+            async move {
+                let items: Vec<Value> = list
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|m| json!({"id": m}))
+                    .collect();
+                axum::Json(json!({"data": items}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let stub_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(listener, stub).await.unwrap();
+    });
+
+    let (_dir, app) = entry_app_from_config(json!({
+        "auth_token": "tk",
+        "accounts": [{"id": "acc-1", "name": "a1", "api_key": "k",
+                      "openai_url": format!("http://127.0.0.1:{stub_port}/v1")}],
+        "entry": {"enabled": true, "port": 19032, "accounts": ["acc-1"]},
+        "services": [
+            {"id": "svc-a", "comment": "a", "account": "acc-1",
+             "listen_address": 11563, "model": "", "override_model": false},
+        ],
+    }))
+    .await;
+    let before: Vec<String> = app.state().candidates.clone();
+    assert!(before.contains(&"old-model".to_string()), "{before:?}");
+
+    // 上游改名
+    *list.lock().unwrap() = vec!["new-model".to_string()];
+
+    let router = crate::entry::build_router(app.clone());
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let resp = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/_refresh_models"))
+        .bearer_auth("tk")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["status"], "refreshed", "{v}");
+
+    let after: Vec<String> = app.state().candidates.clone();
+    assert!(
+        after.contains(&"new-model".to_string()),
+        "新名字要进来: {after:?}"
+    );
+    assert!(
+        !after.contains(&"old-model".to_string()),
+        "旧名字要消失: {after:?}"
+    );
+}
+
+/// `POST /_refresh_models` 需要凭证：不能给未授权者一个「打上游」的免费开关。
+#[tokio::test]
+async fn refresh_models_requires_token() {
+    let (_dir, app) = entry_app_from_config(json!({
+        "auth_token": "tk",
+        "accounts": [{"id": "acc-1", "name": "a1", "api_key": "k",
+                      "openai_url": "http://127.0.0.1:1/v1"}],
+        "entry": {"enabled": true, "port": 19033, "accounts": ["acc-1"]},
+        "services": [],
+    }))
+    .await;
+    let router = crate::entry::build_router(app);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let resp = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/_refresh_models"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}

@@ -147,7 +147,7 @@ fn log_extra(f: &Forward<'_>) {
 ///
 /// 只重放连接层失败：`Headers` 重放会把下游等待翻倍（上游已经卡满 120s），`Read` / `FirstByte`
 /// / `Body` 均发生在响应头到达之后，重放语义不同。重放的前提也仍是「尚未向客户端下发任何字节」
-/// （本函数返回前不写响应体），符合 `docs/retry-design.md` 的 POST 重放约定。
+/// （本函数返回前不写响应体），因此按 POST 重放也安全。
 async fn send_with_connection_retry(
     st: &ServiceState,
     f: &Forward<'_>,

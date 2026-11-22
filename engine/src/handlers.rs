@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::Router;
@@ -131,7 +131,10 @@ async fn handle_any(State(st): State<Arc<ServiceState>>, req: Request) -> Respon
         if path == "/pricing-meta" {
             return crate::m5_quota::handle_pricing_meta(&st);
         }
-        return handle_get(&st, &path, req.uri().query());
+        // headers 供 /v1/models 判定响应形状。
+        let query = req.uri().query().map(str::to_string);
+        let headers = req.headers().clone();
+        return handle_get(&st, &path, query.as_deref(), &headers);
     }
     // 7) POST 代理分发（按分发模式分派到 claude / codex / direct 三条转发路径）
     crate::proxy::handle_proxy(st, req).await
@@ -147,13 +150,17 @@ fn client_str(c: o2a_config::ClientKind) -> &'static str {
 
 /// GET 端点分发。
 /// /quota 与 /pricing-meta 属 M5；未知 GET 路径回退根摘要。
-fn handle_get(st: &ServiceState, path: &str, query: Option<&str>) -> Response {
+fn handle_get(st: &ServiceState, path: &str, query: Option<&str>, headers: &HeaderMap) -> Response {
     let svc = st.service.read().unwrap_or_else(|e| e.into_inner());
     match path {
-        "/models" | "/v1/models" => json_response(
-            &json!({"object": "list", "data": model_entries(&svc)}),
-            StatusCode::OK,
-        ),
+        // 与入口端口共用形状判定与渲染。
+        "/models" | "/v1/models" => {
+            let shape = crate::models::shape_of(headers, query);
+            json_response(
+                &crate::models::render(shape, &model_metas(&svc)),
+                StatusCode::OK,
+            )
+        }
         "/status" => {
             let t = st.task_snapshot();
             json_response(
@@ -281,35 +288,24 @@ pub(crate) fn query_params(query: Option<&str>) -> std::collections::BTreeMap<St
     out
 }
 
-/// 单条模型条目：无 default 键（override=true 时列表固定一条）。
-pub fn model_entry(svc: &o2a_config::Service) -> Value {
-    // context：服务声明的输出上限；未声明时为 null（不再编造一个数字）
-    json!({
-        "id": svc.model,
-        "object": "model",
-        "created": 0,
-        "owned_by": svc.account.name,
-        "context": svc.max_tokens,
-        "required": svc.override_model,
-    })
-}
-
-/// /v1/models 输出全集（白名单/别名矩阵）。
+/// 单服务端口的模型条目元数据（渲染在 [`crate::models`]）。
 ///
-/// - 白名单为空 → 单条（无 default 键）
-/// - 非空 → 白名单全集 + 别名键（上游名不暴露），主模型恒在列（不在白名单且
-///   不是别名目标时补入首条）；required 仅 override=true 且为主模型时标记
-pub fn model_entries(svc: &o2a_config::Service) -> Vec<Value> {
+/// 白名单为空 → 单条主模型；非空 → 白名单 ∪ 别名键，主模型恒在列。
+pub fn model_metas(svc: &o2a_config::Service) -> Vec<crate::models::ModelMeta> {
     let mut names: Vec<String> = svc.models.clone();
     for k in svc.models_map.keys() {
         if !names.contains(k) {
             names.push(k.clone());
         }
     }
-    if names.is_empty() {
-        return vec![model_entry(svc)];
-    }
     let main = svc.model.clone();
+    if names.is_empty() {
+        return vec![
+            crate::models::ModelMeta::new(main, svc.account.name.clone())
+                .context(svc.max_tokens)
+                .required(svc.override_model),
+        ];
+    }
     let upstream_values: std::collections::HashSet<&String> =
         svc.models_map.0.iter().map(|(_, v)| v).collect();
     if !main.is_empty() && !names.contains(&main) && !upstream_values.contains(&main) {
@@ -318,15 +314,10 @@ pub fn model_entries(svc: &o2a_config::Service) -> Vec<Value> {
     names
         .iter()
         .map(|m| {
-            json!({
-                "id": m,
-                "object": "model",
-                "created": 0,
-                "owned_by": svc.account.name,
-                "context": svc.max_tokens,
-                "required": svc.override_model && m == &main,
-                "default": m == &main,
-            })
+            crate::models::ModelMeta::new(m.clone(), svc.account.name.clone())
+                .context(svc.max_tokens)
+                .required(svc.override_model && m == &main)
+                .default_model(m == &main)
         })
         .collect()
 }

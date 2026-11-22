@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::http::{Method, StatusCode};
 use axum::response::Response;
 use axum::routing::any;
 use axum::Router;
@@ -22,64 +22,25 @@ use super::proto::{adapt, entry_known_path, proto_of, token_matches, unsupported
 use super::route::{entry_error, err, passthrough_copy, resolve, Route};
 use super::state::EntryState;
 
-/// 请求方是不是 Anthropic 形状（Claude Code / pi-anthropic 会带 `anthropic-version`）。
-fn wants_anthropic_shape(headers: &HeaderMap, _query: Option<&str>) -> bool {
-    if headers.contains_key("anthropic-version") {
-        return true;
-    }
-    headers.contains_key("x-api-key") && !headers.contains_key(header::AUTHORIZATION)
-}
-
-/// `/v1/models` 双形状：Anthropic 形状给 Claude Code 这类网关模型发现，
-/// OpenAI 形状给其余客户端。
+/// `/v1/models`：形状判定与条目渲染都在 [`crate::models`]，这里只负责序列化。
 ///
-/// 注意：Claude Code 的发现过滤器只保留 id 里含 `claude` / `anthropic` 的条目，
-/// 所以要让它下拉可见，需给对应服务的 `models_map` 加一个含 `claude` 的别名键
-/// （别名本来就是「接客户端固定发的名字」的机制，零新增配置）。
-fn models_response(es: &EntryState, anthropic: bool) -> Response {
-    if anthropic {
-        let created_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        let data: Vec<Value> = es
-            .candidates
-            .iter()
-            .map(|id| {
-                json!({
-                    "type": "model",
-                    "id": id,
-                    "display_name": id,
-                    "created_at": created_at,
-                })
-            })
-            .collect();
-        json_response(
-            &json!({
-                "data": data,
-                "has_more": false,
-                "first_id": es.candidates.first(),
-                "last_id": es.candidates.last(),
-            }),
-            StatusCode::OK,
-        )
-    } else {
-        json_response(
-            &json!({
-                "object": "list",
-                "data": es.candidates.iter()
-                    .map(|c| json!({"id": c, "object": "model"}))
-                    .collect::<Vec<_>>(),
-            }),
-            StatusCode::OK,
-        )
-    }
+/// Claude Code 的发现过滤器只保留 id 含 `claude` / `anthropic` 的条目，需给服务的
+/// `models_map` 加含 `claude` 的别名键才能在下拉里看到。
+fn models_response(es: &EntryState, shape: crate::models::Shape) -> Response {
+    json_response(
+        &crate::models::render_with_catalog(shape, &es.models, Some(&es.catalog())),
+        StatusCode::OK,
+    )
 }
 
 /// 入口对外提供的人读端点清单（根路径的发现响应与未知路径 404 共用同一份）。
-pub const ENTRY_ENDPOINTS: [&str; 9] = [
+pub const ENTRY_ENDPOINTS: [&str; 10] = [
     "/v1/messages",
     "/v1/messages/count_tokens",
     "/v1/chat/completions",
     "/v1/responses",
     "/v1/models",
+    "/_refresh_models",
     "/quota",
     "/stats",
     "/health",
@@ -180,6 +141,11 @@ fn status_response(app: &EntryApp, es: &EntryState) -> Response {
     out.insert("upstream_total".into(), json!(es.upstream_total));
     out.insert("upstream_failed".into(), json!(es.upstream_failed));
     out.insert("upstream_names".into(), json!(es.upstream_names));
+    // 靠落盘缓存顶着名字的账号（与 upstream_failed 互斥），名单可能已过期。
+    out.insert("upstream_cached".into(), json!(es.upstream_cached));
+    if !es.models_fetched_at.is_empty() {
+        out.insert("models_fetched_at".into(), json!(es.models_fetched_at));
+    }
     json_response(&Value::Object(out), StatusCode::OK)
 }
 
@@ -229,6 +195,16 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Respons
             ),
         };
     }
+    // 只重拉名字表，不重读配置、不重建转发单元（比 /_reload 轻）。
+    if method == Method::POST && path == "/_refresh_models" {
+        return match app.refresh_models().await {
+            Ok(n) => json_response(&json!({"status": "refreshed", "names": n}), StatusCode::OK),
+            Err(e) => json_response(
+                &json!({"status": "error", "error": e.to_string()}),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        };
+    }
     // 定价缓存清理（对齐独立端口 /pricing-reload）
     if method == Method::POST && path == "/pricing-reload" {
         if let Some(st) = es.states.first() {
@@ -241,7 +217,7 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Respons
     if method == Method::GET {
         return match path.as_str() {
             "/models" | "/v1/models" => {
-                models_response(&es, wants_anthropic_shape(&headers, query.as_deref()))
+                models_response(&es, crate::models::shape_of(&headers, query.as_deref()))
             }
             "/status" => status_response(&app, &es),
             // 聚合就是一条服务，它的端口同样提供 /stats：口径 = 该入口名下全部账号的记录

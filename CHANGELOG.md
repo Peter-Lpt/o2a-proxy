@@ -5,6 +5,36 @@
 
 ## [Unreleased]
 
+### 新增（`/v1/models`：`?shape=` 逃生门、来源标注、落盘缓存、`/_refresh_models`）
+
+- **`?shape=openai|anthropic`（也认 `claude` / `oai`）**：此前形状只看请求头（`anthropic-version`，
+  或只带 `x-api-key` 的 Claude Code），而实现文档里早就写着 `?shape=anthropic`
+  可用——实际参数被忽略。现在显式参数**优先于**头部启发式，作为误判的逃生门（用 `x-api-key`
+  认证的 OpenAI 客户端以前会被判成 Anthropic 形状且无法翻回来）。大小写与 URL 编码都正常，
+  未知值降级为启发式并留 debug 日志。
+- **入口与单服务端口共用一套渲染（`engine/src/models.rs`）**：两处此前各写一份，入口的 OpenAI 形状
+  连 `owned_by` 都没有、`created_at` 每请求现算（客户端把同一模型当成"刚刚上线"）。现在条目元数据
+  在**装配期**定型（`ModelMeta`），`created_at` 用进程级一次时间戳，请求期只序列化。单服务端口也因此
+  补齐了 Anthropic 形状（Claude Code 指向单服务端口时下拉此前是空的）。
+- **`/v1/models` 顶层带 `catalog`（来源/新鲜度自报家门）**：`source`（`upstream` / `degraded`）、
+  `stale`、`names`、`upstream_names`，降级时附 `failed_accounts` / `cached_accounts`，并带最近一次
+  拉取时间 `fetched_at`。此前 `/status` 里的 `upstream_failed` 在 models 响应里完全看不见——
+  客户端以为名字表是完整的。`/status` 同步新增 `upstream_cached` 与 `models_fetched_at`。
+- **上游名字落盘缓存 + 离线兜底**：名字表写 `models-cache.json`（与 `pricing.json` 同口径解析路径，
+  可用 `O2A_MODELS_CACHE` 覆盖）。某账号本次拉取失败时沿用缓存里的名字并在日志/`catalog` 标注
+  「可能已过期」，失败清单里摘掉它（改记 `cached`）；**全失败不写盘**，避免把好名单清空。
+  此前「重启 + 上游全挂」会得到空名字表：入口照样绑端口，但 `/v1/models` 空、所有请求 400。
+- **`POST /_refresh_models`**：只重拉各账号上游 `/models` 并替换名字表，**不重读配置、不重建转发单元、
+  不动端口与连接池**——上游新上模型时比 `POST /_reload` 轻得多（后者会重建每个 `ServiceState`）。
+  刷新后名字表为空则**不提交**（宁可留旧表，也不把入口刷成不可用）。需凭证；已列入根路径发现清单。
+- **装配期名字表不变式**：装配完成后逐个 `resolve` 校验对外名，内部出现「广告了却不可路由」的名字
+  直接 error 日志——结构性消除「`/v1/models` 列出调不通的名字」这类事故（历史上 qoder2api-hub 就栽在
+  这里：显示名被原样当上游 key 发出，静默按 auto 路由计费）。
+- 验证：`cargo test --workspace` 全绿（引擎 204 单测 + 19 集成），新增 6 例覆盖形状覆盖、catalog
+  标注、缓存兜底、缓存不被清空、`/_refresh_models` 生效与鉴权；`cargo clippy --workspace --all-targets`
+  与 `cargo fmt --check` 干净。真机冒烟：`--entry` 起桩上游，`?shape=` 双向覆盖生效，`POST
+  /_refresh_models` 把 `old-model` 换成 `new-model` 且 `fetched_at` 更新，无 token 401。
+
 ### 修复（托盘图标不显示）
 
 - **托盘图标不显示**：真正的失败点是 `Shell_NotifyIconW(NIM_ADD)` 被 UIPI 静默拒绝，
@@ -241,7 +271,7 @@
 - **聚合单位 = 账号**：引擎 `EntryState` 名字表按账号归并（`acct_bare`，裸名归属服务 = 配置顺序第一个
   提供该名字的服务），同账号多服务同名模型不再判重名；跨账号同名才算重名，消歧用 `账号名/模型名`，
   `entry.providers` 提供方改为账号 id/显示名（兼容旧服务值，自动折算账号）。桌面端聚合配置重名检测、
-  候选与文案同步账号化。方案与审计记录见 `docs/entry-account-aggregation-plan.md`。
+  候选与文案同步账号化。
 - **统一入口（聚合）—— 一个端口 + 一份凭证，接入 Claude Code / pi / Codex**：`config.json` 顶层新增可选
   `entry` 块（`enabled` / `port` / `listen` / `auth_token` / `providers`），缺省关闭、老配置行为一字不变。
   启用后 `o2a-engine --entry` 装载全部启用服务但**不绑定各自端口**，只在入口端口（缺省 11010）监听，
@@ -401,7 +431,7 @@
   账单逾期/免费额度耗尽等计费资源型不重试）。`codex`/`claude`/`direct` 七处透传分支统一接入：
   透传时记录可重试判定日志（含 status/category/code/建议退避）、缺失时补标准 `Retry-After` 头；
   配置 `retry` 块（`enabled`/`max_attempts`/`base_ms`/`max_ms`，缺省关闭）开启后，在首字节下发前
-  对可重试错误按退避重放上游，预算耗尽/不可重试则原样透传。详见 `docs/retry-design.md`。
+  对可重试错误按退避重放上游，预算耗尽/不可重试则原样透传。
 
 - **桌面端启动即返回（事件驱动）**：`start_service` 不再同步等待验证窗口（旧固定 1.2s），spawn 后立即返回；监视线程识别引擎 stdout 的「代理启动」就绪标记（失败：进程未就绪即退出 → `proxy-start-failed` 事件附日志尾部；运行后退出 → `proxy-stopped` 事件），前端 toast + 刷新状态。`start_all`/autostart 随之从 N×1.2s 串行降为即时返回；启动验证兜底保留端口探测（python 回退引擎不打印标记时可用）。跨平台：BufReader 逐行读、TcpStream 探测、线程模型在 Windows/macOS/Linux 语义一致
 - **引擎全量重写为 Rust**：原 Python 引擎（`o2a/` 包，asyncio + aiohttp）整体替换为 `o2a-engine` 二进制（tokio + axum），无 Python 运行时依赖。HTTP 契约、协议转换语义、JSONL 统计格式、config/auth 双向兼容性逐项对齐；定价与桌面端共用同一实现（golden 对齐）。

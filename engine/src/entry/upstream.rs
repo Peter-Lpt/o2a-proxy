@@ -1,26 +1,21 @@
 //! 上游 `/models` 拉取：超时解析、并发取名字与失败可见性计数。
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use o2a_config::{Account, ProxySettings};
 
 use super::state::{account_display, account_key};
 
-/// 上游 `/models` 拉取超时的缺省值与夹取区间（毫秒）：太小会把慢网关误判成失败，
-/// 太大则入口启动/热重载被一个坏账号拖住。配置项 `entry.upstream_timeout_ms`。
+/// 拉取超时的缺省值与夹取区间（毫秒），配置项 `entry.upstream_timeout_ms`。
 const UPSTREAM_TIMEOUT_DEFAULT_MS: u64 = 5_000;
 const UPSTREAM_TIMEOUT_MIN_MS: u64 = 500;
 const UPSTREAM_TIMEOUT_MAX_MS: u64 = 60_000;
 
-/// 从磁盘配置的 `entry.upstream_timeout_ms` 解析拉取超时。
-///
-/// 缺失 = [`UPSTREAM_TIMEOUT_DEFAULT_MS`]；数值越界夹取到
-/// [`UPSTREAM_TIMEOUT_MIN_MS`]..[`UPSTREAM_TIMEOUT_MAX_MS`]；类型非法（字符串 / 负数 /
-/// 小数等）告警并按默认值回退 —— 一个笔误的超时值不该让整个入口装配失败。
-/// 只在装配时（[`super::app::assemble_entry_state`]）解析，热重载走同一条路径，因此也自动生效。
+/// 解析拉取超时：缺失用缺省值，越界夹取，类型非法告警并回退缺省。
 pub(super) fn upstream_timeout(cfg_raw: &Value) -> Duration {
     let Some(raw) = cfg_raw.pointer("/entry/upstream_timeout_ms") else {
         return Duration::from_millis(UPSTREAM_TIMEOUT_DEFAULT_MS);
@@ -40,29 +35,21 @@ pub(super) fn upstream_timeout(cfg_raw: &Value) -> Duration {
     Duration::from_millis(clamped)
 }
 
-/// 上游 `/models` 拉取结果：名字表 + 可见性计数（装配日志与 `/status` 用）。
-///
-/// 拉取失败的账号**缺席** `names`（该账号退回「只认服务发布名」）；失败清单单独带出来，
-/// 让日志与 `/status` 能说清「哪个账号没取到」，而不是只剩名字表的静默变化。
+/// 上游 `/models` 拉取结果：名字表 + 失败可见性计数。
 pub struct UpstreamFetch {
-    /// 账号归并键 → 上游模型名；失败的账号缺席
+    /// 账号归并键 → 上游模型名；拉取失败的账号缺席
     pub names: HashMap<String, Vec<String>>,
-    /// 实际发起拉取的账号数（没有端点或密钥、压根没发请求的账号不计入）
+    /// 实际发起拉取的账号数（无端点或密钥的不计入）
     pub total: usize,
-    /// 拉取失败的账号显示名（配置顺序；供日志与 `/status` 列出）
+    /// 拉取失败的账号显示名
     pub failed: Vec<String>,
-    /// 拉取失败的账号归并键（与 `failed` 同序）：退化留痕时用来排除
-    /// 「唯一裸名的既有提供方自己就是失败账号」这种不构成退化的情形。
+    /// 拉取失败的账号归并键（与 `failed` 同序），供退化路由留痕排除
     pub failed_keys: Vec<String>,
+    /// 拉取失败但由落盘缓存补上名字的账号显示名（名单可能已过期）
+    pub cached: Vec<String>,
 }
 
-/// 账号归并键 → 上游 `/models` 模型名：并发拉取，单账号失败只告警并缺席
-/// （该账号退回「只认服务发布名」），不阻塞入口启动。
-///
-/// `timeout` 由 [`upstream_timeout`] 从 `entry.upstream_timeout_ms` 解析；拉取结束后按账号
-/// 汇总一条结论（成功 N / 失败 M，失败时列出显示名），失败可见性不靠调用方拼装。
-/// `proxy` 是引擎启动时解析的出网代理（顶层 `proxy` 块）：拉起时若所需上游在墙外，
-/// 这一处漏了代理会在入口装配阶段静默少一批模型名。
+/// 并发拉取各账号上游 `/models`：单账号失败只告警并缺席，不阻塞入口启动。
 pub async fn fetch_upstream_names(
     accounts: &[Account],
     timeout: Duration,
@@ -73,9 +60,7 @@ pub async fn fetch_upstream_names(
     for a in accounts {
         let key = account_key(&a.id, &a.name);
         let label = account_display(&a.id, &a.name);
-        // 端点优先 OpenAI（同一账号通常两者都配），只有 Anthropic 的账号用
-        // `{anthropic_url}/models`：Anthropic 协议同样提供模型列表，此前只认 openai_url，
-        // 导致纯 Claude 账号在入口里贡献不了名字（裸名缺提供方 → 静默少一个可选账号）。
+        // 端点优先 OpenAI，只有 Anthropic 的账号用 `{anthropic_url}/models`。
         let (url, anthropic) = match models_url(&a.openai_url) {
             Some(u) => (u, false),
             None => match models_url(&a.anthropic_url) {
@@ -119,8 +104,7 @@ pub async fn fetch_upstream_names(
             }
         }
     }
-    // 装配/重载时按账号汇总：成功 N / 失败 M，失败时把账号显示名列全（避免只打一行
-    // 「某账号失败」，用户看不出名字表里少了谁）。
+    // 按账号汇总一条结论，失败时列出显示名。
     let ok = names.len();
     if failed.is_empty() {
         tracing::info!(
@@ -140,10 +124,158 @@ pub async fn fetch_upstream_names(
         total,
         failed,
         failed_keys,
+        cached: Vec::new(),
     }
 }
 
-/// 与桌面端 `models_url` 同口径：去掉 `/chat/completions` 后请求 `/models`。
+/// 带落盘兜底的拉取：成功即落盘；拉取失败的账号用上次成功落盘的名字顶着。
+///
+/// 读失败/写失败都只留痕，不让装配失败。
+pub async fn fetch_upstream_names_with_cache(
+    accounts: &[Account],
+    timeout: Duration,
+    proxy: &ProxySettings,
+    cache_path: Option<&Path>,
+) -> UpstreamFetch {
+    let mut fetch = fetch_upstream_names(accounts, timeout, proxy).await;
+    let Some(path) = cache_path else {
+        return fetch;
+    };
+    // 旧条目 + 本次成功的新条目（新覆盖旧）。
+    let mut to_save = load_models_cache(path);
+    for (key, list) in &fetch.names {
+        to_save.insert(key.clone(), list.clone());
+    }
+    // 全失败不写盘，避免清空旧名单。
+    let fresh = !fetch.names.is_empty();
+    if fresh {
+        save_models_cache(path, &to_save);
+    }
+    // 缺席的账号从缓存补名字。
+    let mut recovered: Vec<String> = Vec::new();
+    for a in accounts {
+        let key = account_key(&a.id, &a.name);
+        if fetch.names.contains_key(&key) {
+            continue;
+        }
+        if let Some(list) = to_save.get(&key) {
+            if list.is_empty() {
+                continue;
+            }
+            tracing::warn!(
+                "[entry] 账号 '{}' 本次没取到上游模型列表，沿用落盘缓存的 {} 个名字（可能已过期）",
+                account_display(&a.id, &a.name),
+                list.len()
+            );
+            recovered.push(account_display(&a.id, &a.name));
+            fetch.names.insert(key, list.clone());
+        }
+    }
+    if !recovered.is_empty() {
+        // 补上缓存的账号已能贡献名字，从失败清单摘出、单记 `cached`。
+        let mut i = 0;
+        while i < fetch.failed_keys.len() {
+            if recovered.iter().any(|l| l == &fetch.failed[i]) {
+                fetch.failed_keys.remove(i);
+                fetch.failed.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        fetch.cached = recovered;
+    }
+    fetch
+}
+
+/// 落盘缓存路径：`O2A_MODELS_CACHE`（文件或目录）优先，否则跟随 config.json 同目录。
+const MODELS_CACHE_ENV: &str = "O2A_MODELS_CACHE";
+const MODELS_CACHE_FILE: &str = "models-cache.json";
+/// 缓存格式版本：结构变更时递增，旧文件按「没有缓存」处理。
+const MODELS_CACHE_VERSION: u64 = 1;
+
+/// 上游名字表的落盘缓存路径。
+pub(super) fn models_cache_path(config_path: Option<&Path>) -> PathBuf {
+    o2a_config::resolve_data_file_path(MODELS_CACHE_ENV, MODELS_CACHE_FILE, config_path)
+}
+
+/// 读落盘缓存：缺失、损坏、版本不符都当「没有缓存」，不阻断装配。
+pub(super) fn load_models_cache(path: &Path) -> HashMap<String, Vec<String>> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) => {
+            tracing::debug!("[entry] 模型名缓存未读取（{}）：{e}", path.display());
+            return HashMap::new();
+        }
+    };
+    let v: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("[entry] 模型名缓存损坏，已忽略（{}）：{e}", path.display());
+            return HashMap::new();
+        }
+    };
+    if v.get("version").and_then(Value::as_u64) != Some(MODELS_CACHE_VERSION) {
+        tracing::debug!(
+            "[entry] 模型名缓存版本不符（期望 {MODELS_CACHE_VERSION}），已忽略：{}",
+            path.display()
+        );
+        return HashMap::new();
+    }
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    if let Some(map) = v.get("accounts").and_then(Value::as_object) {
+        for (key, list) in map {
+            let names: Vec<String> = list
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !names.is_empty() {
+                out.insert(key.clone(), names);
+            }
+        }
+    }
+    out
+}
+
+/// 写落盘缓存：先写临时文件再 rename，避免读到截断的 JSON；失败只 warn。
+pub(super) fn save_models_cache(path: &Path, names: &HashMap<String, Vec<String>>) {
+    let mut accounts = serde_json::Map::new();
+    for (key, list) in names {
+        if list.is_empty() {
+            continue;
+        }
+        accounts.insert(key.clone(), json!(list));
+    }
+    let body = json!({
+        "version": MODELS_CACHE_VERSION,
+        "saved_at": chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        "accounts": accounts,
+    });
+    let text = match serde_json::to_string_pretty(&body) {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!("[entry] 模型名缓存序列化失败：{e}");
+            return;
+        }
+    };
+    let tmp = path.with_extension("json.tmp");
+    if let Err(e) = std::fs::write(&tmp, text) {
+        tracing::warn!("[entry] 模型名缓存写入失败（{}）：{e}", tmp.display());
+        return;
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        tracing::warn!("[entry] 模型名缓存落盘失败（{}）：{e}", path.display());
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// 拼出上游 `/models` 地址：去掉 `/chat/completions` 后缀。
 fn models_url(base: &str) -> Option<String> {
     let mut u = base.trim().trim_end_matches('/').to_string();
     if u.is_empty() {
@@ -155,12 +287,10 @@ fn models_url(base: &str) -> Option<String> {
     Some(format!("{u}/models"))
 }
 
-/// Anthropic 协议取模型列表要带的头（`GET {anthropic_url}/models`；值固定用稳定版标识）。
+/// Anthropic 协议取模型列表要带的版本头。
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
-/// 拉一个账号的上游模型列表（不设 UA：部分网关按 UA 拦截；失败返回 None）。
-/// `timeout` 由调用方传入（`entry.upstream_timeout_ms` 解析结果），不再写死。
-/// `anthropic` = 用 Anthropic 形状请求（`x-api-key` + `anthropic-version`），否则 Bearer。
+/// 拉一个账号的上游模型列表；失败返回 None。`anthropic` = 用 Anthropic 头的请求。
 async fn fetch_models_once(
     url: &str,
     api_key: &str,
@@ -168,7 +298,6 @@ async fn fetch_models_once(
     anthropic: bool,
     proxy: &ProxySettings,
 ) -> Option<Vec<String>> {
-    // 一次性 client 也要挂代理：墙外网关的模型列表拉不到，入口会静默少一批可选模型名
     let client = crate::net::one_shot_client(proxy, timeout)?;
     let mut req = client.get(url);
     req = if anthropic {

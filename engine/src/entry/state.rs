@@ -52,6 +52,8 @@ pub struct EntryState {
     pub(super) acct_name_sets: Vec<std::collections::HashSet<String>>,
     /// 可用名字全集（候选提示与 /v1/models 用，确定性顺序；白名单非空时即过滤后的白名单）
     pub candidates: Vec<String>,
+    /// 与 `candidates` 一一对应的渲染元数据（装配期定型）。
+    pub models: Vec<crate::models::ModelMeta>,
     /// 聚合模型白名单（解析后的目标集合）；None = 不限制（entry.models 为空）
     pub(super) whitelist: Option<Whitelist>,
     /// 每个账号的兜底转发服务下标（配置顺序第一个非钉选服务；没有服务的账号 = 账号直达
@@ -74,6 +76,10 @@ pub struct EntryState {
     pub(super) upstream_failed_keys: Vec<String>,
     /// 成功拉到的上游模型名去重总数（跨账号同名只算一个）
     pub upstream_names: usize,
+    /// 本次没取到列表、由落盘缓存补上名字的账号显示名（与 `upstream_failed` 互斥）。
+    pub upstream_cached: Vec<String>,
+    /// 名字表定型时刻（RFC3339，UTC）；空 = 未标注。
+    pub models_fetched_at: String,
 }
 
 /// 对外名集合（非钉选服务）：白名单 ∪ 别名键 ∪ 主模型，去重保序。
@@ -310,6 +316,7 @@ impl EntryState {
             svc_acct,
             acct_name_sets,
             candidates: Vec::new(),
+            models: Vec::new(),
             whitelist: None,
             passthrough,
             model: primary.clone(),
@@ -321,6 +328,8 @@ impl EntryState {
             upstream_failed: Vec::new(),
             upstream_failed_keys: Vec::new(),
             upstream_names,
+            upstream_cached: Vec::new(),
+            models_fetched_at: String::new(),
         };
         // 白名单（entry.models）非空 = 入口的对外名集合由它说了算：条目先解析成目标集合，
         // 再据此判定哪些条目真的能调通（/v1/models 里不挂调不通的名字）。
@@ -333,6 +342,17 @@ impl EntryState {
         es.primary_spelling = spelling;
         let candidates = es.build_candidates(&cfg.models);
         es.candidates = candidates;
+        es.models = es.build_model_meta();
+        // 不变式：列在 /v1/models 的名字必须都能解析。
+        if let Some(bad) = es
+            .candidates
+            .iter()
+            .find(|c| resolve(&es, c.as_str()).is_err())
+        {
+            tracing::error!(
+                "[entry] 内部不变式被破坏：对外名 '{bad}' 无法解析，却出现在 /v1/models 里"
+            );
+        }
         // 配置级可见性：override 模式下主模型解析不了 = 每个请求都会 400，构建时就报错，
         // 不让它看起来像一份正常配置。
         if cfg.override_model && !es.model.is_empty() {
@@ -558,6 +578,55 @@ impl EntryState {
                 "[entry] 主模型 '{}' 当前无法解析，未列入 /v1/models；请把它写进 entry.models（未发布时写 账号名/模型名 指定提供方）",
                 self.model
             );
+        }
+    }
+
+    /// 按名字表逐个 `resolve`，算出归属账号、上下文窗口与 `required`/`default`。
+    fn build_model_meta(&self) -> Vec<crate::models::ModelMeta> {
+        let mut out = Vec::with_capacity(self.candidates.len());
+        for name in &self.candidates {
+            let primary = self.is_primary(name);
+            let route = resolve(self, name.as_str()).ok();
+            let svc_idx = route.as_ref().map(|r| match r {
+                Route::Pinned(i) | Route::Named(i, _) | Route::Passthrough(i, _) => *i,
+            });
+            let pinned = route
+                .as_ref()
+                .is_some_and(|r| matches!(r, Route::Pinned(_)));
+            let (owned_by, context) = match svc_idx {
+                Some(i) => {
+                    let svc = self.states[i]
+                        .service
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let owner = self
+                        .svc_acct
+                        .get(i)
+                        .map(|a| self.accounts[*a].display.clone())
+                        .unwrap_or_default();
+                    (owner, svc.max_tokens)
+                }
+                None => (String::new(), None),
+            };
+            let mut meta = crate::models::ModelMeta::new(name.clone(), owned_by)
+                .context(context)
+                .required(pinned || (self.override_model && primary));
+            // 只有主模型打 `default`；其余候选不写该键。
+            if primary {
+                meta = meta.default_model(true);
+            }
+            out.push(meta);
+        }
+        out
+    }
+
+    /// 名字表来源/新鲜度标注，供 `/v1/models` 的 `catalog` 键。
+    pub fn catalog(&self) -> crate::models::Catalog {
+        crate::models::Catalog {
+            fetched_at: self.models_fetched_at.clone(),
+            failed: self.upstream_failed.clone(),
+            cached: self.upstream_cached.clone(),
+            upstream_names: self.upstream_names,
         }
     }
 

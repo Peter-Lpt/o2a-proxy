@@ -25,6 +25,8 @@
 //! 服务发布对外名 ∪ 账号上游 `/models`（引擎启动/热载时拉取，失败回退服务发布名）。
 //! 拉取超时 `entry.upstream_timeout_ms`（缺省 5000ms，夹取 500..60000）；失败账号在装配日志
 //! 与 `/status` 的 `upstream_failed` 可见，唯一裸名会额外告警「可能还有没取到列表的提供方」。
+//! 名字表有落盘缓存（`models-cache.json`，`O2A_MODELS_CACHE` 可覆盖）：失败账号沿用缓存里的
+//! 名字并记进 `upstream_cached`，全失败不写盘。只重拉名字用 `POST /_refresh_models`。
 //! 跨账号同名才是重名，消歧用 `账号名/模型名`；重名提供方指定（entry.providers）值为
 //! 账号 id/显示名（兼容旧服务值，折算所属账号）。账号没有服务也参与（账号直达）。
 //! ## 协议适配
@@ -102,4 +104,4 @@ pub(crate) use route::{passthrough_copy, resolve, resolve_raw, Route};
 #[cfg(test)]
 pub(crate) use state::EntryState;
 #[cfg(test)]
-pub(crate) use upstream::fetch_upstream_names;
+pub(crate) use upstream::{fetch_upstream_names, fetch_upstream_names_with_cache};
