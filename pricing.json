@@ -407,7 +407,7 @@
         "category": "third-party",
         "note": "价格来自控制台截图（闲时/忙时两档），与 deepseek-v4.1-flash 一致；时段沿用东八区 22:00-08:00 闲时约定",
         "tiers": [
-          { "range": "unlimited", "input": 1, "output": 4, "cache_hit": 0.1 }
+          { "range": "unlimited", "input": 1, "output": 4, "cache_hit": 0.02 }
         ],
         "cache": true,
         "modifiers": [
@@ -421,7 +421,7 @@
                 "override": {
                   "input": 1,
                   "output": 4,
-                  "cache_read": 0.1,
+                  "cache_read": 0.02,
                   "cache_write": 1
                 },
                 "note": "闲时价（东八区 22:00-次日 08:00）：输入 1 / 缓存命中 0.1 / 输出 4"
@@ -432,7 +432,7 @@
                 "override": {
                   "input": 2,
                   "output": 8,
-                  "cache_read": 0.2,
+                  "cache_read": 0.04,
                   "cache_write": 2
                 },
                 "note": "忙时价（东八区 08:00-22:00）：输入 2 / 缓存命中 0.2 / 输出 8"
