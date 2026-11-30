@@ -42,20 +42,29 @@
         <button type="button" class="link-btn" @click="selectAll">全选</button>
         <button type="button" class="link-btn" @click="clearAll">清空</button>
       </div>
-      <button
-        v-for="opt in visibleOptions"
-        :key="opt"
-        type="button"
-        class="ms2-opt"
-        :class="{ checked: isChecked(opt), locked: opt === locked }"
-        role="option"
-        :aria-selected="isChecked(opt)"
-        @click="toggleOpt(opt)"
+      <div
+        v-for="g in groups"
+        :key="g.key"
+        class="ms2-group"
+        role="group"
+        :aria-label="g.label || undefined"
       >
-        <span class="ms2-box">{{ isChecked(opt) ? "✓" : "" }}</span>
-        <span class="ms2-name">{{ opt }}</span>
-        <span v-if="opt === locked" class="ms2-lock">主模型</span>
-      </button>
+        <div v-if="g.label" class="ms2-group-h">{{ g.label }}</div>
+        <button
+          v-for="opt in g.items"
+          :key="opt"
+          type="button"
+          class="ms2-opt"
+          :class="{ checked: isChecked(opt), locked: opt === locked }"
+          role="option"
+          :aria-selected="isChecked(opt)"
+          @click="toggleOpt(opt)"
+        >
+          <span class="ms2-box">{{ isChecked(opt) ? "✓" : "" }}</span>
+          <span class="ms2-name">{{ opt }}</span>
+          <span v-if="opt === locked" class="ms2-lock">主模型</span>
+        </button>
+      </div>
       <div v-if="!visibleOptions.length" class="ms2-empty">
         {{ (options || []).length ? "无匹配模型" : "↻ 从账号拉取模型列表后再选择" }}
       </div>
@@ -109,6 +118,25 @@ const visibleOptions = computed(() => {
 
 const selected = computed(() => props.modelValue || []);
 
+//  已选项置顶（主模型恒在最上）：只改展示顺序，modelValue 仍是勾选顺序（= /v1/models 顺序），
+//  所以取消勾选不会动其它已选项的先后，新增的只会追加到末尾。
+const groups = computed(() => {
+  const view = visibleOptions.value;
+  const inView = new Set(view);
+  const locked = props.locked && inView.has(props.locked) ? [props.locked] : [];
+  const picked = Array.from(new Set(props.modelValue || [])).filter(
+    (v) => v !== props.locked && inView.has(v),
+  );
+  const pickedSet = new Set(picked);
+  const rest = view.filter((v) => v !== props.locked && !pickedSet.has(v));
+  const out: { key: string; label: string; items: string[] }[] = [];
+  if (locked.length) out.push({ key: "locked", label: "", items: locked });
+  // 搜索时两组都按命中过滤；任一为空就不占行
+  if (picked.length) out.push({ key: "picked", label: `已选 ${picked.length}`, items: picked });
+  if (rest.length) out.push({ key: "rest", label: picked.length ? "其他" : "", items: rest });
+  return out;
+});
+
 function isChecked(v: string): boolean {
   return selected.value.includes(v) || v === props.locked;
 }
@@ -129,7 +157,7 @@ function clearAll() {
   emit("update:modelValue", props.locked ? [props.locked] : []);
 }
 
-const MENU_MAX_H = 220;
+const MENU_MAX_H = 260;
 const MENU_MIN_H = 96;
 const MENU_GAP = 4;
 const VIEWPORT_MARGIN = 8;
@@ -294,6 +322,17 @@ onBeforeUnmount(() => {
   border-radius: 7px;
   font-size: var(--fs-body);
   color: var(--txt);
+}
+/* 已选项置顶后与「其他」之间的分界：给一行小标 + 发丝线，避免看起来只是排序变了 */
+.ms2-group + .ms2-group {
+  margin-top: 2px;
+  padding-top: 2px;
+  border-top: 1px solid var(--line);
+}
+.ms2-group-h {
+  padding: 3px 8px 1px;
+  font-size: var(--fs-label);
+  color: var(--txt-3);
 }
 .ms2-opt:hover {
   background: var(--acc-2);

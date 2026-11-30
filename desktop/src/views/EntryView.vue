@@ -212,7 +212,7 @@
           <span class="t">模型白名单</span>
           <span class="m">{{ entryWhitelist.length ? `已限制：对外 ${entryRouteCount} 个名` : "未启用 · 全部名可见" }}</span>
         </div>
-        <div class="model-hint">非空 = 对外名只看这份清单（勾选顺序即 <code>/v1/models</code> 顺序）；留空 = 不限制。</div>
+        <div class="model-hint">非空 = 对外名只看这份清单（勾选顺序即 <code>/v1/models</code> 顺序）；留空 = 不限制。已选项在下拉里置顶，便于取消。</div>
         <label class="mt">可见模型 models
           <div class="field-row">
             <MultiSelect
