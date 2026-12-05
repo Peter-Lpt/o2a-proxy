@@ -7,10 +7,12 @@ pub mod pyround;
 pub mod query;
 pub mod registry;
 pub mod replay;
+pub mod speed;
 pub mod stats;
 
 pub use aggregate::{get_daily, get_live, get_stats, MonthCum, StatsQuery};
 pub use pyround::{py_round, thousands};
+pub use speed::{output_tokens_per_sec, speed_seconds, MIN_GEN_WINDOW_MS};
 pub use query::{get_account_summary, ServiceSummaryRef, StatsEnv};
 pub use registry::{is_cache_stats_enabled, StatsRegistry};
 pub use replay::{

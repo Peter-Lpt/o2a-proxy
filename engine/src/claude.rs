@@ -230,7 +230,6 @@ async fn pump_loop(
             }
         };
         first_seen = true;
-        clock.note_first_chunk();
 
         // 总超时：关全部开块 → 已开始则 max_tokens 停止 + message_stop（graceful 而非 error）
         if clock.total_elapsed_exceeded() {
@@ -256,6 +255,9 @@ async fn pump_loop(
             if !line.starts_with("data:") {
                 continue;
             }
+            // 首字时刻口径与 direct/codex 对齐：首个 `data:` 行（SSE 事件），
+            // 不再用原始字节（上游可能先发 `:` 心跳/注释，会把首字提前、把速度压低）。
+            clock.note_first_chunk();
             let data = line[5..].trim();
             if data == "[DONE]" {
                 for ev in tr.on_done() {
@@ -452,14 +454,10 @@ pub async fn handle_non_stream(
             "reasoning_tokens": converted.get("reasoning_tokens").cloned().unwrap_or(json!(0)),
         }),
         None,
-        crate::proxy::stats_meta(
-            req_start,
-            None,
-            converted
-                .get("output_tokens")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0),
-        ),
+        // 非流式不记速度：整请求耗时里含 DNS/TLS、排队、上传与 prefill，
+        // output/总耗时 不是解码速度（短输出会被系统性低估），与 direct/codex
+        // 非流式一样只在有流式生成窗口时才有 output_tokens_per_sec。
+        crate::proxy::stats_meta(req_start, None, 0),
     );
 
     (

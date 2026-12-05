@@ -59,18 +59,20 @@ impl Agg {
             self.total_speed += s;
             let output = rec["output_tokens"].as_f64().unwrap_or(0.0);
             let duration_ms = rec["duration_ms"].as_f64().unwrap_or(0.0);
-            let first_ms = rec["first_token_ms"].as_f64().unwrap_or(0.0);
-            // token 速率口径：
-            // 流式请求 = (duration_ms - first_token_ms) / 1000，
-            // 非流式/无首字 = duration_ms / 1000。
-            let seconds = if duration_ms > first_ms && first_ms > 0.0 {
-                (duration_ms - first_ms) / 1000.0
-            } else if duration_ms > 0.0 {
-                duration_ms / 1000.0
-            } else if s > 0.0 {
-                output / s
-            } else {
-                0.0
+            let first_ms = rec["first_token_ms"].as_f64();
+            // token 速率口径与写入侧共用同一条规则（见 crate::speed）：
+            // 生成窗口（首 chunk → 结束）不可信/不可测时退回整请求耗时。
+            // 历史记录也在这里按新口径重算分母，避免旧数据里窗口塌缩的假值继续进分母。
+            let seconds = {
+                let sec = crate::speed::speed_seconds(duration_ms, first_ms);
+                if sec > 0.0 {
+                    sec
+                } else if s > 0.0 {
+                    // 兼容兜底：耗时字段缺失时用记录自带的速度反推秒数
+                    output / s
+                } else {
+                    0.0
+                }
             };
             self.token_speed_output += output;
             self.token_speed_seconds += seconds;
@@ -1312,6 +1314,36 @@ fn get_live_impl(
         tb.cmp(ta)
     });
     records.truncate(80);
+    // 实时列表逐条也按当前速度口径归一化：历史记录里可能残留「生成窗口塌缩」写出的
+    // 假值（例如 199064 tok/s）。聚合路径已重算分母，逐条展示必须同口径，
+    // 否则同一批数据在 KPI 与实时列表上互相矛盾。口径唯一实现见 crate::speed。
+    for r in records.iter_mut() {
+        let Some(obj) = r.as_object_mut() else { continue };
+        if !obj.contains_key("output_tokens_per_sec") {
+            continue;
+        }
+        let duration_ms = obj
+            .get("duration_ms")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let first_token_ms = obj.get("first_token_ms").and_then(|v| v.as_f64());
+        let output_tokens = obj
+            .get("output_tokens")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        match crate::speed::output_tokens_per_sec(duration_ms, first_token_ms, output_tokens) {
+            Some(v) => {
+                obj.insert(
+                    "output_tokens_per_sec".to_string(),
+                    json!((v * 100.0).round() / 100.0),
+                );
+            }
+            // 不可测（无输出或分母为 0）时与写入侧一致：不展示该字段
+            None => {
+                obj.remove("output_tokens_per_sec");
+            }
+        }
+    }
     Ok(json!({
         "records": records,
         "updatedAt": chrono::Local::now().to_rfc3339(),
@@ -1755,6 +1787,65 @@ mod tests {
         assert_eq!(arr.len(), 2, "昨天的记录不应出现在实时列表");
         assert_eq!(arr[0]["timestamp"], format!("{today}T10:30:00"));
         assert_eq!(arr[1]["timestamp"], format!("{today}T09:00:00"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_live_normalizes_collapsed_speed_window() {
+        // 实时列表逐条按同一速度口径归一化：历史记录里「生成窗口塌缩」写出的假值
+        // （整条流几乎同一瞬间到达 → 20 万 tok/s）必须按新口径回退到整请求耗时；
+        // 正常生成窗口的记录保持原值；无速度字段的记录不被凭空补上。
+        let dir = std::env::temp_dir().join(format!("o2a_live_speed_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("cache_stats")).unwrap();
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let rec = |minute: &str, dur: f64, first: f64, out: i64, tps: Option<f64>| {
+            let mut v = json!({
+                "timestamp": format!("{today}T10:{minute}:00"),
+                "service": "svc1",
+                "model": "m1",
+                "input_tokens": 100,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": out,
+                "duration_ms": dur,
+                "first_token_ms": first,
+                "cost": 0.01
+            });
+            if let Some(t) = tps {
+                v["output_tokens_per_sec"] = json!(t);
+            }
+            v
+        };
+        fs::write(
+            dir.join("cache_stats").join(format!("{today}.jsonl")),
+            format!(
+                "{}\n{}\n{}\n{}\n",
+                // 真实塌缩样本：窗口 0.47ms，旧口径写出 199064.82
+                serde_json::to_string(&rec("01", 2084.4, 2083.93, 94, Some(199064.82))).unwrap(),
+                // 正常样本：窗口 1500ms → 1000/1.5 = 666.67 保持不变
+                serde_json::to_string(&rec("02", 2500.0, 1000.0, 1000, Some(666.67))).unwrap(),
+                // 无速度字段：不补
+                serde_json::to_string(&rec("03", 2000.0, 500.0, 50, None)).unwrap(),
+                // 有字段但 output=0：不可测 → 移除
+                serde_json::to_string(&rec("04", 2000.0, 500.0, 0, Some(0.0))).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let live = get_live(&dir.join("cache_stats"), "svc1", "", "svc1", "").unwrap();
+        let arr = live["records"].as_array().unwrap();
+        assert_eq!(arr.len(), 4);
+        let by_ts = |m: &str| {
+            arr.iter()
+                .find(|r| r["timestamp"] == format!("{today}T10:{m}:00"))
+                .unwrap()
+        };
+        assert_eq!(by_ts("01")["output_tokens_per_sec"], 45.1);
+        assert_eq!(by_ts("02")["output_tokens_per_sec"], 666.67);
+        assert!(by_ts("03").get("output_tokens_per_sec").is_none());
+        assert!(by_ts("04").get("output_tokens_per_sec").is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

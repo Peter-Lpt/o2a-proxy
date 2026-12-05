@@ -35,27 +35,23 @@ pub struct StatsMeta {
 
 /// 统计 meta 构造（duration / first_token / 速度计算；
 /// 供 claude/codex/direct 三处流式泵共用）。
+///
+/// 速度口径统一在 [`o2a_stats::speed`]：有可信生成窗口（首 chunk → 结束，且不低于
+/// [`o2a_stats::MIN_GEN_WINDOW_MS`]）时用生成窗口，否则退回整请求耗时——上游把整条流
+/// 攒到最后一并送达时窗口会塌缩到毫秒级，旧口径会算出 20 万 tok/s 的假值。
 pub fn stats_meta(
     req_start: std::time::Instant,
     first_chunk_ts: Option<std::time::Instant>,
     output_tokens: i64,
 ) -> StatsMeta {
-    let duration_ms = Some(req_start.elapsed().as_secs_f64() * 1000.0);
+    // 取同一个 now，保证 duration_ms - first_token_ms 严格等于 now - first_chunk_ts。
+    let now = std::time::Instant::now();
+    let duration_ms = (now - req_start).as_secs_f64() * 1000.0;
     let first_token_ms = first_chunk_ts.map(|t| (t - req_start).as_secs_f64() * 1000.0);
-    // 有首 chunk 时间 → 输出速度 = output / 生成秒数；
-    // 否则回退总耗时
-    let output_tokens_per_sec = match first_chunk_ts {
-        Some(t) => {
-            let gen = t.elapsed().as_secs_f64();
-            (output_tokens > 0 && gen > 0.0).then(|| output_tokens as f64 / gen)
-        }
-        None => {
-            let total = req_start.elapsed().as_secs_f64();
-            (output_tokens > 0 && total > 0.0).then(|| output_tokens as f64 / total)
-        }
-    };
+    let output_tokens_per_sec =
+        o2a_stats::output_tokens_per_sec(duration_ms, first_token_ms, output_tokens);
     StatsMeta {
-        duration_ms,
+        duration_ms: Some(duration_ms),
         first_token_ms,
         output_tokens_per_sec,
     }
