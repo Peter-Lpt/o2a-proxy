@@ -1326,6 +1326,36 @@ async fn reload_engine(app: tauri::AppHandle) -> Result<serde_json::Value, Strin
     .map_err(|e| e.to_string())?
 }
 
+/// 把 `/_refresh_models` 的失败翻成用户能照着做的句子。
+///
+/// 旧引擎没有这条端点：未知 POST 落到聊天处理器解析 JSON，回 400 `invalid json`。
+/// 若把 ureq 的 `Display` 原样塞进 toast（`http://127.0.0.1:11010/_refresh_models: status code 400`），
+/// 用户看到的只是一条 URL —— 既看不出是版本错位，也不知道该做什么。
+fn refresh_models_error(port: u16, status: u16, body: &str) -> String {
+    let mut msg = format!("聚合 :{port} · 引擎 HTTP {status}");
+    let detail = first_line(body);
+    if !detail.is_empty() {
+        msg.push_str("「");
+        msg.push_str(&detail);
+        msg.push('」');
+    }
+    if matches!(status, 400 | 404 | 405) {
+        msg.push_str("——该引擎多半是旧版本（不认得 POST /_refresh_models）。面板与引擎必须同版本：请用当前源码重新构建并替换后再试");
+    }
+    msg
+}
+
+/// 响应体可能是一整段 JSON：只取首行并截断，避免撑爆 toast。
+fn first_line(body: &str) -> String {
+    let line = body.lines().next().unwrap_or("").trim();
+    let total = line.chars().count();
+    let mut out: String = line.chars().take(160).collect();
+    if out.chars().count() < total {
+        out.push('…');
+    }
+    out
+}
+
 /// 让聚合入口重新拉取上游模型名（引擎 `POST /_refresh_models`）。
 /// 面板上的 ↻ 原先只重拉浏览器侧的候选列表，引擎里那张候选名字表要等重启才会变，
 /// 于是「聚合页能看到的名字」和「入口真能路由的名字」可能长时间不一致。
@@ -1371,10 +1401,20 @@ fn refresh_entry_models_impl(state: &AppState) -> Result<serde_json::Value, Stri
                 return Ok(serde_json::json!({"port": port, "names": names}));
             }
             Ok(resp) => {
-                last_err = format!("聚合 :{port}: HTTP {}", resp.status());
+                // 兜底：ureq 2 默认把 4xx/5xx 变成 `Err(Error::Status(..))`（见下面的分支），
+                // 只有未来改用宽松模式时才会走到这里。
+                let status = resp.status();
+                let body = resp.into_string().unwrap_or_default();
+                last_err = refresh_models_error(port, status, &body);
             }
             Err(e) => {
-                last_err = format!("聚合 :{port} {e}");
+                last_err = match e {
+                    ureq::Error::Status(status, resp) => {
+                        let body = resp.into_string().unwrap_or_default();
+                        refresh_models_error(port, status, &body)
+                    }
+                    other => format!("聚合 :{port} · {other}"),
+                };
             }
         }
     }

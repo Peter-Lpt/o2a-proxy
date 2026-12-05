@@ -33,6 +33,19 @@
   只改**展示**顺序：`modelValue` 仍是勾选顺序（即 `/v1/models` 顺序），取消或新增都不会打乱其余已选项的先后。
   搜索/通配前缀照旧生效，两组各自按命中过滤。
 
+### 修复（打包内嵌引擎与 `/_refresh_models` 报 400）
+
+- **面板点 ↻ 报 `400 invalid json`**：端点本身没坏，是 `o2a-proxy.app` 里嵌的引擎太旧
+  （10 月 2 日那份，不认 `POST /_refresh_models`，未知 POST 落到聊天处理器解析 JSON）。
+  根因是构建命令的 `--target-dir ../../target` 由 Tauri 在 `desktop/` 下执行，解析到了**仓库外**的
+  `demo/target`；而平台配置的 `resources` 相对 `src-tauri/` 解析、仍从仓库根 `target/release` 取件——
+  新引擎编在 A 处、旧引擎从 B 处打进包，构建全绿却功能对不上。改为 `--target-dir ../target` 后两处同指一处；
+  新增单测按两侧各自的 cwd 做词法归一并断言目录一致，构建路径再漂移会先红。
+- **刷新失败的提示能照着做**：此前把 ureq 的 `Display` 原样拼进 toast，用户看到的是
+  `聚合:11010 · http://127.0.0.1:11010/_refresh_models: status code 400` —— 一条内部 URL。
+  现在按状态码翻译并附响应体首行：400/404/405 明确说「该引擎多半是旧版本（不认得 POST /_refresh_models）」
+  并提示面板与引擎必须同版本；500 保留引擎自己的错误（如上游超时）；超长响应体只取首行并截断。
+
 ### 新增（`/v1/models`：`?shape=` 逃生门、来源标注、落盘缓存、`/_refresh_models`）
 
 - **`?shape=openai|anthropic`（也认 `claude` / `oai`）**：此前形状只看请求头（`anthropic-version`，

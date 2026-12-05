@@ -799,3 +799,85 @@ fn reserved_ids_in_registry_are_never_recovered() {
     assert_eq!(ids[1], "svc-keep", "合法登记 id 照常找回: {cfg}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// `/_refresh_models` 的失败文案：旧引擎的 400 `invalid json` 必须翻成"版本不一致"，
+/// 而不是把 ureq 的 `http://…: status code 400` 原样丢给用户（这就是问题的现场）。
+#[test]
+fn refresh_models_error_names_version_mismatch() {
+    // 旧引擎：未知 POST 落到聊天处理器
+    let old = refresh_models_error(11010, 400, r#"{"error":{"message":"invalid json"}}"#);
+    assert!(old.contains("聚合 :11010"), "{old}");
+    assert!(old.contains("HTTP 400"), "{old}");
+    assert!(old.contains("invalid json"), "响应体要带上: {old}");
+    assert!(old.contains("旧版本"), "400 要提示版本错位: {old}");
+    assert!(old.contains("同版本"), "{old}");
+    assert!(!old.contains("http://"), "不该把内部 URL 塞给用户: {old}");
+
+    // 新引擎刷新失败：500 + 自己的错误体，不能误报成"旧版本"
+    let failed = refresh_models_error(11010, 500, r#"{"status":"error","error":"upstream timeout"}"#);
+    assert!(failed.contains("upstream timeout"), "{failed}");
+    assert!(!failed.contains("旧版本"), "500 是刷新失败，不是版本问题: {failed}");
+
+    // 超长响应体：只留首行 + 截断
+    let long = format!("{}\n第二行不该出现", "x".repeat(500));
+    let msg = refresh_models_error(19001, 500, &long);
+    assert!(msg.contains('…'), "超长要截断: {msg}");
+    assert!(!msg.contains("第二行"), "只取首行: {msg}");
+    assert!(msg.chars().count() < 320, "toast 不能无限长: {msg}");
+}
+
+/// 打包时"引擎编到哪"与 `resources` "从哪取"必须是同一个目录。
+///
+/// 历史上这两处各写各的：`beforeBuildCommand` 的 cwd 是 `desktop/`，却写了 `../../target`，
+/// 于是引擎编到了仓库外的 `demo/target`；而 `tauri.macos.conf.json` 的 `../../target`
+/// 相对 `src-tauri/` 解析、仍取仓库里的旧引擎 —— `pnpm tauri build` 明明成功，
+/// 包里却是几个月前的引擎，面板调 `/_refresh_models` 直接 400。
+/// 这里按两侧各自的 cwd 做词法归一后比对目录，不需要真的打包。
+#[test]
+fn packaged_engine_comes_from_the_dir_before_build_writes() {
+    let conf: serde_json::Value =
+        serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+    let cmd = conf["build"]["beforeBuildCommand"].as_str().unwrap();
+    assert!(cmd.contains("-p o2a-engine") && cmd.contains("--release"), "{cmd}");
+    let target_dir = cmd
+        .split("--target-dir ")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .expect("beforeBuildCommand 必须显式指定 --target-dir（外部 CARGO_TARGET_DIR 不可信）");
+    // beforeBuildCommand 由 Tauri 在 `desktop/` 下执行（`cd desktop && pnpm tauri build`）。
+    let built = normalize_path(&Path::new("desktop").join(target_dir).join("release").join("o2a-engine"));
+
+    // resources 的路径相对 tauri.conf.json 所在目录（`desktop/src-tauri/`）。
+    let macos: serde_json::Value =
+        serde_json::from_str(include_str!("../tauri.macos.conf.json")).unwrap();
+    let src = macos["bundle"]["resources"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap();
+    let bundled = normalize_path(&Path::new("desktop/src-tauri").join(src));
+
+    assert_eq!(
+        built.parent(),
+        bundled.parent(),
+        "引擎构建目录 {built:?} 与打包取的目录 {bundled:?} 不一致 —— 包里会打进旧引擎"
+    );
+}
+
+/// 只做词法归一（不碰文件系统）：`a/../b` → `b`；开头的 `..` 原样保留。
+fn normalize_path(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}

@@ -53,3 +53,6 @@ WORKFLOWS.md
 
 # 实现文档（本地保留，不入库）
 /docs
+
+# 上游名字表落盘缓存（引擎生成，随上游刷新重建）
+models-cache.json
