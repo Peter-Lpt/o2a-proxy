@@ -193,8 +193,8 @@ o2a-engine                      # 读 /etc/o2a-proxy/config.json
 | `accounts[].api_key` | 账号 API Key（**旧配置兼容字段，新配置默认不写**，改放 `auth.json`） |
 | `accounts[].openai_url` | OpenAI 兼容端点（**base 或完整 chat/completions 地址均可**：`https://api.deepseek.com`、`…/v1`、`…/chat/completions` 都会归一化为完整 chat/completions 地址） |
 | `accounts[].anthropic_url` | Anthropic 兼容端点（如 `https://api.anthropic.com/v1/messages`，可留空） |
-| `accounts[].max_tokens` | **账号级最大输出 token**：账号直达/兜底转发时的默认上限（客户端显式传 `max_tokens` 时以其为准）。**未声明 = 不注入**，交上游用它自己的缺省输出预算；`context_1m` 为真时可兜底 `1000000` |
-| `accounts[].context_1m` | 账号级 1M 上下文标记（仅在未声明 `max_tokens` 时决定兜底上限） |
+| `accounts[].max_tokens` | **账号级最大输出 token**：账号直达/兜底转发时的默认上限。客户端任一上限字段（`max_tokens` / `max_completion_tokens` / `max_output_tokens`）声明时以其为准；**都没声明 = 不注入**，交上游用它自己的缺省输出预算 |
+| `accounts[].context_1m` | 账号级 1M 上下文标记（仅用于展示/能力标注，**不影响输出上限**：上下文窗口不等于单次输出预算） |
 | `accounts[].thinking_mode` | **账号级思考透传模式**，取值同 `services[].thinking_mode`；缺省 `auto`，按端点与本次请求的模型名推断 |
 | `accounts[].pricing` | **账号级计价声明**，结构同 `services[].pricing`（如 `{"mode": "subscription", "plan": "opencode-go"}`）。声明后覆盖按 `quota_source` 的推断，`plan` 会随额度快照一起返回 |
 | `services[].comment` | 服务备注（客户端里作为服务名） |
@@ -205,7 +205,7 @@ o2a-engine                      # 读 /etc/o2a-proxy/config.json
 | `services[].model` | 模型（默认覆盖客户端请求的模型） |
 | `services[].override_model` | **模型覆盖开关**（默认 `true`）：`true` 时所有请求一律使用服务配置的 `model`（忽略客户端请求里的模型名）；`false` 时忠实透传客户端请求的模型名（缺省才回退服务配置）。`false` 适合客户端自己选模型（如 opencode / pi / hermes 各自指定主、子 agent 模型）的场景 |
 | `services[].listen_address` | 监听端口，每服务独立 |
-| `services[].context_1m` | 1M 上下文模式（影响兜底 `max_tokens`） |
+| `services[].context_1m` | 1M 上下文标记（仅标注，不再影响 `max_tokens`） |
 | `services[].max_tokens` | 最大输出 token；**未声明 = 不注入**（交上游缺省，避免把上游默认输出预算压小导致长回答被截断） |
 | `services[].thinking_mode` | **思考深度透传模式**（默认 `auto`）：`auto`（按上游 URL/模型自动推断）/ `passthrough`（Anthropic 风格 `thinking` 对象原样透传，DeepSeek V3.2 / Kimi K2 / 兼容网关）/ `effort`（`budget_tokens` → `reasoning_effort` 档位，OpenAI 标准）/ `enable_thinking`（布尔开关，DashScope/Qwen 兼容模式）/ `none`（不透传）。见下文「思考深度透传」 |
 | `services[].pricing` | **计价模式**（可选，默认按 `pricing.json` 计费）：`none` 表示订阅制（如 opencode token/code plan），按 token 计价无意义——统计记录 cost 恒为 0，桌面端统计面板/热力图隐藏费用展示，仅保留请求数与 token 用量 |

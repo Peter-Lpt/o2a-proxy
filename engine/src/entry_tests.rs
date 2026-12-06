@@ -2262,16 +2262,16 @@ fn account_direct_service_defaults_when_undeclared() {
     assert_eq!(s.pricing_raw, json!(""));
 }
 
-/// max_tokens / context_1m 的优先级：显式 max_tokens > context_1m 兜底 1_000_000 > 未声明(None)。
+/// max_tokens 只认显式声明：`context_1m` 是上下文标记，不再兜底 1_000_000。
 #[test]
 fn account_direct_service_max_tokens_precedence() {
-    // context_1m=true 且未声明 max_tokens → 1_000_000
+    // 只声明 context_1m（未声明 max_tokens）→ 不注入
     let mut ctx1m = acct_entry("acc-1", "ds");
     ctx1m.defaults.context_1m = true;
     let s = crate::entry::account_direct_service(&ctx1m, "");
-    assert_eq!(s.max_tokens, Some(1_000_000));
+    assert_eq!(s.max_tokens, None, "context_1m 不再兜底 max_tokens");
 
-    // 显式 max_tokens 覆盖 context_1m
+    // 显式 max_tokens 与 context_1m 并存 → 用显式值
     let mut both = acct_entry("acc-1", "ds");
     both.defaults.context_1m = true;
     both.defaults.max_tokens = Some(123456);

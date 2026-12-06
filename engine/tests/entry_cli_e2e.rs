@@ -947,15 +947,16 @@ fn entry_rejects_unsupported_endpoint_and_keeps_custom_path_compat() {
     assert_eq!(mock.hits.lock().unwrap().len(), 1);
 }
 
-/// 账号级转发默认值作用在"账号直达"转发上：输出上限按声明取值。
+/// 账号级转发默认值作用在"账号直达"转发上：输出上限只按显式 max_tokens 取值；
+/// `context_1m` 是上下文标记，不再兜底 1M 输出上限。
 #[test]
 fn account_defaults_drive_account_direct_forwarding() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let mock = rt.block_on(spawn_mock(&["m1"]));
 
-    let cases: [(Value, i64); 2] = [
-        (json!({"max_tokens": 123456}), 123456),
-        (json!({"context_1m": true}), 1_000_000),
+    let cases: [(Value, Option<i64>); 2] = [
+        (json!({"max_tokens": 123456}), Some(123456)),
+        (json!({"context_1m": true}), None),
     ];
     for (extra, want) in cases {
         let tmp = tempfile::tempdir().unwrap();
@@ -1005,12 +1006,67 @@ fn account_defaults_drive_account_direct_forwarding() {
         assert_eq!(code, 200, "{body}");
         let hits = mock.hits.lock().unwrap().clone();
         assert_eq!(hits.len(), 1, "{hits:?}");
-        assert_eq!(
-            hits[0].1["max_tokens"], want,
-            "账号级默认值应生效（{extra}）: {:?}",
-            hits[0]
-        );
+        match want {
+            Some(want) => assert_eq!(
+                hits[0].1["max_tokens"], want,
+                "账号级默认值应生效（{extra}）: {:?}",
+                hits[0]
+            ),
+            None => assert_eq!(
+                hits[0].1.get("max_tokens"),
+                None,
+                "context_1m 不应再注入 max_tokens（{extra}）: {:?}",
+                hits[0]
+            ),
+        }
     }
+}
+
+/// 客户端用 `max_completion_tokens` 声明输出预算时，入口不再额外注入 `max_tokens`。
+/// 回归背景：账号声明 context_1m 曾让入口给 Chat 请求补 `max_tokens:1000000`，
+/// 与客户端自己的 `max_completion_tokens` 并存后被上游按 1M 判 400。
+#[test]
+fn account_direct_chat_does_not_inject_max_tokens_when_client_declares_cap() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mock = rt.block_on(spawn_mock(&["m1"]));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let port = free_port();
+    let mut pinned = service("svc-pin", free_port(), &["m1"]);
+    pinned["override_model"] = json!(true);
+    write_config(
+        &dir,
+        port,
+        vec![account(&mock.base, json!({"context_1m": true}))],
+        vec![pinned],
+        json!({}),
+    );
+    let engine = spawn_engine(&dir, port);
+
+    let (code, body) = http_post(
+        &rt,
+        &format!("{}/v1/chat/completions", engine.base()),
+        &engine.token,
+        &json!({
+            "model": "m1",
+            "max_completion_tokens": 128000,
+            "messages": [{"role": "user", "content": "hi"}],
+        }),
+    );
+    assert_eq!(code, 200, "{body}");
+    let hits = mock.hits.lock().unwrap().clone();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(
+        hits[0].1["max_completion_tokens"], 128000,
+        "客户端显式上限原样透传: {:?}",
+        hits[0]
+    );
+    assert_eq!(
+        hits[0].1.get("max_tokens"),
+        None,
+        "客户端已声明上限时不应再注入 max_tokens: {:?}",
+        hits[0]
+    );
 }
 
 /// SIGTERM 走优雅关闭：退出码为 0（不是被信号杀死）且端口释放。

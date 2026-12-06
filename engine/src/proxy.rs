@@ -687,11 +687,14 @@ pub async fn dispatch_request_as(
                 }
                 modified = true;
             }
-            let max_tokens_missing = match p.get("max_tokens") {
-                None | Some(Value::Null) => true,
-                Some(v) => !crate::state::py_truthy(v),
-            };
-            if max_tokens_missing {
+            // 客户端已用任一上限字段（max_tokens / max_completion_tokens /
+            // max_output_tokens）声明过，就不再注入服务上限：两个上限字段并存时
+            // 上游可能判参数冲突，且客户端显式值本就优先。
+            let cap_declared = p
+                .as_object()
+                .map(o2a_convert::client_declared_output_cap)
+                .unwrap_or(false);
+            if !cap_declared {
                 // 仅服务显式声明了上限才注入；未声明则原样透传，交上游缺省
                 if let Some(mt) = svc.max_tokens {
                     if let Some(obj) = p.as_object_mut() {

@@ -91,7 +91,8 @@ pub enum PricingMode {
 pub struct AccountDefaults {
     /// 客户端未指定 max_tokens 时的输出上限
     pub max_tokens: Option<i64>,
-    /// 1M 上下文标记：未显式给 max_tokens 时按 1_000_000 兜底
+    /// 1M 上下文标记：仅用于前端展示/能力标注，**不再**参与 max_tokens 兜底
+    /// （上下文窗口不是单次输出预算，上游输出上限另有硬限制）。
     pub context_1m: bool,
     /// 思考参数透传方式；None = 按端点与模型自动推断
     pub thinking_mode: Option<ThinkingMode>,

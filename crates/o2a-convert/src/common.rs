@@ -12,6 +12,15 @@ pub(crate) fn key<'a>(m: &'a Map<String, Value>, k: &str) -> Option<&'a Value> {
     m.get(k)
 }
 
+/// 客户端是否已自行声明输出上限：`max_tokens` / `max_completion_tokens` /
+/// `max_output_tokens` 任一为真值即视为已声明。代理只在都没声明时注入服务上限，
+/// 避免客户端给了 `max_completion_tokens` 又叠一个服务端 `max_tokens`。
+pub fn client_declared_output_cap(m: &Map<String, Value>) -> bool {
+    ["max_tokens", "max_completion_tokens", "max_output_tokens"]
+        .iter()
+        .any(|k| m.get(*k).map(truthy).unwrap_or(false))
+}
+
 /// `(obj or {})` 语义：truthy 且为 object → 该对象；否则视为空（truthy
 /// 非 object 值安全化为空 dict）。
 pub(crate) fn obj_or_empty(v: Option<&Value>) -> Option<&Map<String, Value>> {

@@ -22,9 +22,9 @@ pub mod usage;
 
 pub use claude_stream::{classify_final, ChunkTranslator};
 pub use common::{
-    anthropic_stop_reason, budget_to_effort, detect_client, estimate_input_tokens, extract_text,
-    infer_thinking_style, infer_thinking_style_with_model, normalize_roles, resolve_mode,
-    sse_event, strip_cache_control, tool_choice_any,
+    anthropic_stop_reason, budget_to_effort, client_declared_output_cap, detect_client,
+    estimate_input_tokens, extract_text, infer_thinking_style, infer_thinking_style_with_model,
+    normalize_roles, resolve_mode, sse_event, strip_cache_control, tool_choice_any,
 };
 pub use request::{
     apply_reasoning_to_chat, apply_thinking_to_chat, convert_request, convert_tool_input,

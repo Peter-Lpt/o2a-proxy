@@ -28,12 +28,9 @@ pub fn account_direct_service(acct: &Account, top_auth_token: &str) -> Service {
     // 账号级参数优先：输出上限/上下文标记/思考参数/计价方式属于账号本身，
     // 不再借某个服务的字段表达（缺省才按额度来源推断）。
     let defaults = &acct.defaults;
-    // 账号未声明输出上限且未标 1M 上下文 → None（不注入，交上游缺省），不再兜 4096
-    let max_tokens = defaults.max_tokens.or(if defaults.context_1m {
-        Some(1_000_000)
-    } else {
-        None
-    });
+    // 账号未声明输出上限 → None（不注入，交上游缺省）：不再兜 4096，
+    // 也不再把 1M 上下文标记当输出上限（上下文 ≠ 单次输出预算，后者另有硬限制）。
+    let max_tokens = defaults.max_tokens;
     let (pricing_mode, pricing_extra, pricing_raw) = match &defaults.pricing_raw {
         Some(raw) => {
             let (mode, extra) = o2a_config::normalize_pricing_value(raw);

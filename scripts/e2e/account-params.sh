@@ -79,7 +79,7 @@ if [ "$MT2" = "7" ]; then ok "客户端显式 max_tokens=7 时以客户端为准
 engine_stop; up_stop
 
 # ==========================================================================
-hr "2. context_1m 兜底（不写 max_tokens，声明 context_1m = true）"
+hr "2. context_1m 不再兜底输出上限（不写 max_tokens，声明 context_1m = true）"
 UP2=19102; P2=19103
 up_start $UP2 "$E2E_TMP/s2.body"
 cat > "$E2E_TMP/s2.json" <<JSON
@@ -105,7 +105,7 @@ echo "  入站 /v1/messages（无 max_tokens、未写 max_tokens）→ HTTP $COD
 echo "  上游收到的请求体: $(head -c 300 "$E2E_TMP/s2.body" 2>/dev/null)"
 MT=$(jqget '.max_tokens' "$E2E_TMP/s2.body")
 echo "  上游 max_tokens = $MT"
-if [ "$MT" = "1000000" ]; then ok "context_1m=true 兜底为 1000000"; else bad "期望上游 max_tokens=1000000，实际 '$MT'"; fi
+if [ "$MT" = "null" ] || [ -z "$MT" ]; then ok "context_1m=true 不再注入 max_tokens（交上游缺省）"; else bad "期望上游无 max_tokens，实际 '$MT'"; fi
 engine_stop; up_stop
 
 # ==========================================================================

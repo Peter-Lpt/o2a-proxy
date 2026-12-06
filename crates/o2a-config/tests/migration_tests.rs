@@ -289,7 +289,7 @@ fn test_roundtrip_example_config() {
     assert_eq!(s1.api, Some(o2a_config::OpenaiApi::OpenaiCompletions));
     assert_eq!(s1.mode(), o2a_config::DispatchMode::Codex);
     assert!(s1.override_model);
-    assert_eq!(s1.max_tokens, Some(1_000_000)); // context_1m
+    assert_eq!(s1.max_tokens, Some(1_000_000)); // 显式 max_tokens
     assert_eq!(s1.account.api_key, "sk-example"); // auth.json dict 形态
 
     // 服务 2：Responses 整包透传（上游原生）
@@ -377,7 +377,7 @@ fn retry_settings_max_lt_base_clamped() {
 // ---------- 输出上限声明口径 ----------
 
 /// 未声明 `max_tokens` 的服务装载后必须是 `None`（不注入，交上游缺省）；
-/// 显式声明的照用；`context_1m` 只在未声明时兜底 1M。
+/// 显式声明的照用；`context_1m` 是上下文标记，不再兜底输出上限。
 #[test]
 fn test_service_max_tokens_undeclared_is_none() {
     let tmp = tempfile::tempdir().unwrap();
@@ -403,8 +403,8 @@ fn test_service_max_tokens_undeclared_is_none() {
     assert_eq!(by_port(18002).max_tokens, Some(8192));
     assert_eq!(
         by_port(18003).max_tokens,
-        Some(1_000_000),
-        "context_1m 兜底"
+        None,
+        "context_1m 只是上下文标记，不再兜底 1M 输出上限"
     );
     assert_eq!(by_port(18004).max_tokens, None, "max_tokens=0 视为未声明");
 }

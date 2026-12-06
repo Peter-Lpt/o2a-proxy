@@ -246,12 +246,16 @@ pub fn convert_request(req: &Value, service: &Service) -> Value {
         "messages": messages,
         "stream": key(req_obj, "stream").cloned().unwrap_or(json!(false)),
     });
-    // max_tokens：键存在即命中（null 保留）；缺失时仅在服务声明了上限时补，未声明则不注入
+    // max_tokens：键存在即命中（null 保留）；缺失时仅在客户端没有用任何别名
+    // 声明过输出上限（max_completion_tokens / max_output_tokens）且服务声明了
+    // 上限时才补，避免客户端上限与服务上限两个字段并存。
     match key(req_obj, "max_tokens") {
         Some(v) => openai_req["max_tokens"] = v.clone(),
         None => {
-            if let Some(mt) = service.max_tokens {
-                openai_req["max_tokens"] = json!(mt);
+            if !crate::common::client_declared_output_cap(req_obj) {
+                if let Some(mt) = service.max_tokens {
+                    openai_req["max_tokens"] = json!(mt);
+                }
             }
         }
     }

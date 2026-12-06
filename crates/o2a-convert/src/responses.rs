@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use o2a_config::Service;
 
-use crate::common::{key, truthy};
+use crate::common::{client_declared_output_cap, key, truthy};
 use crate::request::apply_reasoning_to_chat;
 use crate::usage::chat_usage_to_responses;
 
@@ -101,10 +101,9 @@ pub fn responses_to_chat(req: &Value, service: &Service) -> Value {
                 .to_string()
         };
         chat.insert("model".into(), json!(model));
-        // 没带 max_tokens 时用服务声明上限；未声明则不注入，交上游缺省
-        let has_max = chat.get("max_tokens").map(truthy).unwrap_or(false)
-            || chat.get("max_output_tokens").map(truthy).unwrap_or(false);
-        if !has_max {
+        // 客户端任一上限字段声明了就透传，都没声明才用服务上限；不再与服务端
+        // 注入的 max_tokens 并存（两者同时出现时上游可能判参数冲突）。
+        if !client_declared_output_cap(&chat) {
             if let Some(mt) = service.max_tokens {
                 chat.insert("max_tokens".into(), json!(mt));
             }
@@ -198,10 +197,13 @@ pub fn responses_to_chat(req: &Value, service: &Service) -> Value {
         "messages": messages,
         "stream": req_obj.get("stream").cloned().unwrap_or(json!(false)),
     });
-    // max_output_tokens 存在时重命名为 max_tokens；max_tokens 存在时原样；都缺省用服务声明上限
+    // max_output_tokens 存在时重命名为 max_tokens；max_tokens / max_completion_tokens
+    // 存在时原样；都缺省才用服务声明上限
     if let Some(v) = req_obj.get("max_output_tokens") {
         chat["max_tokens"] = v.clone();
     } else if let Some(v) = req_obj.get("max_tokens") {
+        chat["max_tokens"] = v.clone();
+    } else if let Some(v) = req_obj.get("max_completion_tokens") {
         chat["max_tokens"] = v.clone();
     } else if let Some(mt) = service.max_tokens {
         chat["max_tokens"] = json!(mt);

@@ -236,9 +236,9 @@ fn load_config_at_inner(config_path: &Path, writeback: bool) -> Vec<Service> {
                 }
             };
 
-            let context_1m = svc.get("context_1m").map(truthy).unwrap_or(false);
-            // 输出上限声明：显式 max_tokens > context_1m 兜底 1M > 未声明（None，不注入）。
-            // 不再凭空给 4096：那会把上游自己的缺省输出预算压小，长回答被截断。
+            // 输出上限声明：显式 max_tokens > 未声明（None，不注入，交上游缺省）。
+            // 不再凭空给 4096 或 1M：前者会把上游缺省输出预算压小，后者是拿
+            // 上下文窗口当输出上限（上游输出上限另有硬限制，如 393216），都会 400。
             let max_tokens = match svc.get("max_tokens") {
                 Some(v) => {
                     let raw = coerce_int(v, 0);
@@ -249,14 +249,9 @@ fn load_config_at_inner(config_path: &Path, writeback: bool) -> Vec<Service> {
                             "[config] 服务 {} 的 max_tokens 非法（{v}），按未声明处理",
                             svc_name_for_warn
                         );
-                        if context_1m {
-                            Some(1_000_000)
-                        } else {
-                            None
-                        }
+                        None
                     }
                 }
-                None if context_1m => Some(1_000_000),
                 None => None,
             };
 
@@ -510,8 +505,7 @@ pub fn entry_service_from_block(config: &Value) -> Option<Service> {
         .unwrap_or_default();
 
     // 入口自身不参与转发（成员服务副本才带 max_tokens），此处仍按声明口径解析：
-    // 未声明 → None，不再硬编码 4096。
-    let context_1m = e.get("context_1m").map(truthy).unwrap_or(false);
+    // 未声明 → None，不再硬编码 4096，也不再把 context_1m 当输出上限兜底。
     let max_tokens_declared = match e.get("max_tokens") {
         Some(v) => {
             let raw = coerce_int(v, 0);
@@ -519,14 +513,9 @@ pub fn entry_service_from_block(config: &Value) -> Option<Service> {
                 Some(raw)
             } else {
                 tracing::warn!("[config] 入口的 max_tokens 非法（{v}），按未声明处理");
-                if context_1m {
-                    Some(1_000_000)
-                } else {
-                    None
-                }
+                None
             }
         }
-        None if context_1m => Some(1_000_000),
         None => None,
     };
 
