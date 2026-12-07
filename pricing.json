@@ -17,7 +17,7 @@
         "ttl": "不确定，系统定期清理"
       }
     },
-    "last_updated": "2026-10-22",
+    "last_updated": "2026-12-04",
     "sources": {
       "qianwen_pricing_api": "https://platform-home.qianwenai.com/data/api.json?product=AliyunDeliveryService&action=GetSeriesModel",
       "qianwen_model_page": "https://www.qianwenai.com/models/{model-id}",
@@ -59,6 +59,26 @@
     "source": "https://help.aliyun.com/zh/model-studio/billing-for-model-studio",
     "cache_source": "https://help.aliyun.com/zh/model-studio/context-cache",
     "models": {
+      "qwen4-35b-a3b": {
+        "category": "open-source",
+        "source": "https://bailian.console.aliyun.com/cn-beijing/model/market/detail/qwen4-35b-a3b",
+        "tiers": [
+          { "range": "unlimited", "input": 0.4, "output": 2.4, "cache_hit": 0.02, "cache_miss": 0.5 }
+        ],
+        "cache": true,
+        "cache_note": "显式缓存创建 0.5（5分钟）/ 0.8（1小时）、显式缓存命中 0.02；cache_miss 按 5 分钟档创建价 0.5 计，隐式缓存命中按 cache_hit 计",
+        "context_length": "1M",
+        "max_input": "991K",
+        "max_output": "128K",
+        "thinking": {
+          "max_input": "983K",
+          "max_output": "256K",
+          "max_chain_of_thought": "256K"
+        },
+        "batch": false,
+        "batch_note": "能力列「批量推理」标不支持；价格表仍列出 Batch File 输入 0.2 / 输出 1.2（5 折）、Batch Chat 输入 0.4 / 输出 2.4，暂不启用批量价",
+        "note": "价格来源：用户 2026-12-04 百炼控制台截图；支持 Function Calling / 前缀续写 / 结构化输出 / cache / 联网搜索，批量推理不支持"
+      },
       "qwen3.8-flash": {
         "category": "text",
         "tiers": [
@@ -482,6 +502,26 @@
         "discount": 0.5,
         "discount_note": "限时 5 折"
       },
+      "ZHIPU/GLM-5.4": {
+        "category": "third-party",
+        "source": "https://bailian.console.aliyun.com/cn-beijing/model/market/detail/ZHIPU%2FGLM-5.4",
+        "tiers": [
+          { "range": "unlimited", "input": 8, "output": 28, "cache_hit": 2 }
+        ],
+        "cache": true,
+        "context_length": "1M",
+        "max_input": "1M",
+        "max_output": "128K",
+        "thinking": {
+          "max_input": "1M",
+          "max_output": "128K"
+        },
+        "rate_limit": {
+          "tpm": "3M",
+          "rpm": 200
+        },
+        "note": "价格来源：用户 2026-12-02 百炼控制台截图；不支持开启免费额度；联网搜索/批量推理不支持"
+      },
       "MiniMax/MiniMax-M3.1-Flash": {
         "category": "third-party",
         "source": "https://www.qianwenai.com/models/MiniMax%2FMiniMax-M3.1-Flash",
@@ -496,6 +536,29 @@
           "rpm": 500
         },
         "note": "价格来源：用户 2026-10-22 补充"
+      },
+      "MiniMax/MiniMax-M4": {
+        "category": "third-party",
+        "source": "https://bailian.console.aliyun.com/cn-beijing/model/market/detail/MiniMax%2FMiniMax-M4",
+        "tiers": [
+          { "range": "unlimited", "input": 5, "output": 20, "cache_hit": 0.3, "cache_miss": 5 }
+        ],
+        "cache": true,
+        "cache_note": "页面仅公布缓存命中 0.3，未公布创建价；cache_miss 按输入价 5 计（与引擎缺省回退一致）",
+        "context_length": "1M",
+        "max_input": "1M",
+        "max_output": "512K",
+        "thinking": {
+          "max_input": "1M",
+          "max_output": "512K",
+          "max_chain_of_thought": "512K"
+        },
+        "rate_limit": {
+          "tpm": "20M",
+          "rpm": 500
+        },
+        "batch": false,
+        "note": "价格来源：用户 2026-12-04 百炼控制台截图；不支持开启免费额度；前缀续写/联网搜索/批量推理不支持"
       }
     }
   },

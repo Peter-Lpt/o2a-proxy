@@ -247,11 +247,6 @@
   而面板与账单上看不出异常。
 - **上游重试闭包签名**：`retry_upstream` 的 `send` 闭包改为返回 `Result<Response, String>`，
   以便把超时也纳入“可重试的网络抖动”判定。
-- **新增 `deepseek-v4.1-flash-1017` 定价**：`pricing.json` dashscope 段补上该模型（有闲时/忙时
-  两档：闲时输入 1 / 输出 4 / 缓存命中 0.1，忙时输入 2 / 输出 8 / 缓存命中 0.2 元/M，东八区
-  22:00-08:00 为闲时），价格与控制台截图核对一致。
-- **新增 `MiniMax/MiniMax-M3.1-Flash` 定价**：`pricing.json` dashscope 段补上该模型（输入 1 /
-  输出 4 / 缓存命中 0.1 元/M，上下文 1M，TPM 20M / RPM 500），价格来自用户补充。
 
 ### 构建 / CI
 
@@ -532,9 +527,6 @@
   `model_policy` 任何策略（含 `reject`）均恒放行对主模型的请求。
 
 ### 价格架构完善
-
-- **GLM-5.3-Flash 定价**：`pricing.json` dashscope 段新增 `ZHIPU/GLM-5.3-Flash`
-  （输入 0.8 / 输出 2.8 / 缓存命中 0.23 元/M，限时 5 折），来源 `qianwenai.com` 模型页。
 
 - **费用结果增强**：`CostResult` 增加 `complete/currency/rule_id/source/updated_at/approximate`
   （Python 内部 API 返回；UI 默认不切换 `—`，避免存量回归）；`CacheStats._calc_cost` 与 Rust
