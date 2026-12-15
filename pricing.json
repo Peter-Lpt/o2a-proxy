@@ -473,6 +473,56 @@
           "rpm": "150K"
         }
       },
+      "deepseek-v4.1-flash-1214": {
+        "category": "third-party",
+        "note": "价格来自控制台截图（闲时/忙时两档），与 deepseek-v4.1-flash 一致；时段沿用东八区 22:00-08:00 闲时约定",
+        "tiers": [
+          { "range": "unlimited", "input": 1, "output": 4, "cache_hit": 0.02 }
+        ],
+        "cache": true,
+        "modifiers": [
+          {
+            "type": "schedule",
+            "note": "按东八区时段计价（timestamp 缺失时回退闲时价）",
+            "windows": [
+              {
+                "from": "22:00",
+                "to": "08:00",
+                "override": {
+                  "input": 1,
+                  "output": 4,
+                  "cache_read": 0.02,
+                  "cache_write": 1
+                },
+                "note": "闲时价（东八区 22:00-次日 08:00）：输入 1 / 缓存命中 0.1 / 输出 4"
+              },
+              {
+                "from": "08:00",
+                "to": "22:00",
+                "override": {
+                  "input": 2,
+                  "output": 8,
+                  "cache_read": 0.04,
+                  "cache_write": 2
+                },
+                "note": "忙时价（东八区 08:00-22:00）：输入 2 / 缓存命中 0.2 / 输出 8"
+              }
+            ]
+          }
+        ],
+        "context_length": "1M",
+        "max_input": "1M",
+        "max_output": "393K",
+        "thinking": {
+          "max_input": "1M",
+          "max_output": "393K",
+          "max_chain_of_thought": "393K"
+        },
+        "rate_limit": {
+          "tpm": "12M",
+          "rpm": "150K"
+        }
+      },
       "vanchin/deepseek-v4.1-flash": {
         "category": "third-party",
         "note": "用户口述价格，未填 source 链接",
