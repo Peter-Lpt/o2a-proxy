@@ -14,7 +14,7 @@ fn installed_sources() {
             let ids: HashSet<_> = s.events.iter().map(|e| &e.id).collect();
             assert_eq!(ids.len(), s.events.len());
             println!(
-                "{kind}: {:?} bytes={} events={} tokens={} ids={} quota={} warning={}",
+                "{kind}: {:?} bytes={} events={} tokens={} warning={}",
                 started.elapsed(),
                 s.bytes,
                 s.events.len(),
@@ -22,8 +22,6 @@ fn installed_sources() {
                     .iter()
                     .map(|e| e.input + e.read + e.write + e.output)
                     .sum::<i64>(),
-                s.events.iter().filter(|e| !e.request_id.is_empty()).count(),
-                s.quota.as_array().map_or(0, Vec::len),
                 s.warning
             );
         }
@@ -48,11 +46,7 @@ fn pi_append_rotation_and_repair() {
     let initial = scan_pi();
     assert_eq!(initial.events.len(), 1);
     let e = &initial.events[0];
-    assert_eq!(
-        (e.input, e.output, e.read, e.write, e.cost),
-        (4, 6, 3, 2, Some(0.004))
-    );
-    assert_eq!(e.request_id, "chatcmpl-71");
+    assert_eq!((e.input, e.output, e.read, e.write), (4, 6, 3, 2));
     assert_eq!(scan_pi().bytes, 0);
     let cp = fs::read_dir(&cache)
         .unwrap()
@@ -60,12 +54,28 @@ fn pi_append_rotation_and_repair() {
         .unwrap()
         .unwrap()
         .path();
-    assert!(!fs::read_to_string(&cp).unwrap().contains("private-fixture"));
+    let cached = fs::read_to_string(&cp).unwrap();
+    for field in [
+        "private-fixture",
+        "chatcmpl-71",
+        "cost",
+        "request_id",
+        "quota",
+    ] {
+        assert!(!cached.contains(field));
+    }
+    // Existing indexes can contain fields from the retired report.
+    let mut previous: serde_json::Value = serde_json::from_str(&cached).unwrap();
+    previous["events"][0]["request_id"] = serde_json::json!("old-id");
+    previous["state"]["quota"] = serde_json::json!([]);
+    fs::write(&cp, previous.to_string()).unwrap();
+    assert_eq!(scan_pi().bytes, 0);
     let mut f = fs::OpenOptions::new().append(true).open(&file).unwrap();
     writeln!(f, "{}", &second[60..]).unwrap();
     drop(f);
     let grown = scan_pi();
     assert!(grown.bytes < 3000);
+    assert!(!fs::read_to_string(&cp).unwrap().contains("old-id"));
     assert_eq!(grown.events.len(), 2);
     fs::write(&cp, "corrupt").unwrap();
     assert_eq!(scan_pi().events, grown.events);
@@ -103,7 +113,6 @@ fn dsh_version_fork_stream_and_appended_frames() {
     assert_eq!(s.events.len(), 1);
     let e = &s.events[0];
     assert_eq!((e.input, e.read, e.output), (7, 100, 4));
-    assert_eq!(e.request_id, "chatcmpl-x");
     assert_eq!(query().bytes, 0);
     let append = frame(&attempt.replace("step\":1", "step\":2"));
     fs::OpenOptions::new()
@@ -121,7 +130,7 @@ fn dsh_version_fork_stream_and_appended_frames() {
     assert!(fallback.warning.contains("失败"));
 }
 #[test]
-fn codex_pair_snapshot_quota_and_fork() {
+fn codex_pair_snapshot_and_fork() {
     let temp = tempfile::tempdir().unwrap();
     let file = temp.path().join("rollout.jsonl");
     let meta =
@@ -145,8 +154,6 @@ fn codex_pair_snapshot_quota_and_fork() {
         (s.events[0].input, s.events[0].output, s.events[0].read),
         (10, 12, 190)
     );
-    assert_eq!(s.quota[0]["usedPercent"], 45.);
-    assert_eq!(s.quota[0]["resetAt"], 1797130123);
 }
 #[test]
 fn claude_replayed_chunks_take_largest_output() {
@@ -173,7 +180,7 @@ fn hermes_snapshot_does_not_stack_session_totals() {
     let query = || scan("hermes", &path, &dir.path().join("cache")).unwrap();
     let s = query();
     assert_eq!(s.events.len(), 3);
-    assert!(s.events.iter().all(|e| e.aggregate));
+    assert!(s.events.iter().all(|e| !e.session.is_empty()));
     assert_eq!(s.events.iter().map(|e| e.input).sum::<i64>(), 140);
     assert_eq!(query().bytes, 0);
     db.execute(

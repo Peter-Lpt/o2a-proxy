@@ -9,6 +9,7 @@ import SelectBox from "../components/SelectBox.vue";
 import CalendarHeat from "../components/CalendarHeat.vue";
 import Icon from "../components/Icon.vue";
 
+import AgentMark, { colors } from "../components/AgentMark.vue";
 import AgentSources from "../components/AgentSources.vue";
 
 const sources = shallowRef<LocalAgent[]>([]);
@@ -30,11 +31,6 @@ const error = ref("");
 const updated = ref("");
 const key = (kind: string) => "o2a.agent.account." + kind;
 const bindings = ref<Record<string, string>>({});
-const colors: Record<string, string> = {
-  antigravity: "#6296ed", zcode: "#a580e9", workbuddy: "#19b5bc", doubaowork: "#628be9",
-  omp: "#eb846b", opencode: "#87a5bc", openclaw: "#e56778", kimi: "#8293ec", qwen: "#9e83ed", gemini: "#458ee4",
-  codex: "#27bba4", claude: "#ee885a", dsh: "#608eff", pi: "#ae86f7", hermes: "#d6aa44",
-};
 const configured = computed<AgentAccount[]>(() => cfg.accounts || []);
 const calendar = ref(false);
 const root = ref<HTMLElement>();
@@ -152,10 +148,10 @@ onMounted(refresh);
     <template v-else>
     <div class="tools">
       <SelectBox :model-value="period" :options="options" size="sm" title="时间范围" @update:model-value="choose" />
-      <button class="date" :class="{active:calendar}" :aria-expanded="calendar" @click="calendar = !calendar">
+      <button class="date" :aria-label="calendar ? '收起日历' : '日历'" :class="{active:calendar}" :aria-expanded="calendar" @click="calendar = !calendar">
         <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
           <rect x="1.5" y="3" width="13" height="11.5" rx="2"/><path d="M2 6.5H14M5 1V5M11 1V5M5 10H7M9 10H11"/>
-        </svg>{{ calendar ? '收起' : '日历' }}
+        </svg><span>{{ calendar ? '收起' : '日历' }}</span>
       </button>
       <SelectBox v-model="filter" :options="models" size="sm" title="按模型筛选本地用量" />
       <button v-if="period !== 'today' || filter" class="reset" @click="reset">重置</button>
@@ -204,14 +200,7 @@ onMounted(refresh);
       <div v-if="displayRows.length" class="line heading"><b>Agent 用量</b><span>{{ focus >= 0 ? '图中时段' : '所选区间' }} · Token 占比</span></div>
       <article v-for="a in displayRows" :key="a.kind" :style="{ '--agent': colors[a.kind] }" :class="{open:expanded === a.kind}">
         <button class="row" :aria-expanded="expanded === a.kind" @click="toggle(a.kind, $event)">
-          <svg class="mark" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-            <path v-if="a.kind === 'codex'" d="M8 10L14 16L8 22M16 22H24"/>
-            <g v-else-if="a.kind === 'claude'"><path v-for="i in 12" :key="i" :transform="'rotate('+i*30+' 16 16)'" d="M16 12L15 6"/></g>
-            <path v-else-if="a.kind === 'pi'" d="M7 12Q8 9 12 10H25M13 10L11 23M20 10V20Q20 25 24 21"/>
-            <path v-else-if="a.kind === 'hermes'" d="M6 9L12 23L16 14L20 23L26 9M9 16H23"/>
-            <text v-else-if="a.kind !== 'dsh'" x="16" y="21" text-anchor="middle" fill="currentColor" stroke="none" font-size="15" font-weight="600">{{ a.name[0] }}</text>
-            <path v-else d="M6 14Q14 8 18 15T26 12M6 19Q14 13 18 20T26 17"/>
-          </svg>
+          <AgentMark :kind="a.kind" :name="a.name" />
           <div class="identity">
             <b>{{ a.name }}</b>
             <div :title="a.bound?.name">{{ a.bound ? (a.bound.name || a.bound.id) + ' · ' : '' }}{{ a.sessions }} 会话 · {{ a.last ? fmtActivity(a.last) : '暂无活动' }}</div>
@@ -254,7 +243,8 @@ onMounted(refresh);
 <style scoped>
 .agents { color: var(--txt-2); font-size: var(--fs-label); font-variant-numeric: tabular-nums; }
 .line, .tools, .hero, .row, .date { display:flex; align-items:center; justify-content:space-between; gap:8px; }
-.settings { white-space:nowrap; color:var(--acc); }
+.settings { white-space:nowrap; color:var(--acc); background:var(--acc-2); border-radius:var(--r-sm); padding:0 8px; height:30px; font-weight:600; }
+.settings:hover { box-shadow:inset 0 0 0 1px var(--acc); }
 .tools { gap:5px; position:sticky; top:-12px; z-index:5; background:var(--ink-0); margin:-12px 0 -6px; padding:12px 0 6px; }
 .tools :deep(.sb) { width:96px; min-width:0; }
 .tools :deep(.sb:nth-of-type(2)) { flex:1; max-width:260px; }
@@ -288,8 +278,6 @@ small { color:var(--txt-2); font-size:12px; font-weight:400; }
 article { border-top:1px solid var(--line); }
 .row { width:100%; padding:clamp(6px,calc(3vh - 11px),16px) 1px; text-align:left; line-height:1.55; transition:background .18s; }
 .row:hover,.open { background:color-mix(in srgb,var(--agent) 5%,transparent); color:var(--txt-2); }
-.mark { width:32px; height:32px; border-radius:10px; color:var(--agent); background:color-mix(in srgb,var(--agent) 13%,transparent); transition:transform .2s; }
-[data-theme="light"] .mark { color:color-mix(in srgb,var(--agent) 60%,#172034); }
 .row:hover .mark { transform:translateY(-2px); }
 .row > svg:last-child { transition:transform .2s; }
 .open .row > svg:last-child { transform:rotate(180deg); }
@@ -315,6 +303,14 @@ select { appearance:auto; max-width:58%; min-width:110px; padding:4px; border-ra
 @keyframes pulse { to { opacity:.32; } }
 @keyframes grow { from { transform:scaleY(0); } }
 @keyframes reveal { from { opacity:0; transform:translateY(-5px); } }
+@media (max-width:400px) {
+  .tools :deep(.sb:first-child) { width:75px; }
+  .tools :deep(.sb-sm .sb-btn) { padding:3px 5px; gap:2px; }
+  .date { height:30px; }
+  .date span { display:none; }
+  .reset { flex:none; }
+  .settings { padding:0 5px; }
+}
 @media (max-height:860px) {
   .dense .row { padding:clamp(4px,calc(3vh - 16px),10px) 1px; line-height:1.4; }
   .dense .bars { height:clamp(45px,calc(40vh - 218px),126px); }

@@ -1,10 +1,9 @@
 //! Local, opt-in usage indexing. The only writable location is the instance cache.
 //! No client configuration, credentials, prompts or response bodies are indexed.
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashSet},
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -25,11 +24,7 @@ pub struct Event {
     pub output: i64,
     pub read: i64,
     pub write: i64,
-    pub request_id: String,
     pub session: String,
-    pub cost: Option<f64>,
-    pub calls: i64,
-    pub aggregate: bool,
 }
 
 impl Event {
@@ -38,14 +33,12 @@ impl Event {
         (1..=253402300799).contains(&self.timestamp)
             && parts.iter().all(|n| (0..=1_000_000_000_000).contains(n))
             && parts.iter().any(|&n| n > 0)
-            && (0..=1_000_000_000).contains(&self.calls)
     }
 }
 
 #[derive(Clone, Default)]
 pub struct Scan {
     pub events: Vec<Event>,
-    pub quota: Value,
     pub warning: String,
     /// Bytes read from JSONL / compressed sources (including append guards).
     /// Hermes reports SQLite pages loaded instead.
@@ -210,7 +203,7 @@ fn is_log(path: &Path) -> bool {
 
 // Verify a grown file against two small byte ranges before resuming. A change of
 // timestamp without growth or a shorter file always invalidates the cursor.
-pub(super) fn guard(f: &mut File, len: u64, bytes: &mut u64) -> io::Result<String> {
+fn guard(f: &mut File, len: u64, bytes: &mut u64) -> io::Result<String> {
     let mut buf = [0u8; 1024];
     let n = len.min(1024) as usize;
     f.rewind()?;
@@ -324,25 +317,10 @@ fn cached(path: &Path) -> Option<Index> {
 }
 
 pub fn scan(kind: &str, path: &Path, cache_dir: &Path) -> Result<Scan, String> {
-    if !matches!(
-        kind,
-        "dsh"
-            | "pi"
-            | "claude"
-            | "codex"
-            | "hermes"
-            | "antigravity"
-            | "workbuddy"
-            | "opencode"
-            | "zcode"
-            | "doubaowork"
-            | "kimi"
-            | "gemini"
-            | "openclaw"
-            | "qwen"
-    ) {
-        return Err("不支持此本地来源".into());
-    }
+    let kind = match super::adapter(kind).ok_or("不支持此本地来源")?.kind {
+        "omp" => "pi",
+        codec => codec,
+    };
     let deadline = Instant::now() + Duration::from_secs(25);
     let (paths, incomplete) = files(kind, path, deadline)?;
     let mut warnings = Vec::new();
@@ -384,7 +362,6 @@ pub fn scan(kind: &str, path: &Path, cache_dir: &Path) -> Result<Scan, String> {
     let mut failed = 0;
     let mut skipped = 0;
     let mut limited = false;
-    let mut quota = HashMap::new();
     let db = database::supports(kind);
     for (path, key) in paths.iter().zip(keys) {
         if Instant::now() > deadline || events.len() >= MAX_EVENTS {
@@ -433,12 +410,6 @@ pub fn scan(kind: &str, path: &Path, cache_dir: &Path) -> Result<Scan, String> {
             }
         }
         skipped += idx.skipped;
-        for q in idx.state.quota {
-            let entry = quota.entry(q.label.clone()).or_insert_with(|| q.clone());
-            if entry.updated_at < q.updated_at {
-                *entry = q
-            }
-        }
         for ev in idx.events {
             if !ev.valid() {
                 continue;
@@ -470,11 +441,6 @@ pub fn scan(kind: &str, path: &Path, cache_dir: &Path) -> Result<Scan, String> {
     }
     out.events = events.into_values().collect();
     out.events.sort_by_key(|e| e.timestamp);
-    let mut quota: Vec<_> = quota.into_values().collect();
-    quota.sort_by(|a, b| a.label.cmp(&b.label));
-    if !quota.is_empty() {
-        out.quota = serde_json::json!(quota)
-    }
     out.warning = warnings.join("；");
     Ok(out)
 }

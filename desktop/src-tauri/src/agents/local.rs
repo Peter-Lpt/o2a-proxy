@@ -55,12 +55,12 @@ pub async fn local_agent_usage(app: tauri::AppHandle) -> Result<Vec<Value>, Stri
 
         let mut rows = Vec::new();
         for a in ADAPTERS.iter() {
-            let (Some(local), Some(path)) = (&a.local, a.path()) else {
+            let Some(path) = a.path() else {
                 continue;
             };
             let scan = match path.try_exists() {
                 Ok(false) => Ok(collect::Scan::default()),
-                Ok(true) => collect::scan(local.codec, &path, &root.join(a.kind)),
+                Ok(true) => collect::scan(a.kind, &path, &root.join(a.kind)),
                 Err(_) => Err("无法访问本地目录".into()),
             };
             let mut row = summarize(scan.unwrap_or_else(|warning| collect::Scan {

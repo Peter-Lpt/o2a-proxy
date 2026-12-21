@@ -106,7 +106,6 @@ fn event(kind: &str, r: &Value, fallback: &str) -> Option<Event> {
         timestamp,
         session,
         model: label(model),
-        calls: 1,
         ..Default::default()
     };
     let n = |v: &Value| v.as_i64().unwrap_or_default();

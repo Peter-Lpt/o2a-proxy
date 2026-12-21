@@ -2784,11 +2784,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             agents::local::local_agent_usage,
-            agents::agent_report,
-            agents::agent_save,
-            agents::agent_quota,
             agents::local_agent_quota,
-            agents::agent_remove,
             read_config,
             save_config,
             get_status,

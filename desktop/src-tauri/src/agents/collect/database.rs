@@ -72,17 +72,15 @@ fn hermes(db: &Connection) -> rusqlite::Result<Vec<Event>> {
     )?;
     let mut sql = String::from(
         "SELECT id,coalesce(model,''),coalesce(ended_at,started_at),
-         input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,
-         api_call_count,estimated_cost_usd FROM sessions s",
+         input_tokens,output_tokens,cache_read_tokens,cache_write_tokens FROM sessions s",
     );
     if detailed {
         sql.push_str(
             " WHERE NOT EXISTS (SELECT 1 FROM session_model_usage m WHERE m.session_id=s.id)
              UNION ALL
              SELECT session_id,model,max(last_seen),sum(input_tokens),sum(output_tokens),
-             sum(cache_read_tokens),sum(cache_write_tokens),sum(api_call_count),
-             CASE WHEN count(estimated_cost_usd)=count(*) AND min(estimated_cost_usd)>0 THEN sum(estimated_cost_usd) END
-             FROM session_model_usage GROUP BY session_id,model"
+             sum(cache_read_tokens),sum(cache_write_tokens)
+             FROM session_model_usage GROUP BY session_id,model",
         );
     }
     sql.push_str(" LIMIT ?1");
@@ -94,17 +92,11 @@ fn hermes(db: &Connection) -> rusqlite::Result<Vec<Event>> {
             id: digest(format!("hermes|{raw}|{model}")),
             model: label(&model),
             session: digest(raw),
-            aggregate: true,
             timestamp: r.get::<_, Option<f64>>(2)?.unwrap_or_default() as i64,
             input: r.get(3)?,
             output: r.get(4)?,
             read: r.get(5)?,
             write: r.get(6)?,
-            calls: r.get(7)?,
-            cost: r
-                .get::<_, Option<f64>>(8)?
-                .filter(|n| n.is_finite() && *n > 0.0),
-            ..Default::default()
         })
     })?;
     let mut events = Vec::new();
@@ -176,8 +168,6 @@ fn other(db: &Connection, kind: &str, path: &Path) -> rusqlite::Result<Vec<Event
                 output: n(5)?,
                 read: n(6)?,
                 write: n(7)?,
-                calls: 1,
-                ..Default::default()
             };
             if e.valid() {
                 out.push(e)
@@ -257,7 +247,6 @@ fn step(blob: &[u8], session: &str) -> Option<Event> {
         output,
         read: n(5),
         write: n(4),
-        calls: 1,
         ..Default::default()
     })
 }
