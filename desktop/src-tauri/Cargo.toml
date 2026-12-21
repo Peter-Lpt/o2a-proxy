@@ -38,3 +38,8 @@ ureq = { version = "2", features = ["tls"] }
 # 装 log 门面：tauri-runtime-wry 把窗口/WebView 创建失败一律走 log::error!，
 # 不装 logger 就完全静默（release 版无控制台）。版本沿用 Cargo.lock 里已有的 0.4.33。
 log = "0.4"
+
+zstd = "0.13"
+rusqlite = { version = "0.43", features = ["bundled", "hooks"] }
+sha2 = "0.10"
+tempfile = "3"

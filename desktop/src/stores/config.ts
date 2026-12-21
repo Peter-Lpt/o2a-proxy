@@ -15,7 +15,7 @@ export const cfg = reactive<any>({});
 export const status = reactive<any>({ services: [] });
 export const selected = ref<string>(ALL);
 export const selectedSvc = ref<any | null>(null);
-export const page = ref<"stats" | "config" | "accounts">("stats");
+export const page = ref<"stats" | "config" | "accounts" | "agents">("stats");
 
 /** `enabled` 统一解析（与引擎 o2a-config::parse_service_enabled、桌面端 Rust 侧同口径）：
  *  缺失/其它值 = 启用；仅布尔 false 或字符串 "false" = 停用。 */

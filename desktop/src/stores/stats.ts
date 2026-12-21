@@ -6,8 +6,8 @@
 import { computed, reactive, ref } from "vue";
 import { api } from "../api";
 import { ALL, cfg, selected } from "./config";
-import { activeSvc, entryParticipantAccounts, entryServiceId } from "./services";
-import { isNonTokenPricing, quotaAccountIds } from "./quotaScope";
+import { activeSvc, entryParticipantAccounts, entryRunning, entryServiceId, runningMap } from "./services";
+import { isNonTokenPricing, statsQuotaAccountIds } from "./quotaScope";
 import { errText } from "./ui";
 
 export const stats = reactive<any>({});
@@ -28,7 +28,10 @@ export const statsService = computed(() => {
 });
 // 当前所选服务集合是否展示费用（订阅制如 opencode token/code plan 不计价）
 export const showCost = computed(() => stats.showCost !== false);
-export const liveRecords = ref<any[]>([]);
+const liveSnapshot = ref<{ key: string; records: any[] }>({ key: "", records: [] });
+export const liveRecords = computed(() =>
+  liveSnapshot.value.key === liveKey.value ? liveSnapshot.value.records : []
+);
 
 type RangeKey = "today" | "yesterday" | "week" | "lastweek" | "month" | "lastmonth" | "custom";
 // 区间档位（历史档由日历点选自定义区间替代，仅今日/本月暴露为主档）
@@ -92,31 +95,46 @@ export const rangeLabel = computed(() => {
 });
 
 
-/** 聚合（统一入口）按入口服务查询：经入口的流量就是入口服务那一行，见 statsService。 */
+// 实时列表始终查询最近记录，只有统计查询依赖日期。
+const liveKey = computed(() => JSON.stringify([selected.value, statsService.value, modelFilter.value]));
+const statsKey = computed(() => JSON.stringify([
+  liveKey.value, range.value, range.value === "custom" ? customRange.value : null,
+]));
+let displayedStatsKey = "";
+let pendingStats: { key: string } | undefined;
+let pendingLive: { key: string } | undefined;
 
 export async function loadStats() {
+  // 同范围心跳复用在途查询，避免慢查询一直被下一次轮询淘汰。
+  const key = statsKey.value;
+  if (pendingStats?.key === key) return;
+  const request = { key };
+  pendingStats = request;
+  if (key !== displayedStatsKey) statsError.value = "";
   statsLoading.value = true;
   try {
-    const c = customRange.value;
-    const isCustom = range.value === "custom";
-    const s = await api.getStats(
-      statsService.value,
-      range.value,
-      isCustom && c ? c.start : undefined,
-      isCustom && c ? c.end : undefined,
-      modelFilter.value || undefined
-    );
+    const c = range.value === "custom" ? customRange.value : null;
+    const s = await api.getStats(statsService.value, range.value, c?.start, c?.end, modelFilter.value || undefined);
+    if (pendingStats !== request || key !== statsKey.value) return;
     Object.keys(stats).forEach((k) => delete (stats as any)[k]);
     Object.assign(stats, s || {});
+    displayedStatsKey = key;
     statsError.value = "";
   } catch (e) {
+    if (pendingStats !== request || key !== statsKey.value) return;
+    // 切换失败时不能把原范围的数据留在新筛选条件下。
+    if (key !== displayedStatsKey) Object.keys(stats).forEach(k => delete stats[k]);
     // 统计目录缺失/未启用统计时给出可操作提示，不再静默
     // （只落状态，由 StatsView 的红条展示，不弹 toast）
     statsError.value = `统计读取失败：${errText(e)}。请确认 config.json 已启用 cache_stats_enabled 且统计目录存在`;
   } finally {
-    statsLoading.value = false;
+    if (pendingStats === request) {
+      pendingStats = undefined;
+      statsLoading.value = false;
+    }
   }
   if (quotaVisible.value) loadQuota();
+  return !statsError.value;
 }
 
 // ----------  订阅额度展示（订阅制服务：费用卡位置展示额度卡； 对象形式兼容） ----------
@@ -124,44 +142,36 @@ export async function loadStats() {
 function isSubscriptionSvc(s: any): boolean {
   return isNonTokenPricing(s?.pricing);
 }
-/** 聚合选中时把服务收窄到「参与账号」下的服务（聚合单位 = 账号）；其余视图原样返回。
- *  否则聚合视图会展示未参与账号的额度，与「聚合只聚参与账号」自相矛盾。 */
-function scopedServices(svcs: any[]): any[] {
-  if (selected.value !== "__entry__") return svcs;
-  const keys = new Set<string>();
-  for (const a of entryParticipantAccounts.value as any[]) {
-    keys.add(String(a.id || ""));
-    keys.add(String(a.name || ""));
-  }
-  return svcs.filter((s) => keys.has(String(s.account || "")));
-}
-
-/**
- * 需要取额度的账号 id（保序去重；取数口径见 `stores/quotaScope.ts`）。
- *
- * 引擎的额度查询已改为账号优先（`accounts[]` 里有这个 id 就能查），所以：
- * - 全部视图 = 全部账号 ∪ 有不计费计价服务的账号；
- * - 聚合视图 = 参与聚合的账号 ∪ 这些账号下的不计费计价服务；
- * 两者再按「看起来需要额度」（账号声明 quota_source / pricing，或名下服务声明不计费计价）
- * 过滤——「没有服务的账号直达」靠账号自身声明进入，纯按量账号不会平白多打额度请求。
- */
 export const quotaAccounts = computed<string[]>(() => {
   if (!isAllScope(selected.value)) {
     const id = String(activeSvc.value?.account || "").trim();
     return id ? [id] : [];
   }
-  const svcs = scopedServices((cfg.services || []) as any[]);
-  const participants = selected.value === "__entry__" ? (entryParticipantAccounts.value as any[]) : null;
-  return quotaAccountIds((cfg.accounts || []) as any[], svcs, participants);
+  const all = selected.value === ALL;
+  return statsQuotaAccountIds(
+    cfg.accounts || [], cfg.services || [],
+    !all || entryRunning.value ? entryParticipantAccounts.value : [],
+    all ? runningMap.value : undefined,
+  );
 });
 
-export const quotaVisible = computed(() => {
-  if (isAllScope(selected.value)) return quotaAccounts.value.length > 0;
-  return isSubscriptionSvc(activeSvc.value);
-});
-export const quotaSnapshot = ref<any>(null);
-// 全部/聚合视图下所有订阅账号的额度快照（“一个位置”集中展示；聚合视图只看参与账号）
-export const quotaSnapshots = ref<any[]>([]);
+export const quotaVisible = computed(() =>
+  quotaAccounts.value.length > 0 && (isAllScope(selected.value) || isSubscriptionSvc(activeSvc.value))
+);
+
+// 范围改变即隐藏旧快照，慢请求也不能覆盖后发请求的结果。
+const quotaKey = computed(() => JSON.stringify([selected.value, ...quotaAccounts.value]));
+const snapshots = ref<{ key: string; rows: any[] }>({ key: "", rows: [] });
+export const quotaSnapshots = computed(() =>
+  snapshots.value.key === quotaKey.value ? snapshots.value.rows : []
+);
+export const quotaSnapshot = computed(() => quotaSnapshots.value[0] ?? null);
+let pendingQuota: { key: string } | undefined;
+
+export function invalidateQuota() {
+  pendingQuota = undefined;
+  snapshots.value = { key: "", rows: [] };
+}
 
 function accountName(id: string): string {
   const acc = (cfg.accounts || []).find((a: any) => a.id === id);
@@ -169,50 +179,43 @@ function accountName(id: string): string {
 }
 
 export async function loadQuota(force = false) {
-  if (isAllScope(selected.value)) {
-    const accs = quotaAccounts.value;
-    if (!accs.length) {
-      quotaSnapshot.value = null;
-      quotaSnapshots.value = [];
-      return;
+  const key = quotaKey.value;
+  // 同一范围的心跳不能反复抢占慢查询或用户发起的强制刷新。
+  if (!force && pendingQuota?.key === key) return;
+  const request = { key };
+  pendingQuota = request;
+  const multi = isAllScope(selected.value);
+  const rows = await Promise.all(quotaAccounts.value.map(async id => {
+    try {
+      const snap = await api.getQuota(id, force);
+      if (!snap || (multi && snap.error)) return null;
+      return multi ? { ...snap, account: id, accountName: accountName(id) } : snap;
+    } catch {
+      return null;
     }
-    const results = await Promise.allSettled(
-      accs.map(async (id: string) => {
-        try {
-          const snap = await api.getQuota(id, force);
-          return { account: id, accountName: accountName(id), ...(snap || {}) };
-        } catch {
-          return null;
-        }
-      })
-    );
-    quotaSnapshots.value = results
-      .filter((r): r is PromiseFulfilledResult<any> => r.status === "fulfilled" && !!r.value)
-      .map((r) => r.value)
-      // 失败降级后的快照也保留；完全失败时前端隐藏该项
-      .filter((s: any) => !s.error);
-    return;
-  }
-
-  const acc = activeSvc.value?.account;
-  if (!acc) return;
-  try {
-    quotaSnapshot.value = await api.getQuota(acc, force);
-  } catch {
-    // 引擎未运行 / 端口不可达：隐藏额度卡，不影响统计页其余渲染
-    quotaSnapshot.value = null;
-  }
+  }));
+  if (pendingQuota !== request) return;
+  pendingQuota = undefined;
+  if (key === quotaKey.value) snapshots.value = { key, rows: rows.filter(Boolean) };
 }
 
 export async function loadLive() {
+  const key = liveKey.value;
+  if (pendingLive?.key === key) return;
+  const request = { key };
+  pendingLive = request;
+  let records: any[] = [];
   try {
     // 模型过滤与服务作用域交给后端在「截断最近 80 条之前」完成：
     // 入口流量稀疏时，若前端在截断后的结果里过滤，会整块看不到记录。
     const d = await api.getLive(statsService.value, modelFilter.value || undefined);
-    liveRecords.value = d?.records || [];
-  } catch (e) {
-    liveRecords.value = [];
+    records = d?.records || [];
+  } catch {
+    // 当前查询失败时沿用空列表。
   }
+  if (pendingLive !== request) return;
+  pendingLive = undefined;
+  if (key === liveKey.value) liveSnapshot.value = { key, records };
 }
 
 export function setRange(r: RangeKey) {

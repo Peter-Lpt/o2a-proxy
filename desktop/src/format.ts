@@ -23,6 +23,16 @@ export function fmtCost(c: number | undefined | null): string {
   return v.toFixed(4);
 }
 
+/** 同一年省略年份。其他年份保留，避免把历史活动误读为近期活动。 */
+export function fmtActivity(seconds: number, fallback = "未同步") {
+  if (!seconds) return fallback;
+  const date = new Date(seconds * 1000);
+  if (!Number.isFinite(date.getTime())) return fallback;
+  const year = date.getFullYear() === new Date().getFullYear() ? "" : date.getFullYear() + "/";
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return year + pad(date.getMonth() + 1) + "/" + pad(date.getDate()) + " " + pad(date.getHours()) + ":" + pad(date.getMinutes());
+}
+
 // ---------- 实时列表（悬浮窗 / 面板实时调用）共用口径 ----------
 // 记录时间戳是引擎按本地时间写的 0 填充 ISO 串（YYYY-MM-DDTHH:mm:ss，无时区偏移），
 // 字典序即时间序；不用 Date/Date.parse 解析，避免 WebView 差异与 NaN 退化。

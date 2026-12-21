@@ -2,7 +2,7 @@
    方向：把「一叠带边框的卡片」变成「一本连续的账」。
    1) 结构线：所有内容靠发丝线（--line）+ 一条左侧竖脊线（.ledger .row::before）分节，
       不再给每一块内容套一个圆角边框盒子。
-   2) 字号只保留 5 档：9.5 / 10.5 / 11.5 / 12.5 / 30（见 --fs-* 与 --fs-kpi）。
+   2) 字号只保留 5 档：10 / 10.5 / 11.5 / 12.5 / 30（见 --fs-* 与 --fs-kpi）。
    3) 颜色克制：中性色承载 95% 的信息，绿=运行中、琥珀=待处理、红=失败、蓝=可点；
       其余色彩只出现在图表与占比条（数据墨 --c-*）。
    字体：正文系统 UI，所有数字等宽 + tabular-nums。
@@ -13,31 +13,31 @@
   color-scheme: dark;
 
   /* ---- 表面（由深到浅共 4 层）---- */
-  --ink-0: #070b13;
-  --ink-1: #0b111c;
-  --ink-2: #0f1726;
-  --ink-3: #162033;
+  --ink-0: #1c2431;
+  --ink-1: #222d3c;
+  --ink-2: #293647;
+  --ink-3: #334256;
   /* 结构线：--line 是常态发丝线，--line-2 是「被强调的」分隔线（输入框、徽章勾边） */
-  --line: rgba(255, 255, 255, 0.07);
-  --line-2: rgba(255, 255, 255, 0.13);
+  --line: rgba(255, 255, 255, 0.10);
+  --line-2: rgba(255, 255, 255, 0.19);
 
   /* ---- 文字（三级，只有三级）---- */
   --txt: #e8eef9;
-  --txt-2: #9aa8c0;
-  --txt-3: #78859e;
+  --txt-2: #c0cbdc;
+  --txt-3: #a8b8cf;
 
   /* ---- 语义色：只用于状态，不当装饰 ---- */
-  --acc: #5b8cff;
+  --acc: #87b2ff;
   --acc-2: rgba(91, 140, 255, 0.14);
   --ok: #37d39b;
   --warn: #f5b942;
-  --err: #f87272;
+  --err: #ff9393;
 
   /* ---- 数据墨：图表、占比条、明细里的四路 token ----
      这五个变量是「一个 token 只有一种颜色」的唯一出处，
      统计页图例、四段占比条、悬浮窗明细必须严格同色，否则同一指标出现两种颜色。 */
   --c-miss: #8d99ad;   /* 输入未命中：中性灰，它不是「坏」的 */
-  --c-read: #5b8cff;   /* 缓存命中读：品牌蓝 */
+  --c-read: #87b2ff;   /* 缓存命中读：品牌蓝 */
   --c-write: #35b8d4;  /* 缓存写：青 */
   --c-out: #eda13c;    /* 输出：琥珀 */
   --c-hit: #2fbf8a;    /* 命中率：绿 */
@@ -52,12 +52,12 @@
   --sh-soft: 0 1px 2px rgba(0, 0, 0, 0.24);
   --scrollbar: rgba(255, 255, 255, 0.1);
   --glass-border: var(--line-2);
-  --float-bg: rgba(11, 17, 28, 0.97);
+  --float-bg: rgba(28, 36, 49, 0.98);
 
   /* ---- 字号：只有 5 档 ----
-     fs-fine 9.5 脚注/单位/等宽小标 · fs-label 10.5 字段标签 ·
+     fs-fine 10 脚注/单位/等宽小标 · fs-label 10.5 字段标签 ·
      fs-body 11.5 正文/板块标题 · fs-title 12.5 页面标题 · fs-kpi 30 KPI 大数 */
-  --fs-fine: 9.5px;
+  --fs-fine: 10px;
   --fs-label: 10.5px;
   --fs-body: 11.5px;
   --fs-title: 12.5px;
@@ -83,47 +83,45 @@
   --red-dim: rgba(248, 114, 114, 0.12);
   --dot-idle: #5a6780;
   /* 图表序列：直接取数据墨，图例/占比条/明细三处同色 */
-  --chart-grid: rgba(255, 255, 255, 0.05);
-  --chart-text: var(--txt-3);
+  --chart-grid: rgba(255, 255, 255, 0.09);
+  --chart-text: var(--txt-2);
   --chart-input: var(--c-miss);
   --chart-read: var(--c-read);
   --chart-output: var(--c-out);
   --chart-hit: var(--c-hit);
-  --chart-tooltip-bg: rgba(15, 23, 38, 0.96);
+  --chart-tooltip-bg: rgba(34, 45, 60, 0.98);
   --chart-tooltip-border: var(--line-2);
   --chart-crosshair: rgba(255, 255, 255, 0.3);
 }
 
 [data-theme="light"] {
   color-scheme: light;
-  /* 外壳白底，跟悬浮窗同一种底色。--ink-0 同时是外壳、动作栏、日志井的底色，
-     原来给它单独的灰（#eef1f6），结果两个窗口并排时像两套主题；
-     抬起的表面（--ink-1）本来就是纯白，靠 --line 描边区分，不靠底色差。 */
-  --ink-0: #ffffff;
+  /* 浅灰底与白色控件保持层次，面板和悬浮窗使用相同底色。 */
+  --ink-0: #f7f9fc;
   --ink-1: #ffffff;
   --ink-2: #f4f6fb;
   --ink-3: #e7ebf3;
   --line: rgba(15, 23, 42, 0.09);
   --line-2: rgba(15, 23, 42, 0.17);
   --txt: #172034;
-  --txt-2: #5b6881;
-  --txt-3: #6b7789;
-  --acc: #2f6fe4;
+  --txt-2: #495b73;
+  --txt-3: #576980;
+  --acc: #235dc4;
   --acc-2: rgba(47, 111, 228, 0.1);
-  --ok: #0f9d6a;
-  --warn: #b0700a;
-  --err: #cf3b3b;
+  --ok: #087453;
+  --warn: #945908;
+  --err: #bb3232;
   /* 浅色底上数据墨整体压深一档，保证 3:1 以上的可辨度 */
-  --c-miss: #6b7789;
-  --c-read: #2f6fe4;
+  --c-miss: #576980;
+  --c-read: #235dc4;
   --c-write: #0e8fa8;
-  --c-out: #c4761a;
-  --c-hit: #0f9d6a;
+  --c-out: #9b5a11;
+  --c-hit: #087453;
   --green-dim: rgba(15, 157, 106, 0.1);
   --red-dim: rgba(207, 59, 59, 0.1);
   --dot-idle: #7f8ba3;
   --scrollbar: rgba(15, 23, 42, 0.15);
-  --float-bg: rgba(255, 255, 255, 0.98);
+  --float-bg: rgba(247, 249, 252, 0.98);
   --shadow: 0 16px 40px rgba(30, 40, 70, 0.16);
   --sh-soft: 0 1px 2px rgba(30, 42, 70, 0.1);
   --chart-grid: rgba(15, 23, 42, 0.08);
@@ -151,9 +149,10 @@ body {
 }
 button { font: inherit; color: inherit; background: none; border: none; cursor: pointer; }
 input, select { font: inherit; color: inherit; }
+input::placeholder, textarea::placeholder { color:var(--txt-3); opacity:1; }
 button:disabled { opacity: 0.5; cursor: not-allowed; }
 input:disabled, select:disabled {
-  opacity: 0.55;
+  opacity: 0.78;
   cursor: not-allowed;
 }
 select {
@@ -270,7 +269,7 @@ a:focus-visible {
   padding: 0 10px;
   border-radius: var(--r-sm);
   min-height: 30px;
-  /* 表面色用 --ink-1（比外壳亮一档），不写主题补丁：深色下是 #0b111c、浅色下是纯白，
+  /* 表面色用 --ink-1（比外壳亮一档），不写主题补丁：深色下是 #222d3c、浅色下是纯白，
      两套主题自动同极性。曾经在浅色补丁里写死 #ffffff，结果按钮和输入框两种白打架 */
   background: var(--ink-1);
   border: 1px solid var(--line);
@@ -359,7 +358,7 @@ a:focus-visible {
   font-size: var(--fs-body); color: var(--txt-3); white-space: nowrap;
   transition: color var(--t-hover);
 }
-.svc-tab.entry-off:not(.active) { opacity: 0.55; }
+.svc-tab.entry-off:not(.active) { color: var(--txt-3); }
 .svc-tab:hover { color: var(--txt-2); }
 .svc-tab.active { color: var(--txt); font-weight: 600; }
 /* 选中标记：标签下沿一条 1.5px 蓝线，与页签 .tab 的语言区分（这里是「服务」，那里是「页面」） */
@@ -417,7 +416,7 @@ a:focus-visible {
 /* ---------- 页面页签 ----------
    统计 / 配置 / 账号：12px，选中项下方 2px 蓝线，未保存改动是静止的琥珀实心点
    （旧版那个 2s 呼吸动画已删——一个点反复闪会持续抢走注意力，而它只是提醒「记得保存」）。 */
-.tabs { display: flex; gap: 16px; padding: 0 16px; border-bottom: 1px solid var(--line); margin-top: 6px; }
+.tabs { display: flex; gap: 20px; padding: 0 16px; border-bottom: 1px solid var(--line); margin-top: 6px; }
 .tab {
   position: relative;
   display: inline-flex; align-items: center; gap: 5px;
@@ -428,10 +427,6 @@ a:focus-visible {
 .tab-dirty { width: 5px; height: 5px; border-radius: 50%; background: var(--warn); }
 .tab:hover { color: var(--txt-2); }
 .tab.active { color: var(--txt); font-weight: 600; }
-.tab.active::after {
-  content: ""; position: absolute; left: 0; right: 0; bottom: -1px;
-  height: 2px; border-radius: 2px; background: var(--txt);
-}
 
 main { flex: 1; overflow-y: auto; padding: 12px 16px 4px; }
 main::-webkit-scrollbar { width: 6px; }
@@ -1319,4 +1314,33 @@ input[type="checkbox"].cbx.tgl:disabled { opacity: 0.5; cursor: not-allowed; }
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 面板导航及配置表单 */
+.tab::after {
+  content:""; position:absolute; inset:auto 0 -1px; height:2px; border-radius:2px;
+  background:var(--txt); transform:scaleX(0); transition:transform .2s var(--ease-sw);
+}
+.tab.active::after { transform:scaleX(1); }
+.settings .sec { scroll-margin-top:47px; outline:none; }
+.settings .sec-h { align-items:center; }
+.settings .sec-h .t { display:flex; align-items:center; gap:7px; font-size:var(--fs-title); }
+.settings .sec-h .t::before {
+  content:""; width:4px; height:13px; border-radius:4px; background:var(--acc);
+  transition:height .18s,box-shadow .18s;
+}
+.settings .sec:nth-of-type(3n+2) .t::before { background:var(--ok); }
+.settings .sec:nth-of-type(3n) .t::before { background:var(--c-out); }
+.settings .sec:focus-within .sec-h .t::before { box-shadow:0 0 0 3px var(--acc-2); }
+.settings .sec:focus .sec-h { animation:section-hint .8s ease-out; }
+@keyframes section-hint { from { background:var(--acc-2); } to { background:transparent; } }
+.settings .sec-h .m { font-family:var(--font-ui); font-size:var(--fs-label); letter-spacing:.02em; }
+.settings .sec .model-hint:not(.err,.warn) { line-height:1.6; color:var(--txt-2); }
+.settings .actionbar .btn.solid { background:var(--acc); color:var(--ink-0); border-color:transparent; }
+.settings .actionbar .btn.solid:hover { filter:brightness(1.1); }
+.settings :is(input,button,select), .acc-edit :is(input,button,select) { scroll-margin-block:55px 70px; }
+@media (max-height:640px) {
+  .settings .sec { padding-block:8px; }
+  .settings .sec-h { margin-bottom:6px; }
+  .settings .actionbar { padding-block:6px; }
 }

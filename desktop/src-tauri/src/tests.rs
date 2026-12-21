@@ -814,9 +814,16 @@ fn refresh_models_error_names_version_mismatch() {
     assert!(!old.contains("http://"), "不该把内部 URL 塞给用户: {old}");
 
     // 新引擎刷新失败：500 + 自己的错误体，不能误报成"旧版本"
-    let failed = refresh_models_error(11010, 500, r#"{"status":"error","error":"upstream timeout"}"#);
+    let failed = refresh_models_error(
+        11010,
+        500,
+        r#"{"status":"error","error":"upstream timeout"}"#,
+    );
     assert!(failed.contains("upstream timeout"), "{failed}");
-    assert!(!failed.contains("旧版本"), "500 是刷新失败，不是版本问题: {failed}");
+    assert!(
+        !failed.contains("旧版本"),
+        "500 是刷新失败，不是版本问题: {failed}"
+    );
 
     // 超长响应体：只留首行 + 截断
     let long = format!("{}\n第二行不该出现", "x".repeat(500));
@@ -835,17 +842,24 @@ fn refresh_models_error_names_version_mismatch() {
 /// 这里按两侧各自的 cwd 做词法归一后比对目录，不需要真的打包。
 #[test]
 fn packaged_engine_comes_from_the_dir_before_build_writes() {
-    let conf: serde_json::Value =
-        serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+    let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
     let cmd = conf["build"]["beforeBuildCommand"].as_str().unwrap();
-    assert!(cmd.contains("-p o2a-engine") && cmd.contains("--release"), "{cmd}");
+    assert!(
+        cmd.contains("-p o2a-engine") && cmd.contains("--release"),
+        "{cmd}"
+    );
     let target_dir = cmd
         .split("--target-dir ")
         .nth(1)
         .and_then(|s| s.split_whitespace().next())
         .expect("beforeBuildCommand 必须显式指定 --target-dir（外部 CARGO_TARGET_DIR 不可信）");
     // beforeBuildCommand 由 Tauri 在 `desktop/` 下执行（`cd desktop && pnpm tauri build`）。
-    let built = normalize_path(&Path::new("desktop").join(target_dir).join("release").join("o2a-engine"));
+    let built = normalize_path(
+        &Path::new("desktop")
+            .join(target_dir)
+            .join("release")
+            .join("o2a-engine"),
+    );
 
     // resources 的路径相对 tauri.conf.json 所在目录（`desktop/src-tauri/`）。
     let macos: serde_json::Value =
@@ -854,7 +868,7 @@ fn packaged_engine_comes_from_the_dir_before_build_writes() {
         .as_object()
         .unwrap()
         .keys()
-        .next()
+        .find(|k| k.ends_with("/o2a-engine"))
         .unwrap();
     let bundled = normalize_path(&Path::new("desktop/src-tauri").join(src));
 
@@ -880,4 +894,17 @@ fn normalize_path(p: &Path) -> PathBuf {
         }
     }
     out
+}
+
+#[test]
+fn quota_cache_isolated_after_account_changes() {
+    let mut cfg = serde_json::json!({"accounts":[{"id":"a","api_key":"fixture","openai_url":"https://one.invalid"}]});
+    let key = quota_cache_key(&cfg, "a");
+    quota_cache_set(&key, serde_json::json!({"stale":false}));
+    assert!(quota_cache_get(&key).is_some());
+    cfg["accounts"][0]["api_key"] = "changed".into();
+    assert!(quota_cache_stale(&quota_cache_key(&cfg, "a")).is_none());
+    cfg["accounts"][0]["api_key"] = "fixture".into();
+    cfg["accounts"][0]["openai_url"] = "https://two.invalid".into();
+    assert!(quota_cache_get(&quota_cache_key(&cfg, "a")).is_none());
 }

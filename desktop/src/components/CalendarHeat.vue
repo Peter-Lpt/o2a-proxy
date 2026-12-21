@@ -38,7 +38,7 @@
               :aria-label="cell.title"
               :disabled="cell.disabled"
               @click="pick(cell.date)"
-            ></button>
+            >{{ localTokens ? Number(cell.date.slice(-2)) : "" }}</button>
           </template>
         </div>
       </div>
@@ -60,6 +60,7 @@ import { fmtNum } from "../format";
 // 取数在 Rust 侧完成过滤（不在这里按记录二次筛选），避免与 KPI 对不上。
 const props = defineProps<{
   service: string;
+  localTokens?: Record<string, number>;
   showCost?: boolean;
   model?: string;
   // 父组件当前生效的区间（YYYY-MM-DD）：重开日历时把已有选中态继续画出来，
@@ -75,6 +76,7 @@ const emit = defineEmits<{
 
 // 卡片底部的口径说明：把当前生效的筛选写清楚，避免用户误以为热力图是全量
 const scopeHint = computed(() => {
+  if (props.localTokens) return "点两次选择起止日期，可跨月。同一天点两次查看单日。";
   const parts: string[] = [];
   if (props.model) parts.push(`仅模型 ${props.model}`);
   return parts.length ? `口径跟随当前筛选：${parts.join(" · ")}` : "口径：全部流量 · 全部模型";
@@ -144,7 +146,7 @@ function buildCells() {
     const date = toISO(d);
     const disabled = d.getTime() > today.getTime();
     const info = daily.value[date] || { requests: 0, tokens: 0, cost: 0 };
-    const reqTitle = info.requests > 0 ? ` · ${info.requests} 次` : " · 无请求";
+    const reqTitle = props.localTokens ? "" : info.requests > 0 ? ` · ${info.requests} 次` : " · 无请求";
     const tokTitle = info.tokens > 0 ? ` · ${fmtNum(info.tokens)} tok` : "";
     const costTitle = props.showCost !== false && info.cost > 0 ? ` · ¥${info.cost.toFixed(4)}` : "";
     arr.push({
@@ -238,7 +240,17 @@ function shiftMonth(delta: number) {
   load();
 }
 
+watch(() => props.localTokens, () => load());
 async function load() {
+  if (props.localTokens) {
+    const { year, month } = view.value;
+    const prefix = toISO(new Date(year, month, 1)).slice(0, 7);
+    daily.value = Object.fromEntries(Object.entries(props.localTokens)
+      .filter(([date]) => date.startsWith(prefix))
+      .map(([date, tokens]) => [date, { tokens, requests: 0, cost: 0 }]));
+    buildCells();
+    return;
+  }
   // 先把当月格子铺出来（无数据时为空态）：日历打开、翻月、切服务时
   // 左侧不再空白，也不会残留上个月的格子，数据到了再上色。
   buildCells();

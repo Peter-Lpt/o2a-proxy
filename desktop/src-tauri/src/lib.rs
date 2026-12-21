@@ -1,3 +1,4 @@
+mod agents;
 pub mod logsetup;
 mod proxy;
 mod stats;
@@ -160,12 +161,8 @@ fn shell_integrity_rid() -> Option<u32> {
     }
 }
 
-/// 面板默认逻辑尺寸（与 `WebviewWindowBuilder::inner_size(430.0, 740.0)` 保持一致）：
-/// 仅当 `outer_size()` 这种 getter 取不到时用作定位兜底。
-/// 只被 Windows 的托盘定位分支用到，其它平台加 cfg 免得报 dead_code。
-#[cfg(target_os = "windows")]
+/// 原生面板的默认逻辑尺寸，供创建窗口、定位和恢复尺寸共用。
 const PANEL_W: i32 = 430;
-#[cfg(target_os = "windows")]
 const PANEL_H: i32 = 740;
 
 pub struct AppState {
@@ -426,11 +423,14 @@ fn auth_key_for(auth: &serde_json::Value, id: &str, name: &str) -> Option<String
 
 /// 统计目录解析：配置里显式指定（相对路径基于统一位置）则用之，否则用缺省目录。
 fn stats_dir(state: &AppState) -> PathBuf {
-    match read_config_value(state).ok().and_then(|c| {
-        c.get("cache_stats_dir")
-            .and_then(|v| v.as_str())
-            .map(String::from)
-    }) {
+    match read_json_opt(&config_path(state))
+        .ok()
+        .flatten()
+        .and_then(|c| {
+            c.get("cache_stats_dir")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+        }) {
         Some(dir) if !dir.trim().is_empty() => {
             let p = PathBuf::from(dir.trim());
             if p.is_absolute() {
@@ -610,11 +610,34 @@ fn position_panel(app: &tauri::AppHandle, win: &tauri::WebviewWindow) -> Result<
                         (l.x * scale, l.y * scale)
                     }
                 };
-                win.set_position(tauri::Position::Physical(tauri::PhysicalPosition {
-                    x: (pos.0 - size.width as f64 / 2.0) as i32,
-                    y: (pos.1 + 12.0) as i32,
-                }))
-                .map_err(|e| e.to_string())?;
+                let mut x = (pos.0 - size.width as f64 / 2.0) as i32;
+                let mut y = (pos.1 + 12.0) as i32;
+                if let Ok(Some(m)) = app.monitor_from_point(pos.0, pos.1) {
+                    let area = m.work_area();
+                    let right = area.position.x + area.size.width as i32;
+                    let bottom = area.position.y + area.size.height as i32;
+                    x = x.clamp(
+                        area.position.x,
+                        (right - size.width as i32).max(area.position.x),
+                    );
+                    y = y.clamp(
+                        area.position.y,
+                        (bottom - size.height as i32).max(area.position.y),
+                    );
+                } else if let Ok(Some(m)) = app.primary_monitor() {
+                    // macOS can report an off-screen status item while the menu
+                    // bar is full. Keep a newly opened panel within the work area.
+                    let area = m.work_area();
+                    let inset = (12.0 * m.scale_factor()).round() as i32;
+                    x = area.position.x
+                        + (area.size.width as i32 - size.width as i32 - inset).max(0);
+                    y = area.position.y
+                        + inset.min((area.size.height as i32 - size.height as i32).max(0));
+                } else {
+                    return win.center().map_err(|e| e.to_string());
+                }
+                win.set_position(tauri::PhysicalPosition::new(x, y))
+                    .map_err(|e| e.to_string())?;
                 return Ok(());
             }
         }
@@ -1335,7 +1358,7 @@ fn refresh_models_error(port: u16, status: u16, body: &str) -> String {
     let mut msg = format!("聚合 :{port} · 引擎 HTTP {status}");
     let detail = first_line(body);
     if !detail.is_empty() {
-        msg.push_str("「");
+        msg.push('「');
         msg.push_str(&detail);
         msg.push('」');
     }
@@ -1968,7 +1991,7 @@ fn models_url(base: &str) -> Option<String> {
 
 // ---------------------------------------------------------------------------
 //  端隔离：额度只存在引擎一份实现，桌面端仅转发 + 缓存（不重写适配逻辑）。
-// 引擎侧自带 60s TTL；桌面端再加一层多槽缓存（key = account），避免多窗口
+// 引擎侧自带 60s TTL；桌面端再加一层多槽缓存（按账号和配置摘要隔离），避免多窗口
 // 交替轮询互相顶掉（对齐多槽缓存方向）。
 // ---------------------------------------------------------------------------
 static QUOTA_CACHE: std::sync::Mutex<
@@ -2012,6 +2035,18 @@ fn quota_cache_set(key: &str, value: serde_json::Value) {
     map.insert(key.to_string(), (std::time::Instant::now(), value));
 }
 
+fn quota_cache_key(cfg: &serde_json::Value, account: &str) -> String {
+    use sha2::{Digest, Sha256};
+    // 旧版配置可能只在服务内定义账号，保留这条回退路径。
+    let source = cfg["accounts"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["id"].as_str() == Some(account)))
+        .unwrap_or(cfg);
+    let bytes = serde_json::to_vec(&(account, source, &cfg["cache_stats_dir"]))
+        .expect("quota configuration is JSON");
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 /// 取某账号的额度快照：找该账号绑定的运行中服务的端口 → 引擎 GET /quota。
 /// 无运行中的引擎 → 返回错误（前端隐藏额度卡，不影响其他渲染）。
 fn get_quota_impl(
@@ -2022,12 +2057,13 @@ fn get_quota_impl(
     if account.is_empty() {
         return Err("账号未指定".into());
     }
+    let cfg = read_config_value(state)?;
+    let key = quota_cache_key(&cfg, account);
     if !force {
-        if let Some(v) = quota_cache_get(account) {
+        if let Some(v) = quota_cache_get(&key) {
             return Ok(v);
         }
     }
-    let cfg = read_config_value(state)?;
     let top_token = cfg
         .get("auth_token")
         .and_then(|v| v.as_str())
@@ -2104,7 +2140,7 @@ fn get_quota_impl(
             if let Ok(s) = resp.into_string() {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
                     if v.get("error").is_none() {
-                        quota_cache_set(account, v.clone());
+                        quota_cache_set(&key, v.clone());
                         return Ok(v);
                     }
                 }
@@ -2112,7 +2148,7 @@ fn get_quota_impl(
         }
     }
     // 全部失败：返回过期缓存并标 stale（降级展示），否则报错
-    if let Some(v) = quota_cache_stale(account) {
+    if let Some(v) = quota_cache_stale(&key) {
         return Ok(v);
     }
     Err("额度不可用（引擎未运行或端口不可达）".into())
@@ -2250,9 +2286,15 @@ fn read_proxy_log(
         }
         let p = dir.join(&n);
         let bytes = std::fs::read(&p).map_err(|e| format!("读取失败：{e}"))?;
-        let cap = max_bytes.unwrap_or(256 * 1024).clamp(4 * 1024, 4 * 1024 * 1024);
+        let cap = max_bytes
+            .unwrap_or(256 * 1024)
+            .clamp(4 * 1024, 4 * 1024 * 1024);
         let truncated = bytes.len() > cap;
-        let slice = if truncated { &bytes[bytes.len() - cap..] } else { &bytes[..] };
+        let slice = if truncated {
+            &bytes[bytes.len() - cap..]
+        } else {
+            &bytes[..]
+        };
         let mut start = 0usize;
         while start < slice.len() && (slice[start] & 0xC0) == 0x80 {
             start += 1;
@@ -2741,6 +2783,12 @@ pub fn run() {
         )
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            agents::local::local_agent_usage,
+            agents::agent_report,
+            agents::agent_save,
+            agents::agent_quota,
+            agents::local_agent_quota,
+            agents::agent_remove,
             read_config,
             save_config,
             get_status,
@@ -2945,7 +2993,7 @@ pub fn run() {
             let panel =
                 WebviewWindowBuilder::new(app, "panel", WebviewUrl::App("index.html".into()))
                     .title("o2a-proxy")
-                    .inner_size(430.0, 740.0)
+                    .inner_size(PANEL_W.into(), PANEL_H.into())
                     // 可缩放：大屏可拉高查看更多统计；紧凑布局由 CSS 媒体查询适配
                     .resizable(true)
                     .min_inner_size(430.0, 560.0)

@@ -504,6 +504,24 @@ function buildStatus() {
 }
 
 const handlers: Record<string, Handler> = {
+  local_agent_quota: () => [{label:"5 小时", usedPercent:32, resetAt:Math.floor(Date.now()/1000)+4800, updatedAt:Math.floor(Date.now()/1000)}],
+  local_agent_usage: () => [
+    ["zcode", "ZCode", "", 0],
+    ["codex", "Codex", "gpt-5", 8200],
+    ["claude", "Claude Code", "claude-sonnet", 5200],
+    ["dsh", "DeepSeek Harness", "deepseek-chat", 1500],
+  ].map(([kind, name, model, rate]) => {
+    const days = Object.fromEntries(Array.from({ length: 90 }, (_, i) => {
+      const date = new Date();
+      date.setDate(date.getDate() - i);
+      const hours = Array.from({ length: 24 }, (_, h) =>
+        h < 7 || (!i && h > NOW.getHours()) ? 0 : ((h * 7 + i + Number(rate)) % 11) * Number(rate));
+      const tokens = hours.reduce((a, b) => a + b);
+      return [iso(date), { [model]: { parts: [tokens * .4, tokens * .1, tokens / 2, 0],
+        hours, sessions: [i, i + 1], last: Math.floor(date.getTime() / 1000) } }];
+    }));
+    return { kind, name, days: rate ? days : {}, warning: "", detected: !!rate, official: !!rate };
+  }),
   read_config: () => JSON.parse(JSON.stringify(CONFIG)),
   // 真的把改动并回 CONFIG：保存后 loadConfig 才能读回新值，
   // 否则「保存 → 脏标清空 → 再读一次」这条链路在浏览器里永远验不了。

@@ -857,7 +857,7 @@ pub fn remember_entry_port(state: &AppState, port: u16) {
 /// 入口服务的 id：`services[]` 里 `kind=entry` 的那条优先（用户可自定义），
 /// 否则用顶层 `entry` 块编译出的固定 id（引擎加载期合成）。
 pub fn entry_service_id(state: &AppState) -> String {
-    if let Ok(cfg) = crate::read_config_value(state) {
+    if let Ok(Some(cfg)) = crate::read_json_opt(&crate::config_path(state)) {
         if let Some(id) = cfg
             .get("services")
             .and_then(|v| v.as_array())

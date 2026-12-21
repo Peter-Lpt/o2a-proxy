@@ -38,17 +38,51 @@
           <span class="skel-bar wide"></span>
         </div>
 
+        <div class="stats-tools" ref="statsTools">
+          <div class="chart-ctl">
+            <SelectBox
+              class="sb-range"
+              :model-value="rangeSelectValue"
+              :options="rangeSelectOptions"
+              size="sm"
+              :title="'统计时间区间（' + rangeLabel + '）'"
+              @update:model-value="onRangeSelect"
+            />
+            <button class="cal-btn" :class="{ active: calOpen }" :title="calOpen ? '收起日历' : '自定义日期区间'" @click="toggleCalendar()">
+              {{ calOpen ? '收起' : '日历' }}<span class="cal-caret">{{ calOpen ? '▲' : '▼' }}</span>
+            </button>
+            <!-- 手选区间生效时给一个始终可见的撤回入口：日历收起后也能一键回到今日 -->
+            <button v-if="manualRange" class="cal-btn reset-btn" title="清除手选区间，回到今日" @click="resetRange()">重置</button>
+            <SelectBox v-model="modelFilter" :options="filterOptions" size="sm" :title="'按模型过滤整页统计（' + rangeLabel + '）'" />
+            <button class="icon-btn" :class="{ spinning: statsLoading }" title="刷新" @click="loadStats()"><Icon name="refresh" :size="11" /></button>
+          </div>
+        </div>
+        <div v-if="calOpen" class="stats-calendar">
+          <CalendarHeat
+            :service="statsService"
+            :show-cost="showCost"
+            :model="modelFilter"
+            :sel-start="customRange?.start"
+            :sel-end="customRange?.end"
+            @select="onCalSelect"
+            @quick="onCalQuick"
+            @reset="resetRange"
+          >
+            <template #aside="{ dim }">
+              <ModelShare :models="stats.byModel || []" :dim="dim" />
+            </template>
+          </CalendarHeat>
+        </div>
         <!-- KPI 板块：左边一颗 30px 大数（总消耗），右边三格用竖线分开（请求 / 命中率 / 费用）。
              旧版是三张并排卡片，各自还带标题和边框，一行里出现三次同样的框。 -->
         <section v-if="!statsLoading || stats.updatedAt" class="slab kpi-slab" style="--i: 0">
           <div class="slab-h">
-            <span class="t">{{ heroTitle }} · Token 总览</span>
+            <span class="t">{{ heroTitle }} · 用量总览</span>
             <span class="m">覆盖率 {{ fmtPct(hero.coverage) }}</span>
           </div>
           <div class="kpi">
             <div class="kpi-main">
-              <div class="eyebrow">总消耗</div>
-              <b class="big">{{ fmtNum(hero.total) }}<span>tok</span></b>
+              <b class="big">{{ fmtNum(hero.total) }}<span>Token</span></b>
             </div>
             <div class="kpi-side">
               <div class="kv">
@@ -71,13 +105,13 @@
               v-for="s in hero.segs"
               :key="s.cls"
               v-show="s.share > 0"
-              :class="s.cls.replace('seg-', '')"
+              :class="[s.cls.replace('seg-', ''), { muted: highlight && highlight !== s.cls }]"
               :style="{ width: s.sharePct }"
               :title="`${s.label} ${fmtNum(s.v)}（${s.sharePct}）`"
             ></i>
           </div>
           <div class="legend">
-            <div v-for="s in hero.segs" :key="s.cls" :title="s.note ? `${s.label} · ${s.note}` : s.label">
+            <div v-for="s in hero.segs" :key="s.cls" @mouseenter="highlight = s.cls" @mouseleave="highlight = ''" :title="s.note ? `${s.label} · ${s.note}` : s.label">
               <span class="k"><i :class="s.cls.replace('seg-', '')"></i>{{ s.label }}</span>
               <span class="v"><b>{{ fmtNum(s.v) }}</b><em>{{ s.sharePct }}</em></span>
             </div>
@@ -85,7 +119,7 @@
           <!-- 脚注：把原来独立的「性能条」压回这一行等宽小字里 -->
           <div class="cfoot">
             <span>
-              本小时 {{ fmtNum(totalOf(stats.current)) }}<b>·</b>本月 {{ fmtNum(totalOf(stats.month)) }}<b>·</b>覆盖率 {{ fmtPct(hero.coverage) }}
+              本小时 {{ fmtNum(totalOf(stats.current)) }}<b>·</b>本月 {{ fmtNum(totalOf(stats.month)) }}
             </span>
             <span class="r">
               {{ perf.duration ? fmtMs(perf.duration) : "—" }} 耗时<b>·</b>{{ perf.firstToken ? fmtMs(perf.firstToken) : "—" }} 首字<b>·</b>{{ perf.speed ? fmtSpeed(perf.speed) : "—" }}
@@ -94,54 +128,40 @@
         </section>
 
         <!--  订阅制服务的额度（pricing=none 时费用卡隐藏，这里展示额度） -->
-        <section v-if="quotaVisible && isAllScope(selected)" class="slab quota-slab" style="--i: 1">
+        <section v-if="quotaVisible" class="slab quota-slab" style="--i: 1">
           <div class="slab-h">
-            <span class="t">订阅额度</span>
+            <button type="button" class="t quota-toggle" :aria-expanded="quotaOpen" @click="toggleQuota">
+              订阅额度 <Icon name="chevron-down" :size="12" />
+            </button>
             <span class="m">
-              <button type="button" class="link-mono" :class="{ open: quotaOpen }" @click="quotaOpen = !quotaOpen">{{ quotaOpen ? "收起" : "展开" }}</button>
+              <span v-if="!quotaOpen">{{ quotaSummary }}</span>
               <button type="button" class="icon-btn" :class="{ spinning: quotaRefreshing }" :disabled="quotaRefreshing" title="刷新订阅额度" @click="refreshQuota">
                 <Icon name="refresh" :size="11" />
               </button>
             </span>
           </div>
           <template v-if="quotaOpen">
-            <div v-if="quotaSnapshots.length" class="quota-grid">
+            <div v-if="isAllScope(selected) && quotaSnapshots.length" class="quota-grid">
               <div v-for="snap in quotaSnapshots" :key="snap.account || snap.accountName" class="quota-grid-item">
                 <QuotaCard :snapshot="snap" :name="snap.accountName" />
               </div>
             </div>
+            <QuotaCard v-else-if="quotaSnapshot" :snapshot="quotaSnapshot" />
             <div v-else class="quota-empty">暂无额度数据</div>
           </template>
         </section>
-        <section v-else-if="quotaVisible" class="slab quota-slab" style="--i: 1">
-          <div class="slab-h">
-            <span class="t">订阅额度</span>
-            <span class="m">
-              <button type="button" class="link-mono" :class="{ open: quotaOpen }" @click="quotaOpen = !quotaOpen">{{ quotaOpen ? "收起" : "展开" }}</button>
-              <button type="button" class="icon-btn" :class="{ spinning: quotaRefreshing }" :disabled="quotaRefreshing" title="刷新订阅额度" @click="refreshQuota">
-                <Icon name="refresh" :size="11" />
-              </button>
-            </span>
-          </div>
-          <template v-if="quotaOpen">
-            <QuotaCard v-if="quotaSnapshot" :snapshot="quotaSnapshot" />
-            <div v-else class="quota-empty">订阅额度不可用</div>
-          </template>
-        </section>
-
         <!-- 当前区间为空但存在历史数据：提示条只是补充一句说明，
              不能顶掉下面的图表板块——时间区间、日历、模型过滤是唯一的历史入口，
              被顶掉时「查看历史」点了也没地方渲染日历。 -->
         <div v-if="showHistHint" class="hist-hint">
           <Icon name="sparkles" :size="12" />
           <span>今日暂无数据，但历史共有 <b>{{ fmtNum(stats.availableDays?.length) }}</b> 天记录<template v-if="stats.lastDataDate">（最近 {{ stats.lastDataDate }}）</template>。</span>
-          <button class="btn sm" @click="openHistory">{{ calOpen ? "收起" : "查看历史" }}</button>
+          <button class="btn sm" @click="toggleCalendar">{{ calOpen ? "收起" : "查看历史" }}</button>
         </div>
 
-        <!-- 图表板块：标题在左，时间区间 / 模型过滤 / 刷新收进右侧一行；
-             图例与指标切换仍由 TrendChart 自己管（它的 tc-head 已改成 .seg / .chip 语言）。 -->
-        <section v-if="!statsLoading || stats.updatedAt" ref="chartSlab" class="slab chart-slab" style="--i: 2">
-          <!-- 标题行只放标题与口径；控件另起一行，窄窗下也不会把标题挤成两行 -->
+        <!-- 图例与指标切换仍由 TrendChart 自己管（它的 tc-head 已改成 .seg / .chip 语言）。 -->
+        <section v-if="!statsLoading || stats.updatedAt" class="slab chart-slab" style="--i: 2">
+
           <div class="slab-h">
             <span class="t">
               Token 消耗与命中率
@@ -149,40 +169,6 @@
             </span>
             <span class="m">TOKEN · {{ kindLabel }}</span>
           </div>
-          <div class="chart-ctl">
-            <span class="range-lbl">时间</span>
-            <SelectBox
-              class="sb-range"
-              :model-value="rangeSelectValue"
-              :options="rangeSelectOptions"
-              size="sm"
-              :title="'统计时间区间（' + rangeLabel + '）'"
-              @update:model-value="onRangeSelect"
-            />
-            <button class="cal-btn" :class="{ active: calOpen }" :title="calOpen ? '收起日历' : '自定义日期区间'" @click="calOpen = !calOpen">
-              {{ calOpen ? '收起' : '日历' }}<span class="cal-caret">{{ calOpen ? '▲' : '▼' }}</span>
-            </button>
-            <!-- 手选区间生效时给一个始终可见的撤回入口：日历收起后也能一键回到今日 -->
-            <button v-if="manualRange" class="cal-btn reset-btn" title="清除手选区间，回到今日" @click="resetRange()">重置</button>
-            <span class="ctl-gap"></span>
-            <SelectBox v-model="modelFilter" :options="filterOptions" size="sm" :title="'按模型过滤整页统计（' + rangeLabel + '）'" />
-            <button class="icon-btn" :class="{ spinning: statsLoading }" title="刷新" @click="loadStats()"><Icon name="refresh" :size="11" /></button>
-          </div>
-          <CalendarHeat
-            v-if="calOpen"
-            :service="statsService"
-            :show-cost="showCost"
-            :model="modelFilter"
-            :sel-start="customRange?.start"
-            :sel-end="customRange?.end"
-            @select="onCalSelect"
-            @quick="onCalQuick"
-            @reset="resetRange"
-          >
-            <template #aside="{ dim }">
-              <ModelShare :models="stats.byModel || []" :dim="dim" />
-            </template>
-          </CalendarHeat>
           <TrendChart
             :labels="chartLabels"
             :input="chartInput"
@@ -193,7 +179,7 @@
             :theme="theme"
             :reset-key="chartResetKey"
             :pending="chartPending"
-            :height="188"
+            :height="chartHeight"
           />
           <div class="cfoot">
             <span>命中率 = 缓存读 /（缓存读 + 输入）<b>·</b>滚轮缩放 · 双击复位</span>
@@ -352,7 +338,7 @@
 <script setup lang="ts">
 //  统计页视图：从 PanelApp 零行为变更迁出。
 // 统计数据与轮询来自 stores/stats；服务运行态来自 stores/services。
-import { computed, nextTick, ref } from "vue";
+import { computed, onUnmounted, ref } from "vue";
 import { api, fmtCost, fmtNum, fmtPct } from "../api";
 import { hitTier, todayLiveRecords } from "../format";
 import { cfg, selected } from "../stores/config";
@@ -404,7 +390,23 @@ import QuotaCard from "../components/QuotaCard.vue";
 import SelectBox from "../components/SelectBox.vue";
 import ActivityBars from "../components/ActivityBars.vue";
 
-const quotaOpen = ref(true);
+const chartHeight = ref(188);
+function sizeChart() { chartHeight.value = Math.min(260, Math.max(125, Math.round(window.innerHeight * .25))); }
+sizeChart();
+window.addEventListener("resize", sizeChart);
+onUnmounted(() => window.removeEventListener("resize", sizeChart));
+const quotaOpen = ref(localStorage.getItem("o2a.quota.collapsed") !== "1");
+const quotaSummary = computed(() => {
+  const snapshots = quotaSnapshots.value;
+  const values = snapshots.flatMap(s => (s.windows || []).map((w: {pct:number|null}) => w.pct)).filter(Number.isFinite);
+  const summary = values.length ? "最高已用 " + Math.round(Math.max(...values)) + "%" : "查看详情";
+  return snapshots.some(s => s.stale) ? summary + " · 可能滞后" : summary;
+});
+function toggleQuota() {
+  quotaOpen.value = !quotaOpen.value;
+  localStorage.setItem("o2a.quota.collapsed", quotaOpen.value ? "0" : "1");
+}
+const highlight = ref("");
 const quotaRefreshing = ref(false);
 
 /** 统计读取失败时给一条自救路径：直接打开 config.json 改 cache_stats_enabled。 */
@@ -454,14 +456,12 @@ const showHistHint = computed(
   () => kpiMain.value.requests === 0 && !!stats.hasOlderData && !isHistoricalRange.value
 );
 
-// 「查看历史」：展开日历并把它滚进视野（面板本身是滚动容器，日历在图区下方）
-const chartSlab = ref<HTMLElement | null>(null);
-async function openHistory() {
+// 「查看历史」：展开日历并把它滚进视野
+function toggleCalendar() {
   calOpen.value = !calOpen.value;
-  if (!calOpen.value) return;
-  await nextTick();
-  chartSlab.value?.scrollIntoView({ behavior: "smooth", block: "start" });
+  if (calOpen.value) statsTools.value?.closest("main")?.scrollTo({top:0});
 }
+const statsTools = ref<HTMLElement | null>(null);
 // 顶部 hero 主值：默认今日锚点；历史/自定义区间改用所选区间汇总（rangeAgg）。
 // 请求/错误/命中率/费用进 hero 卡 chips 与大数，token 分解见下方 hero。
 const kpiMain = computed(() => {
@@ -783,23 +783,10 @@ const liveSum = computed(() => {
   font-size: var(--fs-fine); font-weight: 600;
 }
 .model-stats-card .sub .est { color: var(--txt-3); }
-.link-mono {
-  font-family: var(--font-mono); font-size: var(--fs-fine);
-  color: var(--txt-3); padding: 0; min-height: 18px;
-  transition: color var(--t-hover);
-}
-.link-mono:hover { color: var(--txt); }
-
-/* 图表控件行：左侧「时间 + 区间 + 日历」，右侧「模型 + 刷新」，一行放下 */
 .chart-ctl { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; margin-bottom: 2px; }
-.chart-ctl .range-lbl { flex: none; }
 .chart-ctl .sb { width: 84px; flex: none; }
 /* 区间框要放得下「11-09 ~ 11-11」这种自定义日期，模型框保持窄的 */
 .chart-ctl .sb.sb-range { width: 112px; }
-.chart-ctl .ctl-gap { flex: 1; }
-/* 日历收起时图表紧贴在控件行下面（只隔 2px），图例/切换那行看着像挂在选择框上；
-   展开时靠 .cal 的上内边距分隔，这里只补收起状态的留白 */
-.chart-ctl + .tc { margin-top: 12px; }
 .chart-ctl .icon-btn { width: 30px; height: 30px; min-width: 30px; flex: none; }
 
 /* 「重置」只在手选区间生效时出现：跟日历按钮同高同圆角，但更轻，
@@ -825,5 +812,47 @@ const liveSum = computed(() => {
 }
 @media (max-height: 660px) {
   .quota-grid { gap: 7px; }
+}
+
+.stats-tools, .stats-calendar, .quota-slab { grid-column:1/-1; }
+.stats-tools { position:sticky; top:-12px; z-index:5; background:var(--ink-0); padding:12px 0 6px; margin:-12px 0 0; }
+.stats-tools .sb:not(.sb-range) { flex:1; min-width:0; }
+.stats-tools .chart-ctl { max-width:625px; margin:0; }
+.stats-calendar, .quota-grid { animation:panel-in .2s ease-out; }
+.kpi-slab { padding:10px 0 12px; }
+.kpi-slab .big { font-family:var(--font-ui); font-size:clamp(27px,4.6vh,40px); letter-spacing:-1.3px; }
+.kpi-main .big span { color:var(--txt-2); }
+.kpi-side .kv { display:flex; flex-direction:column-reverse; gap:2px; }
+.kpi-side b { font:650 clamp(13px,2vh,18px)/1.3 var(--font-ui); font-variant-numeric:tabular-nums; }
+.kpi-side .kv span { color:var(--txt-2); font-size:var(--fs-label); }
+.kpi-slab .meter { height:8px; border-radius:5px; margin:14px 0 8px; }
+.meter i { transition:width .32s var(--ease-sw),opacity .18s; }
+.meter i.muted { opacity:.2; }
+.legend > div { border-radius:5px; padding:3px 0; transition:background .15s; }
+.legend > div:hover { background:var(--hover-strong); }
+.legend .v b { font-family:var(--font-ui); font-size:var(--fs-body); }
+.cfoot { display:flex; flex-wrap:wrap; gap:3px 6px; margin-top:6px; line-height:1.55; }
+.kpi-slab .cfoot span { white-space:normal; }
+.slab-h .t { font-size:var(--fs-title); }
+.quota-slab { padding:5px 0; border:0; }
+.quota-slab .slab-h { align-items:center; margin-bottom:3px; }
+.quota-toggle { display:flex; align-items:center; gap:6px; }
+.quota-toggle:hover { color:var(--acc); }
+.quota-toggle svg { transition:transform .18s; }
+.quota-toggle[aria-expanded=true] svg { transform:rotate(180deg); }
+.quota-slab :deep(.quota-card) { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(180px,100%),1fr)); gap:7px 14px; }
+.quota-slab :deep(.quota-head), .quota-slab :deep(.quota-plan) { grid-column:1/-1; flex-wrap:wrap; overflow-wrap:anywhere; }
+.quota-slab :deep(.quota-row) { flex-wrap:wrap; gap:2px 4px; }
+.quota-slab :deep(.quota-val) { font-family:var(--font-ui); overflow-wrap:anywhere; }
+.quota-slab :deep(.quota-sub) { font-family:var(--font-ui); }
+.quota-slab :deep(.quota-window) { min-width:0; }
+.chart-slab { margin:10px 0; padding:11px; border-radius:12px; border:1px solid var(--line); background:linear-gradient(165deg,color-mix(in srgb,var(--acc) 9%,transparent),var(--ink-1)); }
+.chart-slab .slab-h { margin-bottom:10px; }
+.chart-slab .cfoot { white-space:normal; }
+@media(max-height:640px) {
+  .kpi-slab { padding:5px 0; }
+  .kpi-slab .meter { margin:7px 0 4px; }
+  .quota-slab { padding:6px 0; }
+  .chart-slab { margin:5px 0; }
 }
 </style>

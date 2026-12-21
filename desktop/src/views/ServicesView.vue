@@ -25,10 +25,11 @@
       </span>
     </div>
 
-    <form @submit.prevent="$emit('save')">
+    <form class="settings" @submit.prevent="$emit('save')">
+      <SectionNav :labels="selected === ALL ? ['全局','重试','代理','位置','概览'] : ['协议','模型','监听与凭证']" />
       <!-- ============ 全部视图：全局设置 ============ -->
       <template v-if="selected === ALL">
-        <section class="sec">
+        <section class="sec" tabindex="-1">
           <div class="sec-h"><span class="t">全局配置</span><span class="m">GLOBAL</span></div>
           <label>认证令牌 auth_token
             <input v-model="cfg.auth_token" type="text" placeholder="留空 = 不校验（本机任意进程可用）" :disabled="anyRunning" />
@@ -48,7 +49,7 @@
           <div class="model-hint">留空使用默认目录：{{ status.statsDir || "…" }}；保留天数填 <b>0</b> = 保留全部（不清理）。聚合的启用与配置在顶部「聚合」标签的配置页。</div>
         </section>
 
-        <section class="sec">
+        <section class="sec" tabindex="-1">
           <div class="sec-h"><span class="t">上游自动重试</span><span class="m">RETRY</span></div>
           <label class="inline">
             <input v-model="retryCfg.enabled" type="checkbox" class="cbx tgl" :disabled="anyRunning" />
@@ -62,7 +63,7 @@
           <div class="model-hint">关闭 = 透传（下游自带退避）；缺省 5 次 / 1s 起 / 30s 封顶。改动需重启生效。</div>
         </section>
 
-        <section class="sec">
+        <section class="sec" tabindex="-1">
           <div class="sec-h"><span class="t">出网代理</span><span class="m">PROXY</span></div>
           <label class="inline">
             <input v-model="proxyCfg.enabled" type="checkbox" class="cbx tgl" :disabled="anyRunning" />
@@ -81,7 +82,7 @@
           </div>
         </section>
 
-        <section class="sec">
+        <section class="sec" tabindex="-1">
           <div class="sec-h"><span class="t">统一位置</span><span class="m">FILES</span></div>
           <label>位置目录
             <div class="field-row">
@@ -105,7 +106,7 @@
           </div>
         </section>
 
-        <section class="sec">
+        <section class="sec" tabindex="-1">
           <div class="sec-h"><span class="t">概览</span><span class="m">SUMMARY</span></div>
           <div class="ov-rows">
             <div class="ov-row"><span class="ov-k">服务</span><b>{{ serviceList.length }}</b><span class="ov-sub">{{ runningCount }} 运行中 · {{ stoppedCount }} 已停止</span></div>
@@ -131,7 +132,7 @@
           </div>
         </div>
 
-        <section v-if="activeSvc" class="sec">
+        <section v-if="activeSvc" class="sec" tabindex="-1">
           <div class="sec-h"><span class="t">归属与协议</span><span class="m">LISTEN / UPSTREAM</span></div>
           <div v-if="activeSvcAccount" class="acc-mini">
             <div class="acc-mini-head">
@@ -192,7 +193,7 @@
           <div class="proto-row"><span class="proto-lbl">实际入口</span><span class="proto-val">{{ entryProto }}</span></div>
         </section>
 
-        <section v-if="activeSvc" class="sec">
+        <section v-if="activeSvc" class="sec" tabindex="-1">
           <div class="sec-h"><span class="t">模型</span><span class="m">MODEL</span></div>
           <label>主模型 model
             <div class="field-row">
@@ -219,7 +220,7 @@
           <div class="model-hint" :class="{ err: modelHint.err }">{{ modelHint.text }}</div>
         </section>
 
-        <section v-if="activeSvc" class="sec">
+        <section v-if="activeSvc" class="sec" tabindex="-1">
           <div class="sec-h"><span class="t">监听与凭证</span><span class="m">LISTEN</span></div>
           <div class="grid2">
             <label>监听端口 listen_address <input v-model="activeSvc.listen_address" type="number" min="1" max="65535" :disabled="activeSvcRunning" /></label>
@@ -333,6 +334,7 @@ import {
   thinkingOptions,
 } from "../stores/services";
 import { modelHint, modelRefreshing } from "../composables/useModels";
+import SectionNav from "../components/SectionNav.vue";
 import Icon from "../components/Icon.vue";
 import MultiSelect from "../components/MultiSelect.vue";
 import SelectBox from "../components/SelectBox.vue";

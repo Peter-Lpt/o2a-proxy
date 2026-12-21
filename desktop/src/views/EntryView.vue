@@ -11,10 +11,11 @@
       </div>
     </div>
 
-    <form @submit.prevent="$emit('save')">
+    <form class="settings" @submit.prevent="$emit('save')">
+      <SectionNav :labels="['状态','入口','接入','账号','白名单','重名']" />
       <!-- 状态在前、开关在后：先回答「现在是什么样」，再让人改。
            以前五个 section 平铺，运行态只藏在标签的 title 里，进来第一眼看不到入口在不在跑。 -->
-      <section class="sec">
+      <section class="sec" tabindex="-1">
         <div class="sec-h">
           <span class="t">聚合状态</span>
           <span class="m">{{ entryRunning ? "RUNNING" : entryCfg.enabled ? "STOPPED" : "DISABLED" }}</span>
@@ -96,7 +97,7 @@
         </div>
       </section>
 
-      <section class="sec">
+      <section class="sec" tabindex="-1">
         <div class="sec-h"><span class="t">入口设置</span><span class="m">ENTRY</span></div>
         <div class="model-hint">聚合单位是<b>账号</b>：一个端口、一份凭证，按模型名把请求分给各账号下的服务。</div>
         <div v-if="entryExplicitService" class="model-hint">
@@ -121,7 +122,7 @@
       </section>
 
       <!-- 接入方式：三类客户端各自的标准路径；上游协议按账号自动适配 -->
-      <section class="sec">
+      <section class="sec" tabindex="-1">
         <div class="sec-h">
           <span class="t">接入方式</span>
           <span class="m">同一端口 · 协议自动适配</span>
@@ -152,7 +153,7 @@
         </div>
       </section>
 
-      <section class="sec">
+      <section class="sec" tabindex="-1">
         <div class="sec-h">
           <span class="t">聚合账号</span>
           <!-- 行是按「全部已配置账号」列的（勾选就是在选参与谁），所以这里分开写：参与数 / 总数 -->
@@ -207,7 +208,7 @@
       </section>
 
       <!-- 模型白名单与主模型（语义对齐单层服务的 models / model / override_model） -->
-      <section class="sec">
+      <section class="sec" tabindex="-1">
         <div class="sec-h">
           <span class="t">模型白名单</span>
           <span class="m">{{ entryWhitelist.length ? `已限制：对外 ${entryRouteCount} 个名` : "未启用 · 全部名可见" }}</span>
@@ -268,7 +269,7 @@
         </div>
       </section>
 
-      <section class="sec">
+      <section class="sec" tabindex="-1">
         <div class="sec-h">
           <span class="t">重名检测</span>
           <span class="m">{{ entryDupSummary.total }} 处 · 已指定 {{ entryDupSummary.fixed }} · 待处理 {{ entryDupSummary.pending }}</span>
@@ -436,6 +437,7 @@ import { errText, showToast, toastError } from "../stores/ui";
 import { fmtPct } from "../format";
 import MultiSelect from "../components/MultiSelect.vue";
 import SelectBox from "../components/SelectBox.vue";
+import SectionNav from "../components/SectionNav.vue";
 import Icon from "../components/Icon.vue";
 import { fmtModelTime, modelRefreshing } from "../composables/useModels";
 
@@ -762,6 +764,7 @@ const fmtN = (v: any) => Number(v || 0).toLocaleString();
 .estate {
   display: grid;
   grid-template-columns: repeat(6, 1fr);
+  background:linear-gradient(145deg,var(--acc-2),var(--ink-1));
   border: 1px solid var(--line);
   border-radius: var(--r-sm);
   overflow: hidden;
@@ -777,8 +780,9 @@ const fmtN = (v: any) => Number(v || 0).toLocaleString();
   gap: 3px;
   padding: 7px 9px;
   box-shadow: inset -1px -1px 0 var(--line);
-  background: var(--ink-1);
+  transition:background .18s;
 }
+.ecell:hover { background:var(--hover-strong); }
 .ek {
   font-family: var(--font-mono);
   font-size: var(--fs-fine);
@@ -846,6 +850,14 @@ const fmtN = (v: any) => Number(v || 0).toLocaleString();
   white-space: nowrap;
 }
 /* 同一个提示条里两档退化配色分开：失败红、用缓存琥珀（提示条整体按最严重的那档着色） */
+.estate + .model-hint {
+  font: 500 var(--fs-label)/1.65 var(--font-ui);
+  margin-top: 7px;
+  overflow-wrap: anywhere;
+}
+[data-theme="light"] .estate + .model-hint.err {
+  color: color-mix(in srgb, var(--err) 82%, var(--txt));
+}
 .model-hint .cached { color: var(--warn); }
 /* 拉取失败比「用缓存顶着」更严重：同一徽标用红/琥珀区分两档退化 */
 .acct-warn.err {

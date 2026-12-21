@@ -9,6 +9,7 @@ import {
   isNonTokenPricing,
   isQuotaSourceDeclared,
   quotaAccountIds,
+  statsQuotaAccountIds,
 } from "./quotaScope.ts";
 
 let failed = 0;
@@ -59,8 +60,8 @@ const services = [
   { account: "acc-sub", comment: "pay-on-same-account" },
 ];
 
-// 全部视图（participants === null）：参与账号退化为全部账号
-eq(quotaAccountIds(accounts, services, null), ["acc-sub", "acc-direct", "acc-free"], "全部视图：取订阅/免费/账号直达，跳过纯按量");
+// 不限运行范围的额度资格判定
+eq(quotaAccountIds(accounts, services, null), ["acc-sub", "acc-direct", "acc-free"], "不限范围：取订阅/免费/账号直达，跳过纯按量");
 // 纯按量账号：既不声明 quota_source / pricing，也没有不计费服务 → 一个请求都不发
 // （聚合视图传进来的 services 已由 scopedServices 收窄到参与账号）
 const payOnly = [{ account: "acc-pay", comment: "pay-svc", pricing: { mode: "token" } }];
@@ -95,6 +96,19 @@ eq(
   ["acc-sub", "acc-direct"],
   "参与账号 ∪ 服务账号保序去重"
 );
+
+// 统计页：仅聚合运行，oc-go 未参与，已停止的 oc 不能把它带回来。
+const oc = { id: "oc-id", name: "oc-go", quota_source: "opencode-go" };
+const pool = [accounts[1], oc, accounts[2]];
+const independent = [{ id: "oc", account: "oc-go", pricing: "none" }];
+eq(statsQuotaAccountIds(pool, independent, [accounts[1]], { oc: false }), [], "停止且未参与的 oc 不展示");
+eq(statsQuotaAccountIds(pool, independent, [accounts[1]], { oc: true }), ["oc-id"], "独立服务启动后展示");
+eq(statsQuotaAccountIds(pool, independent, [accounts[1]]), [], "仅聚合不混入独立账号");
+eq(statsQuotaAccountIds(pool, independent, [oc], { oc: true }), ["oc-id"], "聚合与独立共用账号去重");
+eq(statsQuotaAccountIds(pool, independent, pool, {}), ["oc-id", "acc-direct"], "聚合全选含无服务直达账号");
+eq(statsQuotaAccountIds(pool, independent, [], {}), [], "没有运行中的入口不查额度");
+eq(statsQuotaAccountIds(pool, [{ id: "oc", account: "oc-go" }], [], { oc: true }), ["oc-id"], "运行服务继承账号额度声明");
+eq(statsQuotaAccountIds(accounts, services, [accounts[0]]), ["acc-sub"], "参与账号保留服务级订阅声明");
 
 if (failed) {
   console.error(`quotaScope: ${failed} 例失败`);

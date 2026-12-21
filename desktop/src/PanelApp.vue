@@ -66,7 +66,7 @@
       </div>
     </header>
 
-    <div class="svc-bar">
+    <div v-show="page !== 'agents' && page !== 'accounts'" class="svc-bar">
       <div class="svc-tabs-zone">
         <Transition name="swapfade">
           <div v-if="!useListView" class="svc-tabs" ref="svcTabs" @mousedown="onTabsDown" @wheel.prevent="onTabsWheel" @scroll="onTabsScroll">
@@ -116,7 +116,7 @@
 
     <!--  服务列表视图：服务 >6 自动启用，或手动切换；拖动行 ⠿ 调整顺序（松手自动保存） -->
     <Transition name="slvroll">
-      <div v-if="useListView" class="slv-roll">
+      <div v-if="useListView && page !== 'agents' && page !== 'accounts'" class="slv-roll">
         <div class="slv-roll-clip">
           <div class="card slv-card">
             <ServiceListView ref="listViewRef" :services="listRows" @open="openServiceFromList" @toggle="toggleSvc"
@@ -137,9 +137,11 @@
         <span v-if="dirty" class="tab-dirty" role="status" :title="dirtyCount + ' 处改动未保存'"></span>
       </button>
       <button class="tab" :class="{ active: page === 'accounts' }" @click="goPage('accounts')">账号</button>
+      <button class="tab" :class="{ active: page === 'agents' }" @click="goPage('agents')">Agent</button>
     </nav>
 
-    <main>
+    <main ref="panelMain">
+      <AgentsView v-if="page === 'agents'" />
       <!-- 统计（拆分为 views/StatsView.vue） -->
       <section v-show="page === 'stats'" class="panel stats-panel" :class="{ active: page === 'stats' }">
         <StatsView :theme="theme" @add-service="addService" @go-accounts="goAccounts" />
@@ -219,6 +221,7 @@ import HelpDialog from "./components/HelpDialog.vue";
 import LogView from "./components/LogView.vue";
 import Icon from "./components/Icon.vue";
 import ServiceListView, { type ServiceRow } from "./components/ServiceListView.vue";
+import AgentsView from "./views/AgentsView.vue";
 import AccountsView from "./views/AccountsView.vue";
 import ServicesView from "./views/ServicesView.vue";
 import { applyTheme, getTheme, toggleTheme, watchSystemTheme, type Theme } from "./theme";
@@ -232,6 +235,7 @@ import {
   setModelHint,
 } from "./composables/useModels";
 import {
+  invalidateQuota,
   loadLive,
   loadStats,
   modelFilter,
@@ -306,6 +310,7 @@ import {
   toastError,
 } from "./stores/ui";
 
+const panelMain = ref<HTMLElement | null>(null);
 const svcTabs = ref<HTMLElement | null>(null);
 let tabsDrag: { startX: number; startScroll: number; moved: boolean } | null = null;
 
@@ -373,7 +378,7 @@ function setSaveErrors(errs: string[]) {
 /** 保存 / 重启的进行中标记：两个按钮各自防重入，且互不锁死。 */
 const saving = ref(false);
 const restarting = ref(false);
-const PAGE_LABEL: Record<string, string> = { stats: "统计", config: "配置", accounts: "账号" };
+const PAGE_LABEL: Record<string, string> = { stats: "统计", config: "配置", accounts: "账号", agents: "Agent" };
 const theme = ref<Theme>(getTheme());
 const tabEdgeL = ref(false);
 const tabEdgeR = ref(false);
@@ -621,7 +626,7 @@ function selectAll() {
   selectedSvc.value = null;
   selected.value = ALL;
 }
-function goPage(p: "stats" | "config" | "accounts") {
+function goPage(p: "stats" | "config" | "accounts" | "agents") {
   if (p === page.value) return;
   if (dirty.value) {
     askUnsaved(
@@ -1003,6 +1008,7 @@ async function loadConfig() {
     const prevName = prev?.comment || (prevEntry || selected.value === ALL ? null : selected.value);
     const prevPort = prev?.listen_address;
     const c = await api.getConfig();
+    invalidateQuota();
     Object.keys(cfg).forEach((k) => delete (cfg as any)[k]);
     Object.assign(cfg, c || {});
     migrateAccounts(cfg);
@@ -1647,7 +1653,7 @@ async function saveConfigInner(): Promise<boolean> {
           .filter(Boolean)
           .join("、")}」是 Responses 原生透传，仅 Codex 这类 Responses 客户端可接入（Chat / Anthropic 客户端会 400）`
       : "";
-    if (anyRunning.value) {
+    if (anyRunning.value || entryRunning.value) {
       let reloadFailed = false;
       try {
         const res: any = await api.reloadEngine();
@@ -1711,10 +1717,15 @@ watch(selected, (v) => {
 });
 
 // 模型过滤切换：整页统计（KPI / 性能条 / 图表 / 按模型 / 按服务）按所选模型
-// 重新拉取（后端记录层过滤）；实时调用由 livePool 在前端同步过滤。
+// 重新拉取（后端记录层过滤）；实时调用也由后端在截断前过滤。
 watch(modelFilter, () => {
   loadStats();
+  loadLive();
 });
+
+watch([page, selected], () => {
+  if (panelMain.value) panelMain.value.scrollTop = 0;
+}, { flush: "post" });
 
 watch(page, (p) => {
   if (p === "config") fetchModels();
@@ -1753,7 +1764,8 @@ function heartbeatTick() {
   if (now - lastStats >= statsInterval()) {
     lastStats = now;
     const before = stats.today;
-    loadStats().then(() => {
+    loadStats().then((updated) => {
+      if (!updated) return;
       // 无变化 → 计数+1（触发降频）；有变化 → 复位
       if (JSON.stringify(stats.today) === JSON.stringify(before)) statsIdleCount = Math.min(statsIdleCount + 1, 5);
       else statsIdleCount = 0;
