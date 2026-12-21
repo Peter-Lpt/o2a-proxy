@@ -21,9 +21,23 @@ pub fn evaluate(
     requests: i64,
     ctx: Option<&Value>,
 ) -> f64 {
-    let Some((comps_raw, modifiers)) = entry_to_v2(entry) else {
-        return 0.0;
-    };
+    evaluate_opt(entry, input, read, write, output, requests, ctx).unwrap_or(0.0)
+}
+
+fn evaluate_opt(
+    entry: &Value,
+    input: i64,
+    read: i64,
+    write: i64,
+    output: i64,
+    requests: i64,
+    ctx: Option<&Value>,
+) -> Option<f64> {
+    let (comps_raw, modifiers) = entry_to_v2(entry)?;
+    let fields = ["input", "output", "cache_read", "cache_write", "request"];
+    if !fields.iter().any(|k| comps_raw[*k].is_number()) {
+        return None;
+    }
     let get = |k: &str| -> f64 { comps_raw.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0) };
     let mut input_p = get("input");
     let mut output_p = get("output");
@@ -229,11 +243,13 @@ pub fn evaluate(
             _ => {}
         }
     }
-    input as f64 * input_p / 1_000_000.0
-        + output as f64 * output_p / 1_000_000.0
-        + read as f64 * cache_read_p / 1_000_000.0
-        + write as f64 * cache_write_p / 1_000_000.0
-        + requests as f64 * request_p
+    Some(
+        input as f64 * input_p / 1_000_000.0
+            + output as f64 * output_p / 1_000_000.0
+            + read as f64 * cache_read_p / 1_000_000.0
+            + write as f64 * cache_write_p / 1_000_000.0
+            + requests as f64 * request_p,
+    )
 }
 
 /// 解析本地时间戳 "YYYY-MM-DDTHH:MM:SS" → (星期名, "HH:MM")。
@@ -294,6 +310,18 @@ pub fn resolve_cost(
     service_id: &str,
     ctx: Option<&Value>,
 ) -> f64 {
+    resolve_cost_opt(pricing, model, usage, account_keys, service_id, ctx).unwrap_or(0.0)
+}
+
+/// 未命中或条目没有价格时返回 None，保留有效的零费用。
+pub fn resolve_cost_opt(
+    pricing: &Value,
+    model: &str,
+    usage: TokenUsage,
+    account_keys: &[String],
+    service_id: &str,
+    ctx: Option<&Value>,
+) -> Option<f64> {
     let TokenUsage {
         input,
         cache_read: read,
@@ -304,7 +332,7 @@ pub fn resolve_cost(
         .and_then(|c| c.get("timestamp"))
         .and_then(|v| v.as_str());
     if let Some(entry) = resolve_entry_at(pricing, model, account_keys, service_id, ts) {
-        return evaluate(entry, input, read, write, output, 0, ctx);
+        return evaluate_opt(entry, input, read, write, output, 0, ctx);
     }
     // v3 有 rules 但未命中：回退 v1/v2 当前价兜底
     if let Some(obj) = pricing.as_object() {
@@ -315,9 +343,9 @@ pub fn resolve_cost(
             .unwrap_or(false)
         {
             if let Some(entry) = resolve_v1_v2(obj, model, account_keys, service_id) {
-                return evaluate(entry, input, read, write, output, 0, ctx);
+                return evaluate_opt(entry, input, read, write, output, 0, ctx);
             }
         }
     }
-    0.0
+    None
 }

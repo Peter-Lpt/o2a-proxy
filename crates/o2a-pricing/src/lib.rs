@@ -21,7 +21,7 @@ pub mod resolve;
 pub mod schema;
 
 pub use entry::{entry_to_v2, parse_range};
-pub use evaluate::{evaluate, resolve_cost, TokenUsage};
+pub use evaluate::{evaluate, resolve_cost, resolve_cost_opt, TokenUsage};
 pub use fingerprint::pricing_fingerprint;
 pub use plans::{get_plan, load_plans, plan_windows_to_snapshot, plans_fingerprint};
 pub use resolve::{resolve_entry, resolve_entry_at};

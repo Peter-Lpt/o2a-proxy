@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use o2a_pricing::{resolve_cost, TokenUsage};
+use o2a_pricing::{resolve_cost_opt, TokenUsage};
 use serde_json::{json, Map, Value};
 
 /// 重算一条记录费用所需的差异项（两侧只有这几项不同）。
@@ -32,8 +32,13 @@ pub struct ReplayCtx<'a> {
 ///
 /// 三种 0 元情形都在这里收口：`no_cost`、价目表为空、价目表未命中该模型。
 pub fn replay_cost(rec: &Value, ctx: &ReplayCtx<'_>) -> f64 {
+    replay_cost_opt(rec, ctx).unwrap_or(0.0)
+}
+
+/// 已知不计费和免费额度均为 Some(0)，缺少价格才返回 None。
+pub fn replay_cost_opt(rec: &Value, ctx: &ReplayCtx<'_>) -> Option<f64> {
     if ctx.no_cost {
-        return 0.0;
+        return Some(0.0);
     }
     if ctx
         .pricing
@@ -41,7 +46,7 @@ pub fn replay_cost(rec: &Value, ctx: &ReplayCtx<'_>) -> f64 {
         .map(|o| o.is_empty())
         .unwrap_or(true)
     {
-        return 0.0;
+        return None;
     }
     // 计价用**上游名**：记录层为此单独存了 `upstream_model`（对外别名与上游名可能不同）
     let model = rec
@@ -104,7 +109,7 @@ pub fn replay_cost(rec: &Value, ctx: &ReplayCtx<'_>) -> f64 {
         "cumulative".into(),
         json!({ "tokens": ctx.cumulative_tokens }),
     );
-    resolve_cost(
+    resolve_cost_opt(
         ctx.pricing,
         model,
         TokenUsage {

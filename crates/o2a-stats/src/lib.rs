@@ -12,11 +12,11 @@ pub mod stats;
 
 pub use aggregate::{get_daily, get_live, get_stats, MonthCum, StatsQuery};
 pub use pyround::{py_round, thousands};
-pub use speed::{output_tokens_per_sec, speed_seconds, MIN_GEN_WINDOW_MS};
 pub use query::{get_account_summary, ServiceSummaryRef, StatsEnv};
 pub use registry::{is_cache_stats_enabled, StatsRegistry};
 pub use replay::{
     month_seed_before, month_tokens_by_account, record_account, record_tokens, replay_cost,
-    ReplayCtx,
+    replay_cost_opt, ReplayCtx,
 };
+pub use speed::{output_tokens_per_sec, speed_seconds, MIN_GEN_WINDOW_MS};
 pub use stats::{CacheStats, CacheStatsConfig, ConsistencyReport, Usage};
