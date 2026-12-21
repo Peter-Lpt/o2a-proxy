@@ -730,3 +730,36 @@ fn token_from_file_three_shapes() {
         let _ = expect_access;
     }
 }
+
+#[tokio::test]
+async fn snapshot_cache_tracks_credentials_and_endpoints() {
+    let tmp = tempfile::tempdir().unwrap();
+    let registry = Registry::standard();
+    let cache = TTLCache::new(60);
+    let mut c = ctx(
+        tmp.path(),
+        make_account("local", None),
+        fixed_now(2026, 1, 10, 12, 0, 0),
+    );
+    let original = get_snapshot_async(&registry, &c.account, &c, Some(&cache), true)
+        .await
+        .unwrap();
+    // 本地快照的时间来自注入时钟，同配置命中时保留旧时间。
+    c = ctx(tmp.path(), c.account, fixed_now(2026, 1, 11, 12, 0, 0));
+    assert_eq!(
+        get_snapshot_async(&registry, &c.account, &c, Some(&cache), true).await,
+        Some(original.clone())
+    );
+    for field in ["key", "url"] {
+        let mut changed = ctx(tmp.path(), c.account.clone(), fixed_now(2026, 1, 11, 12, 0, 0));
+        if field == "key" {
+            changed.account.api_key = "updated".into();
+        } else {
+            changed.account.openai_url = "https://two.invalid".into();
+        }
+        let fresh = get_snapshot_async(&registry, &changed.account, &changed, Some(&cache), true)
+            .await
+            .unwrap();
+        assert_ne!(fresh, original);
+    }
+}

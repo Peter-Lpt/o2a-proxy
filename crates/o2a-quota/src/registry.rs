@@ -141,6 +141,24 @@ pub fn resolve_adapter_name(registry: &Registry, account: &Account) -> String {
     "local".into()
 }
 
+// 同一账号可以更换凭证、端点或额度来源。缓存键只保留摘要。
+fn snapshot_key(account: &Account, ctx: &QuotaContext) -> String {
+    use sha2::{Digest, Sha256};
+    let fields = (
+        &account.id,
+        &account.name,
+        &account.api_key,
+        &account.openai_url,
+        &account.anthropic_url,
+        &account.api,
+        &account.quota_source,
+        &account.quota,
+        &ctx.stats_dir,
+    );
+    let bytes = serde_json::to_vec(&fields).expect("quota fields are JSON values");
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 /// 取额度快照：优先缓存 → 注册表适配器（1.5s 超时）→ 失败降级 local（标 stale）→
 /// local 也失败 → 最小空窗口快照（标 stale）。适配器异常/超时绝不外泄。
 ///
@@ -152,7 +170,7 @@ pub async fn get_snapshot_async(
     ttl_cache: Option<&TTLCache>,
     degrade: bool,
 ) -> Option<Value> {
-    let key = account.id.clone();
+    let key = snapshot_key(account, ctx);
     if let Some(cache) = ttl_cache {
         if let Some(cached) = cache.get(&key) {
             return Some(cached);
@@ -168,14 +186,14 @@ pub async fn get_snapshot_async(
             snapshot = Some(s);
         }
     }
-    finalize(registry, snapshot, account, ctx, &name, ttl_cache, degrade).await
+    finalize(registry, snapshot, &key, ctx, &name, ttl_cache, degrade).await
 }
 
 /// 降级 + 缓存写回。
 async fn finalize(
     registry: &Registry,
     snapshot: Option<Value>,
-    account: &Account,
+    key: &str,
     ctx: &QuotaContext,
     name: &str,
     ttl_cache: Option<&TTLCache>,
@@ -207,7 +225,7 @@ async fn finalize(
         ));
     }
     if let (Some(s), Some(cache)) = (&snapshot, ttl_cache) {
-        cache.set(&account.id.clone(), s.clone());
+        cache.set(key, s.clone());
     }
     snapshot
 }
