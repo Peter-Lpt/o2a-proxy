@@ -1886,7 +1886,7 @@ dependencies = [
 
 [[package]]
 name = "o2a-config"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "rand",
  "serde_json",
@@ -1895,7 +1895,7 @@ dependencies = [
 
 [[package]]
 name = "o2a-desktop"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "log",
@@ -1912,7 +1912,7 @@ dependencies = [
 
 [[package]]
 name = "o2a-pricing"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "serde_json",
@@ -1921,7 +1921,7 @@ dependencies = [
 
 [[package]]
 name = "o2a-stats"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "o2a-config",

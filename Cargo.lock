@@ -798,7 +798,7 @@ dependencies = [
 
 [[package]]
 name = "o2a-config"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "rand 0.8.8",
  "serde_json",
@@ -808,7 +808,7 @@ dependencies = [
 
 [[package]]
 name = "o2a-convert"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "o2a-config",
  "rand 0.8.8",
@@ -818,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "o2a-engine"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -845,7 +845,7 @@ dependencies = [
 
 [[package]]
 name = "o2a-pricing"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "serde_json",
@@ -854,7 +854,7 @@ dependencies = [
 
 [[package]]
 name = "o2a-quota"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -871,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "o2a-retry"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "chrono",
@@ -884,7 +884,7 @@ dependencies = [
 
 [[package]]
 name = "o2a-stats"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "filetime",

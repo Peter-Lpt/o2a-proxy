@@ -179,7 +179,7 @@
     </main>
 
     <footer class="foot">
-      <span>o2a-proxy · v0.4.0</span>
+      <span>o2a-proxy · v0.5.0</span>
       <button class="link-btn" @click="quitApp">退出应用</button>
     </footer>
     <div
