@@ -49,7 +49,10 @@ async fn spawn_mock(models: &[&str]) -> MockUpstream {
             |State((hits, models)): State<MockState>,
              method: axum::http::Method,
              uri: axum::http::Uri,
+             headers: axum::http::HeaderMap,
              body: Bytes| async move {
+                assert!(!headers.contains_key("x-o2a-agent"));
+                assert!(!uri.path().contains("__o2a"));
                 if method == axum::http::Method::GET {
                     let data: Vec<Value> = models
                         .iter()
@@ -82,6 +85,12 @@ async fn spawn_mock(models: &[&str]) -> MockUpstream {
                     };
                     let mut body = chunk("ok", json!(null));
                     body.push_str(&chunk("", json!("stop")));
+                    if payload.pointer("/stream_options/include_usage") == Some(&Value::Bool(true))
+                    {
+                        body.push_str(
+                            "data: {\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":3}}\n\n",
+                        );
+                    }
                     body.push_str("data: [DONE]\n\n");
                     return axum::response::Response::builder()
                         .status(StatusCode::OK)
@@ -2160,4 +2169,131 @@ fn reload_during_streaming_request_does_not_cut_the_stream() {
         "重载期间的流必须正常收尾: {text}"
     );
     assert!(text.contains("\"ok\""), "应收到上游内容: {text}");
+}
+
+/// 三个真实监听器写同一份 JSONL。相同模型、相同 Token、重复 request_id 都不能合并独立请求。
+#[test]
+fn agent_attribution_shared_ports_and_entry() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mock = rt.block_on(spawn_mock(&["m1"]));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let entry_port = free_port();
+    let p1 = free_port();
+    let p2 = free_port();
+    write_config(
+        dir,
+        entry_port,
+        vec![
+            account_of("acc-1", "a1", &mock.base),
+            account_of("acc-2", "a2", &mock.base),
+        ],
+        vec![service("svc-1", p1, &["m1"]), service("svc-2", p2, &["m1"])],
+        json!({"accounts":[],"models":["a1/m1","a2/m1"]}),
+    );
+    let entry = spawn_engine(dir, entry_port);
+    let first = spawn_engine_service(dir, p1, "svc-1");
+    let second = spawn_engine_service(dir, p2, "svc-2");
+    let path = "/__o2a/team_a/v1/chat/completions";
+    assert_eq!(
+        http_post(&rt, &format!("{}{path}", entry.base()), "bad", &json!({})).0,
+        401
+    );
+    assert_eq!(
+        http_post(
+            &rt,
+            &format!("{}/__o2a/a.b/v1/chat/completions", first.base()),
+            &first.token,
+            &json!({})
+        )
+        .0,
+        400
+    );
+    let v1 = "/v1/chat/completions";
+    let cases = [
+        (&first, path, None, "m1", false),
+        (&second, v1, Some("team_a"), "m1", false),
+        (&first, v1, Some("team_b"), "m1", false),
+        (&entry, path, Some("team_a"), "a1/m1", true),
+        (&entry, v1, Some("team_b"), "a2/m1", false),
+        (&entry, path, Some("team_b"), "a2/m1", false),
+        (&second, v1, None, "m1", false),
+    ];
+    rt.block_on(async {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        for (engine, url, agent, model, stream) in cases {
+            let mut req = client
+                .post(format!("{}{url}", engine.base()))
+                .bearer_auth(&engine.token)
+                .header("x-request-id", "same-client-req");
+            if let Some(id) = agent {
+                req = req.header("x-o2a-agent", id);
+            }
+            let response = req
+                .json(&json!({
+                    "model": model, "messages":[{"role":"user","content":"private-example"}],
+                    "stream": stream,"stream_options":{"include_usage": true}
+                }))
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = response.text().await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{model}: {body}");
+        }
+    });
+    let rows = entry.records_at_least(cases.len());
+    assert_eq!(rows.len(), cases.len(), "{rows:?}");
+    let mut events = std::collections::HashSet::new();
+    for row in &rows {
+        assert!(events.insert(row["event_id"].as_str().unwrap()));
+        assert_eq!(row["upstream_calls"], 1);
+        assert_eq!(row["request_id"], "same-client-req");
+        assert_eq!(row["response_id"], "chatcmpl-1");
+        assert_eq!(row["response_model"], "m1");
+        assert_eq!(row["input_tokens"], 11);
+        assert_eq!(row["output_tokens"], 3);
+        assert!(!row.to_string().contains("private-example"));
+        assert!(!row.to_string().contains("tok-e2e"));
+        if row["service_id"] == "svc-entry" {
+            if row["account"] == "acc-1" {
+                assert_eq!(row["route_kind"], "reuse");
+                assert!(matches!(
+                    row["route_service_id"].as_str(),
+                    Some("svc-1" | "svc-2")
+                ));
+                assert_eq!(row["client_model"], "a1/m1");
+                assert_eq!(row["agent_id"], "team_a");
+            } else {
+                assert_eq!(row["account"], "acc-2");
+                assert_eq!(row["client_model"], "a2/m1");
+                assert_eq!(row["route_kind"], "direct");
+                assert!(row["route_service_id"].is_null());
+            }
+        } else {
+            assert_eq!(row["route_kind"], "service");
+            assert_eq!(row["account"], "acc-1");
+            assert_eq!(row["client_model"], "m1");
+        }
+    }
+    let count = |key: &str, value: Value| rows.iter().filter(|r| r[key] == value).count();
+    assert_eq!(count("agent_id", json!("team_a")), 3);
+    assert_eq!(count("agent_id", json!("team_b")), 2);
+    assert_eq!(count("agent_id", Value::Null), 2);
+    assert_eq!(count("agent_conflict", json!(true)), 1);
+    assert_eq!(count("route_kind", json!("reuse")), 1);
+    assert_eq!(count("route_kind", json!("direct")), 2);
+    assert_eq!(count("service_id", json!("svc-1")), 2);
+    assert_eq!(count("service_id", json!("svc-2")), 2);
+    assert_eq!(count("service_id", json!("svc-entry")), 3);
+    assert_eq!(mock.hits.lock().unwrap().len(), cases.len());
+    // Feed the native UI regression only the verified loopback usage records.
+    if let Some(path) = std::env::var_os("O2A_TEST_UI_ROWS") {
+        let file = std::fs::File::create_new(path).unwrap();
+        serde_json::to_writer(file, &rows).unwrap();
+    }
 }

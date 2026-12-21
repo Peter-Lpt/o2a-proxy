@@ -20,10 +20,10 @@ use base64::Engine as _;
 use o2a_config::{Service, UpstreamApi};
 use serde_json::{json, Map, Value};
 
+use crate::attribution::RequestState;
 use crate::forward::{forward_with_retry, ErrorShape, Forward, Forwarded};
 use crate::handlers::{json_response, openai_error_response};
 use crate::proxy::{stats_meta, upstream_headers};
-use crate::state::ServiceState;
 use crate::upstream::{clip, read_body_timed};
 
 pub fn is_audio_path(path: &str) -> bool {
@@ -203,7 +203,7 @@ fn decode_audio_b64(s: &str) -> Result<Vec<u8>, String> {
 
 /// `POST /v1/audio/speech` 主流程。
 pub async fn handle_speech(
-    st: Arc<ServiceState>,
+    st: Arc<RequestState>,
     svc: &Service,
     payload: Value,
     req_start: Instant,
@@ -316,7 +316,7 @@ pub async fn handle_speech(
         Err(fail) => {
             let msg = fail.message();
             tracing::error!("{tag} {msg}: {}", fail.detail());
-            st.stats.record(
+            st.record(
                 svc,
                 &model,
                 &json!({}),
@@ -343,7 +343,7 @@ pub async fn handle_speech(
                  model={model} body={}",
                 clip(&snippet, 500)
             );
-            st.stats.record(
+            st.record(
                 svc,
                 &model,
                 &json!({}),
@@ -370,7 +370,7 @@ pub async fn handle_speech(
             "[audio][dashscope] upstream error code={code} message={} request_id={request_id}",
             clip(msg, 500)
         );
-        st.stats.record(
+        st.record(
             svc,
             &model,
             &json!({}),
@@ -825,7 +825,7 @@ fn subtitles(data: &Value, vtt: bool) -> String {
 
 /// multipart 音频识别主流程（transcriptions / translations）。
 pub async fn handle_multipart(
-    st: Arc<ServiceState>,
+    st: Arc<RequestState>,
     svc: &Service,
     path: &str,
     query: Option<&str>,
@@ -924,7 +924,7 @@ pub async fn handle_multipart(
             Err(fail) => {
                 let msg = fail.message();
                 tracing::error!("[audio][openai] {msg}: {}", fail.detail());
-                st.stats.record(
+                st.record(
                     svc,
                     &model,
                     &json!({}),
@@ -1023,7 +1023,7 @@ pub async fn handle_multipart(
         Err(fail) => {
             let msg = fail.message();
             tracing::error!("[audio][dashscope] {msg}: {}", fail.detail());
-            st.stats.record(
+            st.record(
                 svc,
                 &model,
                 &json!({}),
@@ -1042,7 +1042,7 @@ pub async fn handle_multipart(
                  model={model} body={}",
                 clip(&snippet, 500)
             );
-            st.stats.record(
+            st.record(
                 svc,
                 &model,
                 &json!({}),
@@ -1069,7 +1069,7 @@ pub async fn handle_multipart(
             "[audio][dashscope] upstream error code={code} message={} request_id={request_id}",
             clip(msg, 500)
         );
-        st.stats.record(
+        st.record(
             svc,
             &model,
             &json!({}),

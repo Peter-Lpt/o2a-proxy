@@ -13,10 +13,10 @@ use axum::response::{IntoResponse, Response};
 use o2a_config::{Service, UpstreamApi};
 use serde_json::{json, Map, Value};
 
+use crate::attribution::RequestState;
 use crate::forward::{forward_with_retry, ErrorShape, Forward, Forwarded};
 use crate::handlers::{json_response, openai_error_response};
 use crate::proxy::{stats_meta, upstream_headers};
-use crate::state::ServiceState;
 use crate::upstream::{clip, read_body_timed};
 
 /// 仅接受 OpenAI Images 的生成端点（带不带尾斜杠均可）。
@@ -171,7 +171,7 @@ pub fn convert_dashscope_response(
 
 /// 图片生成请求主流程（在 `dispatch_request_as` 已做过鉴权、白名单/别名改写后调用）。
 pub async fn handle(
-    st: Arc<ServiceState>,
+    st: Arc<RequestState>,
     svc: &Service,
     payload: Value,
     req_start: Instant,
@@ -301,7 +301,7 @@ pub async fn handle(
         Err(fail) => {
             let msg = fail.message();
             tracing::error!("{tag} {msg}: {}", fail.detail());
-            st.stats.record(
+            st.record(
                 svc,
                 &model,
                 &json!({}),
@@ -334,7 +334,7 @@ pub async fn handle(
                      model={model} body={}",
                     clip(&snippet, 500)
                 );
-                st.stats.record(
+                st.record(
                     svc,
                     &model,
                     &json!({}),
@@ -364,7 +364,7 @@ pub async fn handle(
                  model={model} body={}",
                 clip(&snippet, 500)
             );
-            st.stats.record(
+            st.record(
                 svc,
                 &model,
                 &json!({}),
@@ -397,7 +397,7 @@ pub async fn handle(
             "[images][dashscope] upstream error code={code} message={} request_id={request_id}",
             clip(msg, 500)
         );
-        st.stats.record(
+        st.record(
             svc,
             &model,
             &json!({}),
@@ -431,7 +431,7 @@ pub async fn handle(
         }
         Err(msg) => {
             tracing::error!("[images][dashscope] {msg}");
-            st.stats.record(
+            st.record(
                 svc,
                 &model,
                 &json!({}),

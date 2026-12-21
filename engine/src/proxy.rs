@@ -28,6 +28,7 @@ pub use crate::state::STREAM_TIMEOUT;
 /// 请求级统计元信息。
 #[derive(Debug, Default, Clone)]
 pub struct StatsMeta {
+    pub route: serde_json::Map<String, Value>,
     pub duration_ms: Option<f64>,
     pub first_token_ms: Option<f64>,
     pub output_tokens_per_sec: Option<f64>,
@@ -51,6 +52,7 @@ pub fn stats_meta(
     let output_tokens_per_sec =
         o2a_stats::output_tokens_per_sec(duration_ms, first_token_ms, output_tokens);
     StatsMeta {
+        route: Default::default(),
         duration_ms: Some(duration_ms),
         first_token_ms,
         output_tokens_per_sec,
@@ -497,7 +499,7 @@ pub async fn dispatch_request_as(
     path: &str,
     query: Option<&str>,
     body: Vec<u8>,
-    service_override: Option<Service>,
+    service_override: Option<(Service, String, crate::attribution::Route)>,
 ) -> Response {
     let req_start = std::time::Instant::now();
 
@@ -531,8 +533,18 @@ pub async fn dispatch_request_as(
     };
 
     // 分派模式（api 显式时直接采用推导，不再按请求体识别）
-    let locked = service_override
-        .unwrap_or_else(|| st.service.read().unwrap_or_else(|e| e.into_inner()).clone());
+    let (locked, client_model, route) = service_override.unwrap_or_else(|| {
+        (
+            st.service.read().unwrap_or_else(|e| e.into_inner()).clone(),
+            payload
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            crate::attribution::Route::Service,
+        )
+    });
+    let st = crate::attribution::RequestState::new(st, &client_headers, &client_model, route);
     let mode_payload = if multipart { None } else { Some(&payload) };
     let mode = match resolve_mode(&locked, path, mode_payload) {
         Some(m) => m,

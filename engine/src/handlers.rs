@@ -47,7 +47,13 @@ pub fn openai_error_response(status: StatusCode, message: &str) -> Response {
     )
 }
 
-async fn handle_any(State(st): State<Arc<ServiceState>>, req: Request) -> Response {
+async fn handle_any(State(st): State<Arc<ServiceState>>, mut req: Request) -> Response {
+    if crate::attribution::strip_agent_prefix(&mut req).is_err() {
+        return json_response(
+            &json!({"error":"invalid local agent path"}),
+            StatusCode::BAD_REQUEST,
+        );
+    }
     let path = req.uri().path().to_string();
     let method = req.method().clone();
 
@@ -147,7 +153,12 @@ async fn handle_any(State(st): State<Arc<ServiceState>>, req: Request) -> Respon
             return match crate::video::video_get_parts(&path) {
                 Some(parts) => {
                     crate::video::handle_get(
-                        st.clone(),
+                        crate::attribution::RequestState::new(
+                            st.clone(),
+                            req.headers(),
+                            "",
+                            crate::attribution::Route::Service,
+                        ),
                         &svc,
                         &parts.id,
                         parts.content,

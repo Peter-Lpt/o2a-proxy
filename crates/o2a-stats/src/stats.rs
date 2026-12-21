@@ -683,9 +683,27 @@ impl CacheStats {
             rec.insert("error".into(), json!(err));
         }
         if let Some(meta) = meta {
-            // 只透传运行事实数值；服务与账号已是记录的一等字段，不再有入口维度
-            // （via / entry / entry_id / requested_model）与转发单元种类（member_kind）
-            // 这类字符串型旁挂元数据。
+            // 严格白名单，防止客户端提供的元数据覆盖账本身份或原始用量。
+            for key in [
+                "event_id",
+                "request_id",
+                "response_id",
+                "response_model",
+                "client_model",
+                "agent_id",
+                "route_kind",
+                "route_service_id",
+            ] {
+                if let Some(value) = meta.get(key).and_then(Value::as_str) {
+                    rec.insert(key.into(), json!(value));
+                }
+            }
+            if meta.get("agent_conflict").and_then(Value::as_bool) == Some(true) {
+                rec.insert("agent_conflict".into(), json!(true));
+            }
+            if let Some(n) = meta.get("upstream_calls").and_then(Value::as_u64) {
+                rec.insert("upstream_calls".into(), json!(n));
+            }
             for key in ["duration_ms", "first_token_ms", "output_tokens_per_sec"] {
                 if let Some(v) = meta.get(key).and_then(|x| x.as_f64()) {
                     rec.insert(key.into(), json!(py_round(v, 2)));

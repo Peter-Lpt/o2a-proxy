@@ -16,10 +16,10 @@ use axum::response::{IntoResponse, Response};
 use o2a_config::{OpenaiApi, Service, UpstreamApi};
 use serde_json::{json, Map, Value};
 
+use crate::attribution::RequestState;
 use crate::forward::{forward_with_retry, ErrorShape, Forward, Forwarded};
 use crate::handlers::{json_response, openai_error_response};
 use crate::proxy::{stats_meta, upstream_headers};
-use crate::state::ServiceState;
 use crate::upstream::{clip, read_body_timed};
 
 /// 入口给 video.id 加的服务归属前缀分隔符。
@@ -414,7 +414,7 @@ fn build_task_url(base: &str, id: &str, content: bool) -> String {
 
 /// 视频生成请求主流程（POST .../videos）。
 pub async fn handle_create(
-    st: Arc<ServiceState>,
+    st: Arc<RequestState>,
     svc: &Service,
     payload: Value,
     req_start: Instant,
@@ -526,7 +526,7 @@ pub async fn handle_create(
         Err(fail) => {
             let msg = fail.message();
             tracing::error!("{tag} {msg}: {}", fail.detail());
-            st.stats.record(
+            st.record(
                 svc,
                 &model,
                 &json!({}),
@@ -553,7 +553,7 @@ pub async fn handle_create(
                      model={model} body={}",
                     clip(&snippet, 500)
                 );
-                st.stats.record(
+                st.record(
                     svc,
                     &model,
                     &json!({}),
@@ -582,7 +582,7 @@ pub async fn handle_create(
                  model={model} body={}",
                 clip(&snippet, 500)
             );
-            st.stats.record(
+            st.record(
                 svc,
                 &model,
                 &json!({}),
@@ -615,7 +615,7 @@ pub async fn handle_create(
             "[videos][dashscope] upstream error code={code} message={} request_id={request_id}",
             clip(msg, 500)
         );
-        st.stats.record(
+        st.record(
             svc,
             &model,
             &json!({}),
@@ -649,7 +649,7 @@ pub async fn handle_create(
         }
         Err(msg) => {
             tracing::error!("[videos][dashscope] invalid response: {msg}");
-            st.stats.record(
+            st.record(
                 svc,
                 &model,
                 &json!({}),
@@ -666,7 +666,7 @@ pub async fn handle_create(
 
 /// 通过 OpenAI 兼容 GET 取原始响应。
 async fn openai_get(
-    st: &ServiceState,
+    st: &RequestState,
     svc: &Service,
     url: &str,
     model: &str,
@@ -695,7 +695,7 @@ async fn openai_get(
 }
 
 async fn dashscope_task_json(
-    st: &ServiceState,
+    st: &RequestState,
     svc: &Service,
     url: &str,
     model: &str,
@@ -711,7 +711,7 @@ async fn dashscope_task_json(
         Err(fail) => {
             let msg = fail.message();
             tracing::error!("{tag} {msg}: {}", fail.detail());
-            st.stats.record(
+            st.record(
                 svc,
                 model,
                 &json!({}),
@@ -732,7 +732,7 @@ async fn dashscope_task_json(
                 "{tag} upstream returned 200 but response body is not JSON: body={}",
                 clip(&snippet, 500)
             );
-            st.stats.record(
+            st.record(
                 svc,
                 model,
                 &json!({}),
@@ -759,7 +759,7 @@ async fn dashscope_task_json(
             "{tag} upstream error code={code} message={} request_id={request_id}",
             clip(msg, 500)
         );
-        st.stats.record(
+        st.record(
             svc,
             model,
             &json!({}),
@@ -776,7 +776,7 @@ async fn dashscope_task_json(
 
 /// GET `/v1/videos/{id}` 或 `/v1/videos/{id}/content`。
 pub async fn handle_get(
-    st: Arc<ServiceState>,
+    st: Arc<RequestState>,
     svc: &Service,
     video_id: &str,
     content: bool,
@@ -865,7 +865,7 @@ pub async fn handle_get(
                 Err(e) => {
                     let msg = format!("video download failed: {e}");
                     tracing::error!("{tag} {msg}");
-                    st.stats.record(
+                    st.record(
                         svc,
                         model,
                         &json!({}),

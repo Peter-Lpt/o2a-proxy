@@ -12,9 +12,9 @@ use axum::response::Response;
 use o2a_config::Service;
 use serde_json::json;
 
+use crate::attribution::RequestState;
 use crate::handlers::{error_response, openai_error_response};
 use crate::proxy::stats_meta;
-use crate::state::ServiceState;
 use crate::upstream::{clip, send_timed, UpstreamFailure};
 
 /// 失败响应的形状：三条链路各自的错误体风格。
@@ -69,7 +69,7 @@ pub enum Forwarded {
 /// 发一次上游请求；失败按分类收尾，可重试就退避重放。
 ///
 /// 首字节下发前的两类失败（发送失败、重试耗尽）都在这里落账，任何一条链路都不会漏统计。
-pub async fn forward_with_retry(st: &ServiceState, svc: &Service, f: Forward<'_>) -> Forwarded {
+pub async fn forward_with_retry(st: &RequestState, svc: &Service, f: Forward<'_>) -> Forwarded {
     let up = match send_with_connection_retry(st, &f).await {
         Ok(r) => r,
         Err(fail) => {
@@ -78,7 +78,7 @@ pub async fn forward_with_retry(st: &ServiceState, svc: &Service, f: Forward<'_>
             tracing::error!("{} {}", f.tag, fail.detail());
             log_extra(&f);
             // 响应头尚未发出，按失败分类回 502
-            st.stats.record(
+            st.record(
                 svc,
                 f.model,
                 &json!({}),
@@ -100,6 +100,7 @@ pub async fn forward_with_retry(st: &ServiceState, svc: &Service, f: Forward<'_>
     let settings = st.retry.clone();
     let outcome = if settings.enabled {
         o2a_retry::retry_upstream(&settings, f.classify, up, || {
+            st.attempt();
             let rb = (f.rebuild)();
             async move { send_timed(rb).await.map_err(|e| e.message()) }
         })
@@ -118,7 +119,7 @@ pub async fn forward_with_retry(st: &ServiceState, svc: &Service, f: Forward<'_>
             o2a_retry::record_retry_decision(status, &body, f.classify);
             let mut resp = f.shape.response(status, &format!("upstream error: {body}"));
             o2a_retry::attach_retry_after_if_missing(status, &body, resp.headers_mut(), f.classify);
-            st.stats.record(
+            st.record(
                 svc,
                 f.model,
                 &json!({}),
@@ -149,13 +150,14 @@ fn log_extra(f: &Forward<'_>) {
 /// / `Body` 均发生在响应头到达之后，重放语义不同。重放的前提也仍是「尚未向客户端下发任何字节」
 /// （本函数返回前不写响应体），因此按 POST 重放也安全。
 async fn send_with_connection_retry(
-    st: &ServiceState,
+    st: &RequestState,
     f: &Forward<'_>,
 ) -> Result<reqwest::Response, UpstreamFailure> {
     let settings = st.retry.clone();
     let backoff = o2a_retry::Backoff::from_settings(&settings);
     let mut retries = 0usize;
     loop {
+        st.attempt();
         match send_timed((f.rebuild)()).await {
             Ok(resp) => return Ok(resp),
             Err(fail) => {
@@ -237,7 +239,7 @@ mod tests {
         }
     }
 
-    fn fixture_state(retry: o2a_config::RetrySettings) -> (Arc<ServiceState>, Service) {
+    fn fixture_state(retry: o2a_config::RetrySettings) -> (Arc<RequestState>, Service) {
         let svc = crate::testutil::service_fixture(
             "svc-fwd",
             o2a_config::ClientKind::Openai,
@@ -245,8 +247,20 @@ mod tests {
             String::new(),
             String::new(),
         );
-        let st = Arc::new(ServiceState::with_retry(svc.clone(), None, retry));
-        (st, svc)
+        let st = Arc::new(crate::state::ServiceState::with_retry(
+            svc.clone(),
+            None,
+            retry,
+        ));
+        (
+            RequestState::new(
+                st,
+                &Default::default(),
+                "m",
+                crate::attribution::Route::Service,
+            ),
+            svc,
+        )
     }
 
     /// 直连（不吃环境变量里的代理）：测试目标恒为回环。

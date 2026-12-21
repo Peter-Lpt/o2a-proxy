@@ -59,9 +59,8 @@ impl StatsSink for O2aStatsSink {
             .unwrap_or(false);
         let stats = self.stats_for(svc);
 
-        // 元数据只留耗时/吞吐这类运行事实：服务与账号已经是记录的一等字段，
-        // 不再旁挂 via / entry / entry_id / member_kind / requested_model。
-        let mut meta_obj = serde_json::Map::new();
+        // 路由只作溯源，统计仍按 svc 的实际入口与账号归属。
+        let mut meta_obj = meta.route;
         if let Some(d) = meta.duration_ms {
             meta_obj.insert("duration_ms".into(), json!(d));
         }

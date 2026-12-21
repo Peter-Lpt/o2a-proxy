@@ -16,11 +16,12 @@ use tokio::sync::mpsc;
 use o2a_config::Service;
 use o2a_convert::{anthropic_stop_reason, ChunkTranslator};
 
+use crate::attribution::RequestState;
 use crate::forward::{forward_with_retry, ErrorShape, Forward, Forwarded};
 use crate::handlers::error_response;
 use crate::proxy::{build_target, upstream_headers, StatsMeta, STREAM_TIMEOUT};
 use crate::sse_pump::{split_line, sse_response, sse_send, PumpOutcome, SseTx};
-use crate::state::{classify, ServiceState};
+use crate::state::classify;
 use crate::upstream::{next_chunk_bounded, read_body_timed};
 /// 请求截止：总超时按"距请求开始的耗时"判定。
 struct Clock {
@@ -53,7 +54,7 @@ impl Clock {
 
 /// 流式 handler 主入口。
 pub async fn handle_stream(
-    st: Arc<ServiceState>,
+    st: Arc<RequestState>,
     svc: &Service,
     openai_req: &Value,
     query: Option<&str>,
@@ -104,7 +105,6 @@ pub async fn handle_stream(
 
     // 客户端 SSE 响应通道：接收端被 drop（客户端断连）时 send 失败 → pump 退出
     let (tx, rx) = mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(32);
-    let stats = st.stats.clone();
     let svc_model = svc.model.clone();
     let svc_for_stats = svc.clone();
     let task_st = st.clone();
@@ -116,7 +116,7 @@ pub async fn handle_stream(
         }
         let mut clock = Clock::new(pump_req_start);
         let mut tr = ChunkTranslator::new(&svc_model);
-        let end = pump_loop(up, tx, &mut tr, &mut clock).await;
+        let end = pump_loop(up, tx, &mut tr, &mut clock, &task_st).await;
         // 结束路径统一收尾（ClientGone 也一样）：按待定 finish_reason 与是否出现
         // 工具调用判定任务状态后再 task_end
         {
@@ -125,7 +125,7 @@ pub async fn handle_stream(
         }
         match end {
             PumpOutcome::Completed => {
-                stats.record(
+                task_st.record(
                     &svc_for_stats,
                     tr.model(),
                     tr.usage(),
@@ -139,7 +139,7 @@ pub async fn handle_stream(
                 );
             }
             PumpOutcome::Error(msg) => {
-                stats.record(
+                task_st.record(
                     &svc_for_stats,
                     tr.model(),
                     tr.usage(),
@@ -154,7 +154,7 @@ pub async fn handle_stream(
             }
             PumpOutcome::ClientGone => {
                 // 客户端自己断了：不是上游故障，但仍必须留一条记录
-                stats.record(
+                task_st.record(
                     &svc_for_stats,
                     tr.model(),
                     tr.usage(),
@@ -185,6 +185,7 @@ async fn pump_loop(
     tx: SseTx,
     tr: &mut ChunkTranslator,
     clock: &mut Clock,
+    task_st: &RequestState,
 ) -> PumpOutcome {
     let mut line_buf: Vec<u8> = Vec::new();
     let mut first_seen = false;
@@ -273,6 +274,7 @@ async fn pump_loop(
             let Ok(chunk) = serde_json::from_str::<Value>(data) else {
                 continue;
             };
+            task_st.observe_response(&chunk);
             for ev in tr.on_chunk(&chunk) {
                 if !sse_send(&tx, &ev).await {
                     return PumpOutcome::ClientGone;
@@ -285,7 +287,7 @@ async fn pump_loop(
 // ---- 非流式 ----
 
 pub async fn handle_non_stream(
-    st: Arc<ServiceState>,
+    st: Arc<RequestState>,
     svc: &Service,
     openai_req: &Value,
     query: Option<&str>,
@@ -335,7 +337,7 @@ pub async fn handle_non_stream(
         Err(fail) => {
             let msg = fail.message();
             tracing::error!("[claude][nonstream] {msg}");
-            st.stats.record(
+            st.record(
                 svc,
                 openai_req
                     .get("model")
@@ -350,7 +352,7 @@ pub async fn handle_non_stream(
     };
     let Ok(raw) = serde_json::from_str::<Value>(&raw_text) else {
         tracing::error!("[claude][nonstream] upstream 200 but body is not json");
-        st.stats.record(
+        st.record(
             svc,
             openai_req
                 .get("model")
@@ -437,13 +439,14 @@ pub async fn handle_non_stream(
     {
         st.task_finish(classify(Some(finish_reason), has_tool));
     }
+    st.observe_response(&raw);
     // 统计（usage 全量 + req_start 计时；模型取 raw.model）
     let stats_model = raw
         .get("model")
         .and_then(|v| v.as_str())
         .unwrap_or(&svc.model)
         .to_string();
-    st.stats.record(
+    st.record(
         svc,
         &stats_model,
         &json!({

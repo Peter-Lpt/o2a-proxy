@@ -14,12 +14,13 @@ use tokio::sync::mpsc;
 use o2a_config::Service;
 use o2a_convert::convert_usage;
 
+use crate::attribution::RequestState;
 use crate::forward::{forward_with_retry, ErrorShape, Forward, Forwarded};
 use crate::handlers::error_response;
 use crate::proxy::{build_target_with_path, merge_request_attribution, stats_meta};
 use crate::sse_pump::{raw_line, send_stream_error, split_line, sse_response};
+use crate::state::classify;
 use crate::state::STREAM_TIMEOUT;
-use crate::state::{classify, ServiceState};
 use crate::upstream::{clip, next_chunk_bounded, read_body_timed};
 
 /// 上游请求头：
@@ -70,7 +71,7 @@ fn merge_usage(latest: &mut Value, u: &Value) {
 }
 
 pub async fn direct_stream(
-    st: Arc<ServiceState>,
+    st: Arc<RequestState>,
     svc: &Service,
     path: &str,
     body: Vec<u8>,
@@ -113,7 +114,6 @@ pub async fn direct_stream(
 
     let (tx, rx) = mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(32);
     let svc_c = svc.clone();
-    let stats = st.stats.clone();
     let task_st = st.clone();
 
     tokio::spawn(async move {
@@ -185,6 +185,7 @@ pub async fn direct_stream(
                 match ev.get("type").and_then(|v| v.as_str()) {
                     Some("message_start") => {
                         let u = ev.get("message").cloned().unwrap_or(json!({}));
+                        task_st.observe_response(&u);
                         let u = u.get("usage").cloned().unwrap_or(Value::Null);
                         if u.as_object().is_some_and(|o| !o.is_empty()) {
                             latest_usage = Some(u);
@@ -236,7 +237,7 @@ pub async fn direct_stream(
                 u = convert_usage(Some(&u));
             }
             let out_tokens = u.get("output_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
-            stats.record(
+            task_st.record(
                 &svc_c,
                 &svc_c.model,
                 &u,
@@ -245,7 +246,7 @@ pub async fn direct_stream(
             );
         } else if error.is_some() {
             // 无 usage 的失败也留一条：否则请求在统计里完全不存在
-            stats.record(
+            task_st.record(
                 &svc_c,
                 &svc_c.model,
                 &json!({}),
@@ -263,7 +264,7 @@ pub async fn direct_stream(
 }
 
 pub async fn direct_non_stream(
-    st: Arc<ServiceState>,
+    st: Arc<RequestState>,
     svc: &Service,
     path: &str,
     body: Vec<u8>,
@@ -311,7 +312,7 @@ pub async fn direct_non_stream(
         Err(fail) => {
             let msg = fail.message();
             tracing::error!("[direct][nonstream] {msg}");
-            st.stats.record(
+            st.record(
                 svc,
                 &svc.model,
                 &json!({}),
@@ -323,6 +324,7 @@ pub async fn direct_non_stream(
     };
     // 旁路提取 usage / 任务状态（解析失败不影响原样返回）
     if let Ok(data) = serde_json::from_slice::<Value>(&raw) {
+        st.observe_response(&data);
         let model = data
             .get("model")
             .and_then(|v| v.as_str())
@@ -346,8 +348,7 @@ pub async fn direct_non_stream(
                 .unwrap_or(0)
                 > 0;
         if has_tokens {
-            st.stats
-                .record(svc, &model, &usage, None, stats_meta(req_start, None, 0));
+            st.record(svc, &model, &usage, None, stats_meta(req_start, None, 0));
         }
         // 任务状态：Anthropic stop_reason == end_turn 视为最终答复
         let stop_reason = data.get("stop_reason").and_then(|v| v.as_str());
@@ -363,7 +364,7 @@ pub async fn direct_non_stream(
             svc.model,
             clip(&snippet, 500)
         );
-        st.stats.record(
+        st.record(
             svc,
             &svc.model,
             &json!({}),

@@ -434,6 +434,7 @@ fn o2a_stats_sink_writes_alias_and_upstream_model() {
             duration_ms: Some(12.0),
             first_token_ms: Some(5.0),
             output_tokens_per_sec: None,
+            ..Default::default()
         },
     );
     // usage/error 皆空 → 短路（不写文件）
@@ -697,4 +698,64 @@ async fn retry_disabled_passthrough_single_request() {
         .unwrap();
     assert_eq!(resp.status().as_u16(), 429);
     assert_eq!(captured.lock().unwrap().len(), 1, "未启用重试不应重放");
+}
+
+#[tokio::test]
+async fn retries_share_one_attributed_error_record() {
+    #[derive(Default)]
+    struct AttemptSink(Mutex<Vec<StatsMeta>>);
+    impl crate::proxy::StatsSink for AttemptSink {
+        fn record(
+            &self,
+            _: &o2a_config::Service,
+            _: &str,
+            _: &Value,
+            error: Option<&str>,
+            meta: StatsMeta,
+        ) {
+            assert!(error.unwrap().starts_with("upstream HTTP 429"));
+            self.0.lock().unwrap().push(meta);
+        }
+    }
+    let (addr, captured) = spawn_retry_mock(usize::MAX, THROTTLING_BODY).await;
+    let svc = service(
+        "svc-rt",
+        ClientKind::Openai,
+        Some(OpenaiApi::OpenaiCompletions),
+        format!("{addr}/v1/chat/completions"),
+        String::new(),
+    );
+    let sink = Arc::new(AttemptSink::default());
+    let mut st = ServiceState::with_sink(svc, None, sink.clone());
+    st.retry = o2a_config::RetrySettings {
+        enabled: true,
+        max_attempts: 2,
+        base_ms: 1,
+        max_ms: 2,
+    };
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, build_router(Arc::new(st)))
+            .await
+            .unwrap()
+    });
+    let result = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .header("x-o2a-agent", "agent-a")
+        .json(&chat_completions_payload())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(result.status().as_u16(), 429);
+    assert_eq!(captured.lock().unwrap().len(), 3);
+    let rows = sink.0.lock().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].route["upstream_calls"], 3);
+    assert_eq!(rows[0].route["agent_id"], "agent-a");
 }

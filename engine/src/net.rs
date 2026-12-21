@@ -86,9 +86,17 @@ fn effective(cfg: &ProxySettings) -> Result<Option<reqwest::Proxy>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    // 测试代理装配本身，环境优先级由 o2a-config 的测试单独覆盖。
+    fn stub_config(enabled: bool, url: impl Into<String>) -> ProxySettings {
+        ProxySettings {
+            enabled,
+            url: url.into(),
+            ..Default::default()
+        }
+    }
 
     /// 桩代理：收下请求头、回 200，并把请求行原文送回测试线程。
     async fn spawn_stub_proxy() -> (std::net::SocketAddr, tokio::sync::oneshot::Receiver<String>) {
@@ -117,10 +125,7 @@ mod tests {
     #[tokio::test]
     async fn enabled_proxy_routes_request_through_it() {
         let (addr, rx) = spawn_stub_proxy().await;
-        let cfg = o2a_config::resolve_proxy_settings(&json!({
-            "proxy": { "enabled": true, "url": format!("http://{addr}") }
-        }));
-        assert!(cfg.enabled, "配置块应解析为启用");
+        let cfg = stub_config(true, format!("http://{addr}"));
         let client = upstream_client(&cfg);
         let resp = client
             .get("http://o2a-upstream.invalid/v1/models")
@@ -153,9 +158,7 @@ mod tests {
         // 代理桩：本次请求不该被它接走
         let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_addr = proxy.local_addr().unwrap();
-        let cfg = o2a_config::resolve_proxy_settings(&json!({
-            "proxy": { "enabled": true, "url": format!("http://{proxy_addr}") }
-        }));
+        let cfg = stub_config(true, format!("http://{proxy_addr}"));
         let client = upstream_client(&cfg);
         let resp = client
             .get(format!("http://{target_addr}/v1/models"))
@@ -174,9 +177,7 @@ mod tests {
     /// 关闭时完全不碰 builder：保留 reqwest 原生行为（本用例只断言不 panic、可直连回环）。
     #[tokio::test]
     async fn disabled_proxy_stays_direct() {
-        let cfg = o2a_config::resolve_proxy_settings(&json!({
-            "proxy": { "enabled": false, "url": "http://127.0.0.1:1" }
-        }));
+        let cfg = stub_config(false, "http://127.0.0.1:1");
         assert!(!cfg.enabled);
         assert!(effective(&cfg).unwrap().is_none());
     }
@@ -186,15 +187,11 @@ mod tests {
     #[tokio::test]
     async fn invalid_proxy_url_falls_back_to_direct() {
         // 用户写 127.0.0.1:6789（漏 scheme）也应可用：reqwest 的 IntoProxy 会补 http://
-        let cfg = o2a_config::resolve_proxy_settings(&json!({
-            "proxy": { "enabled": true, "url": "127.0.0.1:6789" }
-        }));
+        let cfg = stub_config(true, "127.0.0.1:6789");
         assert!(effective(&cfg).is_ok(), "缺 scheme 的地址应被补成 http://");
 
         // 真非法（空 host）：按直连处理
-        let cfg = o2a_config::resolve_proxy_settings(&json!({
-            "proxy": { "enabled": true, "url": "http://" }
-        }));
+        let cfg = stub_config(true, "http://");
         assert!(effective(&cfg).is_err());
         let client = upstream_client(&cfg);
         // 直连一个必然连不上的回环端口：失败原因应是连接层，而不是代理配置把 client 建崩

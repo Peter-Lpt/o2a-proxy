@@ -7,6 +7,7 @@
 //!   o2a-engine --entry [--entry-port <N>] [--entry-accounts a,b]
 //!       兼容路径：等价于按入口服务启动，此处仅覆盖端口与参与账号（缺省沿用配置）
 
+mod attribution;
 mod audio;
 mod auth;
 mod claude;

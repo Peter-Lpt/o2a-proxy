@@ -17,13 +17,14 @@ use tokio::sync::mpsc;
 use o2a_config::Service;
 use o2a_convert::{chat_to_responses_json, convert_usage, ResponsesStreamTranslator};
 
+use crate::attribution::RequestState;
 use crate::forward::{forward_with_retry, ErrorShape, Forward, Forwarded};
 use crate::handlers::openai_error_response;
 use crate::proxy::{build_target, stats_meta, upstream_headers};
 use crate::sse_pump::{
     raw_line, send_openai_stream_error, split_line, sse_response, sse_send, PumpOutcome, SseTx,
 };
-use crate::state::{classify, py_truthy, ServiceState, STREAM_TIMEOUT};
+use crate::state::{classify, py_truthy, STREAM_TIMEOUT};
 use crate::upstream::{clip, next_chunk_bounded, read_body_timed};
 
 /// codex 请求的统计模型名：override_model 开则取 svc.model，否则取 req.model，为空则回退 svc.model。
@@ -72,7 +73,7 @@ pub struct PassthroughOpts {
 }
 
 pub async fn passthrough(
-    st: Arc<ServiceState>,
+    st: Arc<RequestState>,
     svc: &Service,
     body: Vec<u8>,
     req_start: Instant,
@@ -160,7 +161,7 @@ pub async fn passthrough(
             Err(fail) => {
                 let msg = fail.message();
                 tracing::error!("[codex][passthrough] {msg}");
-                st.stats.record(
+                st.record(
                     svc,
                     &model,
                     &json!({}),
@@ -172,9 +173,10 @@ pub async fn passthrough(
         };
         // 旁路提取 usage / 任务状态（解析失败不影响原样返回）
         if let Ok(data) = serde_json::from_slice::<Value>(&raw) {
+            st.observe_response(&data);
             let converted = convert_usage(data.get("usage"));
             if has_usage_tokens(&converted) {
-                st.stats.record(
+                st.record(
                     svc,
                     data.get("model").and_then(|v| v.as_str()).unwrap_or(&model),
                     &converted,
@@ -205,7 +207,7 @@ pub async fn passthrough(
                  model={model} url={target} body={}",
                 clip(&snippet, 500)
             );
-            st.stats.record(
+            st.record(
                 svc,
                 &model,
                 &json!({}),
@@ -228,7 +230,6 @@ pub async fn passthrough(
     // 流式：逐行原样透传（含非 data 行），旁路抓 usage / 任务状态
     let (tx, rx) = mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(32);
     let svc_c = svc.clone();
-    let stats = st.stats.clone();
     let task_st = st.clone();
     let model_c = model;
 
@@ -255,7 +256,7 @@ pub async fn passthrough(
             PumpOutcome::ClientGone => Some("client disconnected"),
             PumpOutcome::Completed => None,
         };
-        stats.record(
+        task_st.record(
             &svc_c,
             &model_c,
             latest_usage.as_ref().unwrap_or(&json!({})),
@@ -289,7 +290,7 @@ async fn pump_passthrough(
     latest_usage: &mut Option<Value>,
     finish_reason: &mut Option<String>,
     first_chunk_ts: &mut Option<Instant>,
-    task_st: &Arc<ServiceState>,
+    task_st: &Arc<RequestState>,
 ) -> PumpOutcome {
     let mut line_buf: Vec<u8> = Vec::new();
     let mut first_seen = false;
@@ -373,6 +374,7 @@ async fn pump_passthrough(
             if responses_usage {
                 // EOF 补发终止事件所需的素材（只在 responses_usage 时有意义，见本函数 EOF 分支）
                 if let Some(resp) = chunk.get("response").filter(|v| v.is_object()) {
+                    task_st.observe_response(resp);
                     if resp_base.is_none() {
                         resp_base = Some(resp.clone());
                     }
@@ -417,6 +419,7 @@ async fn pump_passthrough(
                     task_st.task_finish(classify(None, has_tool));
                 }
             } else {
+                task_st.observe_response(&chunk);
                 if let Some(u) = chunk.get("usage") {
                     if u.as_object().is_some_and(|o| !o.is_empty()) {
                         *latest_usage = Some(convert_usage(Some(u)));
@@ -463,7 +466,7 @@ fn responses_completed(base: Option<&Value>, output: &[Value], usage: Option<&Va
 // ---------------------------------------------------------------------------
 
 pub async fn openai_stream(
-    st: Arc<ServiceState>,
+    st: Arc<RequestState>,
     svc: &Service,
     req: &Value,
     chat_body: Vec<u8>,
@@ -510,7 +513,6 @@ pub async fn openai_stream(
 
     let (tx, rx) = mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(32);
     let svc_c = svc.clone();
-    let stats = st.stats.clone();
     let task_st = st.clone();
     let model_c = model;
 
@@ -545,7 +547,7 @@ pub async fn openai_stream(
             .and_then(|u| u.get("output_tokens"))
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
-        stats.record(
+        task_st.record(
             &svc_c,
             &model_c,
             state.latest_usage.as_ref().unwrap_or(&json!({})),
@@ -585,7 +587,7 @@ async fn pump_openai(
     is_responses: bool,
     mut translator: Option<&mut ResponsesStreamTranslator>,
     state: &mut PumpState,
-    task_st: &Arc<ServiceState>,
+    task_st: &Arc<RequestState>,
 ) -> PumpOutcome {
     let mut line_buf: Vec<u8> = Vec::new();
     let mut first_seen = false;
@@ -617,6 +619,9 @@ async fn pump_openai(
                             && ev["item"]["type"] == json!("function_call")
                         {
                             state.had_tool = true;
+                        }
+                        if let Some(response) = ev.get("response") {
+                            task_st.observe_translated(response);
                         }
                         if !sse_send(tx, &ev).await {
                             return PumpOutcome::ClientGone;
@@ -658,6 +663,7 @@ async fn pump_openai(
                     continue;
                 }
                 if let Ok(chunk) = serde_json::from_str::<Value>(data) {
+                    task_st.observe_response(&chunk);
                     if let Some(u) = chunk.get("usage") {
                         if u.as_object().is_some_and(|o| !o.is_empty()) {
                             state.latest_usage = Some(convert_usage(Some(u)));
@@ -693,6 +699,9 @@ async fn pump_openai(
                     {
                         state.had_tool = true;
                     }
+                    if let Some(response) = ev.get("response") {
+                        task_st.observe_translated(response);
+                    }
                     if !sse_send(tx, &ev).await {
                         return PumpOutcome::ClientGone;
                     }
@@ -706,6 +715,7 @@ async fn pump_openai(
             let Ok(chunk) = serde_json::from_str::<Value>(data) else {
                 continue;
             };
+            task_st.observe_response(&chunk);
             if let Some(u) = chunk.get("usage") {
                 if u.as_object().is_some_and(|o| !o.is_empty()) {
                     state.latest_usage = Some(convert_usage(Some(u)));
@@ -730,6 +740,9 @@ async fn pump_openai(
                     state.had_tool = true;
                 }
                 forwarded = true;
+                if let Some(response) = ev.get("response") {
+                    task_st.observe_translated(response);
+                }
                 if !sse_send(tx, &ev).await {
                     return PumpOutcome::ClientGone;
                 }
@@ -739,7 +752,7 @@ async fn pump_openai(
 }
 
 pub async fn openai_non_stream(
-    st: Arc<ServiceState>,
+    st: Arc<RequestState>,
     svc: &Service,
     req: &Value,
     chat_body: Vec<u8>,
@@ -785,7 +798,7 @@ pub async fn openai_non_stream(
         Err(fail) => {
             let msg = fail.message();
             tracing::error!("[codex][nonstream] {msg}");
-            st.stats.record(
+            st.record(
                 svc,
                 &model,
                 &json!({}),
@@ -800,9 +813,22 @@ pub async fn openai_non_stream(
     let parsed = serde_json::from_slice::<Value>(&raw);
     match parsed {
         Ok(data) => {
+            let out = is_responses.then(|| {
+                chat_to_responses_json(
+                    &data,
+                    req.get("model")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&svc.model),
+                )
+            });
+            if let Some(out) = &out {
+                st.observe_translated(out);
+            }
+            st.observe_response(&data);
             let converted = convert_usage(data.get("usage"));
             if has_usage_tokens(&converted) {
-                st.stats.record(
+                st.record(
                     svc,
                     &model,
                     &converted,
@@ -810,7 +836,7 @@ pub async fn openai_non_stream(
                     stats_meta(req_start, None, 0),
                 );
             }
-            if !is_responses {
+            let Some(out) = out else {
                 // Chat 直通：上游本就是 chat.completion，原样返回
                 let choice = data
                     .get("choices")
@@ -834,14 +860,7 @@ pub async fn openai_non_stream(
                     raw,
                 )
                     .into_response();
-            }
-            let out = chat_to_responses_json(
-                &data,
-                req.get("model")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&svc.model),
-            );
+            };
             // Responses 转换：output 无 function_call 视为最终答复
             let has_tool = out
                 .get("output")
@@ -872,7 +891,7 @@ pub async fn openai_non_stream(
                      model={model} url={target} body={}",
                     clip(&snippet, 500)
                 );
-                st.stats.record(
+                st.record(
                     svc,
                     &model,
                     &json!({}),
@@ -890,7 +909,7 @@ pub async fn openai_non_stream(
                     .into_response();
             }
             // Responses 转换失败：返回明确错误，不能把 Chat 结构错位地当作 Responses 返回
-            st.stats.record(
+            st.record(
                 svc,
                 &model,
                 &json!({}),

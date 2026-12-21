@@ -162,7 +162,13 @@ pub fn build_router(app: Arc<EntryApp>) -> Router {
         .with_state(app)
 }
 
-async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Response {
+async fn handle_entry(State(app): State<Arc<EntryApp>>, mut req: Request) -> Response {
+    if crate::attribution::strip_agent_prefix(&mut req).is_err() {
+        return json_response(
+            &json!({"error":"invalid local agent path"}),
+            StatusCode::BAD_REQUEST,
+        );
+    }
     let es = app.state();
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -221,7 +227,7 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Respons
     }
     if method == Method::GET {
         if crate::video::is_video_path(&path) {
-            return entry_video_get(&es, &path).await;
+            return entry_video_get(&es, &path, &headers).await;
         }
         return match path.as_str() {
             "/models" | "/v1/models" => {
@@ -473,7 +479,15 @@ use /v1/chat/completions (or /v1/messages)"
         &path,
         query.as_deref(),
         body,
-        Some(adapted),
+        Some((
+            adapted,
+            model,
+            if base.id.starts_with(super::direct::ACCOUNT_DIRECT_ID_PREFIX) && base.port == 0 {
+                crate::attribution::Route::Direct
+            } else {
+                crate::attribution::Route::Reuse(base.id)
+            },
+        )),
     )
     .await;
     if proto == Proto::Videos && crate::video::is_video_create_path(&path) {
@@ -483,7 +497,7 @@ use /v1/chat/completions (or /v1/messages)"
 }
 
 /// 入口的视频查询：video id 带 `<成员服务 id>__o2a__` 前缀，凭前缀找回成员转发单元。
-async fn entry_video_get(es: &EntryState, path: &str) -> Response {
+async fn entry_video_get(es: &EntryState, path: &str, headers: &axum::http::HeaderMap) -> Response {
     let req_start = std::time::Instant::now();
     let parts = match crate::video::video_get_parts(path) {
         Some(p) => p,
@@ -538,7 +552,12 @@ async fn entry_video_get(es: &EntryState, path: &str) -> Response {
         ));
     }
     crate::video::handle_get(
-        es.states[idx].clone(),
+        crate::attribution::RequestState::new(
+            es.states[idx].clone(),
+            headers,
+            "",
+            crate::attribution::Route::Reuse(svc.id.clone()),
+        ),
         &svc,
         upstream_id,
         parts.content,
