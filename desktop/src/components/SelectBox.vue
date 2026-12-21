@@ -1,5 +1,5 @@
 <template>
-  <div ref="rootEl" class="sb" :class="[{ open, disabled }, sizeClass]">
+  <div ref="rootEl" class="sb" :class="[{ open, disabled, embedded }, sizeClass]">
     <div v-if="allowCustom" class="sb-input">
       <input
         :value="modelValue"
@@ -38,9 +38,9 @@
       <Icon name="chevron-down" :size="12" :class="{ flip: open }" />
     </button>
 
-    <div v-if="open" class="sb-mask" data-tauri-drag-region="false" @mousedown="close"></div>
+    <div v-if="open && !embedded" class="sb-mask" data-tauri-drag-region="false" @mousedown="close"></div>
 
-    <div v-if="open" class="sb-menu" :style="menuStyle" role="listbox">
+    <div v-if="open" class="sb-menu" :style="embedded ? undefined : menuStyle" role="listbox">
       <!-- 非 custom 模式同样提供搜索（模型一多不用滚动查找） -->
       <div v-if="!allowCustom && (opts.length > 8 || query)" class="sb-search">
         <input
@@ -59,6 +59,7 @@
       <button
         v-for="(opt, i) in visibleOptions"
         :key="opt.value"
+        :title="opt.label"
         type="button"
         class="sb-opt"
         :class="{ active: opt.value === modelValue, highlighted: i === highlightIndex }"
@@ -82,6 +83,7 @@ const props = defineProps<{
   modelValue: string;
   options?: (string | { value: string; label?: string })[];
   placeholder?: string;
+  embedded?: boolean;
   allowCustom?: boolean;
   size?: "sm" | "md";
   disabled?: boolean;
@@ -161,7 +163,7 @@ function computeMenuStyle(): Record<string, string> {
 
 function openMenu() {
   if (!rootEl.value) return;
-  menuStyle.value = computeMenuStyle();
+  if (!props.embedded) menuStyle.value = computeMenuStyle();
   open.value = true;
   // 高亮当前值，便于键盘直接确认
   const idx = visibleOptions.value.findIndex((o) => o.value === props.modelValue);
@@ -199,7 +201,7 @@ function moveHighlight(delta: number) {
   const cur = highlightIndex.value < 0 ? 0 : highlightIndex.value;
   highlightIndex.value = (cur + delta + n) % n;
   const menu = rootEl.value?.querySelector<HTMLElement>(".sb-menu");
-  const opt = menu?.querySelector<HTMLElement>(`.sb-opt:nth-child(${highlightIndex.value + 1})`);
+  const opt = menu?.querySelectorAll<HTMLElement>(".sb-opt")[highlightIndex.value];
   opt?.scrollIntoView({ block: "nearest" });
 }
 
@@ -224,7 +226,7 @@ function onViewportChange() {
     // 滚动/缩放时按当前视口重新定位（含向下/向上翻转与限高），保持对齐输入框
     const root = rootEl.value;
     if (!root) return close();
-    menuStyle.value = computeMenuStyle();
+    if (!props.embedded) menuStyle.value = computeMenuStyle();
   }
 }
 
@@ -431,5 +433,29 @@ onBeforeUnmount(() => {
 }
 .sb-search input:focus {
   border-color: var(--acc);
+}
+/* 悬浮窗内直接使用标题栏以下的区域，避免小菜单切断数字和时间轴。 */
+.sb.embedded { position:static; }
+.embedded .sb-menu {
+  position:absolute; inset:43px 0 0; padding:8px 10px;
+  border:0; border-top:1px solid var(--line); border-radius:0;
+  background:var(--ink-0); box-shadow:none; display:grid;
+  grid-template-columns:repeat(auto-fit,minmax(118px,1fr));
+  grid-auto-rows:max-content; gap:6px; align-content:start; overscroll-behavior:contain;
+  -webkit-app-region:no-drag;
+}
+.embedded .sb-menu:not(:has(.sb-opt:nth-of-type(4))) { grid-template-columns:1fr; }
+.embedded .sb-search,.embedded .sb-empty { grid-column:1/-1; }
+.embedded .sb-opt {
+  min-width:0; padding:7px 10px; background:var(--ink-2); border:1px solid var(--line);
+  transition:background .14s, border-color .14s;
+}
+.embedded .sb-opt:hover,.embedded .sb-opt.highlighted { border-color:var(--acc); outline:none; }
+.embedded .sb-opt.active { color:var(--acc); background:var(--acc-2); font-weight:650; }
+.embedded .sb-opt.active::after { content:"✓"; float:right; }
+@media(max-width:399px) { .embedded .sb-menu { top:40px; } }
+@media(max-height:190px) {
+  .embedded .sb-menu { padding:5px 8px; gap:4px; }
+  .embedded .sb-opt { padding:4px 7px; line-height:14px; }
 }
 </style>

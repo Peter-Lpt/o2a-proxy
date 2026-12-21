@@ -4,7 +4,7 @@
       <span class="hdot" :class="[dotFill, dotRing]" :title="headDotTitle"></span>
       <!-- 全平台统一：单悬浮窗，下拉在窗口内直接切换服务（保持打开） -->
       <div class="svc-sel" data-tauri-drag-region="false" title="切换服务（窗口内直接切换）">
-        <SelectBox v-model="selValue" :options="floatOptions" size="sm" placeholder="全部" />
+        <SelectBox embedded v-model="selValue" :options="floatOptions" size="sm" placeholder="全部" />
       </div>
       <div class="runbar" :title="barTitle">
         <span v-for="c in barCells" :key="c.name" class="cell" :class="{ running: c.running, busy: c.busy, cur: c.current }"></span>
@@ -20,16 +20,16 @@
         <div class="hero-total">
           <b class="hero-num">{{ fmtNum(min1.total) }}</b>
           <span class="hero-unit">tok</span>
-          <span class="hero-cap">近5min</span>
+          <span class="hero-cap">近 5 分钟</span>
         </div>
         <div class="hero-hit">
           <b class="hero-num" :class="minHitCls">{{ min1.requests ? fmtPct(min1.hitRate) : "—" }}</b>
           <span class="hero-cap">命中</span>
         </div>
       </div>
-      <ActivityBars :records="records" :height="40" show-axis />
+      <ActivityBars v-if="liveFeed.length" :records="records" :height="barHeight" show-axis />
       <!-- 活动条下方一行：左=近5min 锚点，右=今日总览（靠右对齐） -->
-      <div class="bars-foot">
+      <div v-if="liveFeed.length" class="bars-foot">
         <span class="mini-line">{{ min1.requests }} 请求 · 输出 {{ fmtNum(min1.tokens) }}</span>
         <span class="today-line"><span class="today-pre">今日 </span>{{ fmtNum(today.total) }} tok · 命中 <b :class="todayHitCls">{{ fmtPct(today.hitRate) }}</b></span>
       </div>
@@ -37,7 +37,11 @@
 
     <div class="feed-wrap" data-tauri-drag-region="false">
       <div class="feed">
-        <div v-if="!liveFeed.length" class="empty">等待请求…</div>
+        <div v-if="!liveFeed.length" class="empty">
+          <span class="pulse"><i></i><i></i><i></i><i></i><i></i></span>
+          <b>{{ dotFill === "off" ? "服务未启动" : "等待请求" }}</b>
+          <span>今日 {{ fmtNum(today.total) }} Token · 暂无实时记录</span>
+        </div>
         <table v-else class="lf-grid lf-float">
           <colgroup>
             <col class="c-t" /><col class="c-s" /><col class="c-rd" /><col class="c-ms" /><col class="c-wr" /><col class="c-ou" /><col class="c-du" /><col class="c-h" />
@@ -105,8 +109,14 @@ const floatLabel = (() => {
 })();
 // 可见性守卫：隐藏时暂停轮询（Rust 发 float-visible 事件 + document.hidden 双保险）
 const floatVisible = ref(!document.hidden);
-let unlistenFloat: (() => void) | null = null;
-let unlistenSwitch: (() => void) | null = null;
+const cleanups: Array<() => void> = [];
+let disposed = false;
+function subscribe<T>(event: string, handler: (e: { payload: T }) => void) {
+  listen<T>(event, handler).then(stop => {
+    if (disposed) stop();
+    else cleanups.push(stop);
+  }).catch(() => {});
+}
 
 function onFloatVisible(visible: boolean) {
   const was = floatVisible.value;
@@ -356,7 +366,9 @@ function onVisibility() {
 }
 
 // 记忆悬浮窗尺寸：用户缩放后写入 localStorage，下次启动恢复
+const barHeight = ref(window.innerHeight <= 190 ? 22 : 40);
 function onWinResize() {
+  barHeight.value = window.innerHeight <= 190 ? 22 : 40;
   if (!autoFitting) lastUserResize = Date.now();
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => {
@@ -412,30 +424,30 @@ onMounted(() => {
   scheduleFit(1500);
   watch(records, () => scheduleFit());
   // 主题跨窗口同步：面板/悬浮窗任一侧切换，另一侧立即跟随
-  listen<string>("o2a-theme", (e) => {
+  subscribe<string>("o2a-theme", (e) => {
     const t = e.payload as Theme;
     if (t !== theme.value) {
       theme.value = t;
       applyTheme(t);
     }
-  }).catch(() => {});
-  watchSystemTheme(() => {
+  });
+  cleanups.push(watchSystemTheme(() => {
     theme.value = applyTheme();
     emit("o2a-theme", theme.value).catch(() => {});
-  });
-  listen<any>("float-visible", (e) => {
+  }));
+  subscribe<any>("float-visible", (e) => {
     const p = e.payload || {};
     if (p.label === floatLabel) onFloatVisible(!!p.visible);
-  }).then((f) => (unlistenFloat = f));
+  });
   // Windows 共享窗口：Rust 切换服务时更新并立即刷新数据（按 label 过滤）
-  listen<any>("float-switch", (e) => {
+  subscribe<any>("float-switch", (e) => {
     const p = e.payload || {};
     if (p.label !== floatLabel) return;
     if (typeof p.service === "string" && p.service !== floatService.value) {
       floatService.value = p.service;
       refresh();
     }
-  }).then((f) => (unlistenSwitch = f));
+  });
   refresh();
   // 悬浮窗隐藏时暂停轮询，可见时才拉数据，避免空转；
   // 5s 一次：活动条/表格的刷新节奏放慢，减少无意义重绘
@@ -451,8 +463,8 @@ onUnmounted(() => {
   window.removeEventListener("resize", onWinResize);
   clearTimeout(resizeTimer);
   clearTimeout(fitTimer);
-  unlistenFloat?.();
-  unlistenSwitch?.();
+  disposed = true;
+  for (const stop of cleanups) stop();
   timers.forEach(clearInterval);
 });
 </script>
@@ -494,7 +506,7 @@ onUnmounted(() => {
 .hdot.ring-busy { box-shadow: 0 0 0 1px var(--float-bg), 0 0 0 2.5px var(--warn); }
 /* 服务切换下拉：融入悬浮窗配色——按钮透明背景 + 浮窗同款边框（--glass-border），
    hover 轻亮；菜单用浮窗底色（--float-bg），避免与面板输入框风格割裂 */
-.svc-sel { flex: none; }
+.svc-sel { width: clamp(100px, 38%, 175px); min-width: 0; }
 .svc-sel :deep(.sb) { min-width: 92px; }
 .svc-sel :deep(.sb-btn) {
   background: transparent;
@@ -506,12 +518,6 @@ onUnmounted(() => {
   background: var(--hover-strong);
   border-color: var(--glass-border);
 }
-.svc-sel :deep(.sb-menu) {
-  /* 菜单必须是实色：浮窗底 --float-bg 是 0.97/0.98 透明的，菜单若沿用会透出下面的大数，
-     浅色下尤其明显（白底黄字影子）。菜单用 --ink-1 与主面板下拉同一档表面色。 */
-  background: var(--ink-1);
-  border: 1px solid var(--glass-border);
-}
 /* 运行条：每格=一个服务（固定配置顺序，与下拉/面板标签一致）；灰=未启动，
    绿=已启动无请求，琥珀=有请求未结束；当前服务在单服务视图下加高标记。
    状态用颜色表达就够——4px 高的小格子一闪一闪只会让人以为在抖动。 */
@@ -522,7 +528,7 @@ onUnmounted(() => {
 .cell.cur { height: 8px; }
 .more { font-size: var(--fs-fine); color: var(--txt-2); flex: none; }
 .x {
-  width: 18px; height: 18px; border: none; border-radius: 5px;
+  flex: none; width: 22px; height: 22px; border: none; border-radius: 5px;
   background: transparent; color: var(--txt-2); cursor: pointer; font-size: var(--fs-body); line-height: 1;
 }
 .x:hover { background: var(--hover-strong); color: var(--txt); }
@@ -531,7 +537,7 @@ onUnmounted(() => {
 .hero-main { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .hero-num {
   font-size: var(--fs-kpi); font-weight: 700; line-height: 1; letter-spacing: -0.025em;
-  font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+  font-family: var(--font-ui);
 }
 .hero-num.good { color: var(--ok); }
 .hero-num.mid { color: var(--warn); }
@@ -549,7 +555,7 @@ onUnmounted(() => {
 .today-line b.bad { color: var(--txt-3); }
 .feed-wrap {
   position: relative;
-  flex: 1 1 auto; min-height: 46px;
+  flex: 1 1 auto; min-height: 0;
   overflow: hidden;
   border-top: 1px solid var(--line);
   border-radius: 0 0 14px 14px;
@@ -567,7 +573,18 @@ onUnmounted(() => {
 }
 .lf-grid.lf-float tr { animation: feed-in 0.25s ease-out; }
 .lf-grid.lf-float tr.flash { animation: flash 1.2s ease-out, feed-in 0.25s ease-out; }
-.empty { text-align: center; color: var(--txt-3); padding: 5px 0; font-size: var(--fs-label); }
+.empty {
+  display:flex; flex-direction:column; align-items:center; justify-content:center;
+  height:100%; gap:4px; color:var(--txt-2); font-size:var(--fs-label);
+}
+.empty b { color:var(--txt); font-size:var(--fs-body); }
+.pulse { display:flex; gap:3px; height:22px; align-items:center; margin-bottom:3px; }
+.pulse i { width:3px; height:6px; border-radius:2px; background:var(--acc); opacity:.55; }
+.pulse i:nth-child(even) { height:13px; opacity:.75; }
+.pulse i:nth-child(3) { height:21px; opacity:1; }
+.float:has(.sb.open) :is(.hero,.feed-wrap) { visibility:hidden; }
+.float:has(.empty) .hero { padding-bottom:10px; }
+@media (max-height:200px) { .pulse { display:none; } }
 ::-webkit-scrollbar { width: 4px; }
 ::-webkit-scrollbar-thumb { background: var(--scrollbar); border-radius: 2px; }
 
@@ -586,6 +603,8 @@ onUnmounted(() => {
 /* 300px 这一档：右侧脚注省掉「今日」两字，给左侧近 5min 锚点让位 */
 @media (max-width: 330px) {
   .today-pre { display: none; }
+  .bars-foot { gap:3px; }
+  .today-line { font-family:var(--font-ui); }
 }
 /* 300×170 双下限：只压纵向留白，20 桶 × 15s 仍是完整 5 分钟，
    明细区继续可滚动（矮窗下可见 2~3 行是下限本身的物理限制，不靠删信息换空间） */
