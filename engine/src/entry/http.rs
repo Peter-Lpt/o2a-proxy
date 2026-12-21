@@ -18,7 +18,7 @@ use crate::proxy::dispatch_request_as;
 use crate::state::MAX_BODY_SIZE;
 
 use super::app::EntryApp;
-use super::proto::{adapt, entry_known_path, proto_of, token_matches, unsupported_endpoint};
+use super::proto::{adapt, entry_known_path, proto_of, token_matches, unsupported_endpoint, Proto};
 use super::route::{entry_error, err, passthrough_copy, resolve, Route};
 use super::state::EntryState;
 
@@ -34,11 +34,16 @@ fn models_response(es: &EntryState, shape: crate::models::Shape) -> Response {
 }
 
 /// 入口对外提供的人读端点清单（根路径的发现响应与未知路径 404 共用同一份）。
-pub const ENTRY_ENDPOINTS: [&str; 10] = [
+pub const ENTRY_ENDPOINTS: [&str; 15] = [
     "/v1/messages",
     "/v1/messages/count_tokens",
     "/v1/chat/completions",
     "/v1/responses",
+    "/v1/images/generations",
+    "/v1/videos",
+    "/v1/audio/speech",
+    "/v1/audio/transcriptions",
+    "/v1/audio/translations",
     "/v1/models",
     "/_refresh_models",
     "/quota",
@@ -215,6 +220,9 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Respons
         return json_response(&json!({"status": "pricing reloaded"}), StatusCode::OK);
     }
     if method == Method::GET {
+        if crate::video::is_video_path(&path) {
+            return entry_video_get(&es, &path).await;
+        }
         return match path.as_str() {
             "/models" | "/v1/models" => {
                 models_response(&es, crate::models::shape_of(&headers, query.as_deref()))
@@ -255,7 +263,44 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Respons
             StatusCode::METHOD_NOT_ALLOWED,
         );
     }
-    // 明确不支持的上游端点族（embeddings / audio / images / files / batches / moderations …）：
+    // Images 只接入 `/images/generations`（JSON）；edits / variations 是 multipart 端点，
+    // 不支持也不按请求体形状猜。需要编辑时用 generations 的 `image` 字段。
+    if crate::image::is_image_family_path(&path) && !crate::image::is_images_path(&path) {
+        tracing::warn!("[entry] 不支持的图片端点 POST '{path}'：仅支持 /v1/images/generations");
+        return entry_error(err(
+            StatusCode::NOT_FOUND,
+            format!(
+                "endpoint '{path}' is not supported by the unified entry; \
+                 only /v1/images/generations is supported (pass 'image' in the generation request for editing)"
+            ),
+        ));
+    }
+    if crate::video::is_video_path(&path) && !crate::video::is_video_create_path(&path) {
+        tracing::warn!(
+            "[entry] 不支持的视频端点 POST '{path}'：仅支持 POST /v1/videos 与 GET 查询"
+        );
+        return entry_error(err(
+            StatusCode::NOT_FOUND,
+            format!(
+                "endpoint '{path}' is not supported by the unified entry; \
+                 use POST /v1/videos, GET /v1/videos/{{id}} or GET /v1/videos/{{id}}/content"
+            ),
+        ));
+    }
+    if crate::audio::is_audio_path(&path)
+        && !crate::audio::is_audio_speech_path(&path)
+        && !crate::audio::is_audio_multipart_path(&path)
+    {
+        tracing::warn!("[entry] 不支持的音频端点 POST '{path}'");
+        return entry_error(err(
+            StatusCode::NOT_FOUND,
+            format!(
+                "endpoint '{path}' is not supported by the unified entry; \
+                 use /v1/audio/speech, /v1/audio/transcriptions or /v1/audio/translations"
+            ),
+        ));
+    }
+    // 明确不支持的上游端点族（embeddings / audio / files / batches / moderations …）：
     // 入口没有这些协议，若继续走「未知路径 → 按请求体形状」会把非对话请求静默当成
     // chat/responses 打到上游（客户端只会拿到上游的怪异报错，统计里还多一条无意义记录）。
     if let Some(marker) = unsupported_endpoint(&path) {
@@ -266,7 +311,8 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Respons
             StatusCode::NOT_FOUND,
             format!(
                 "endpoint '{path}' is not supported by the unified entry; supported endpoints: \
-                 /v1/messages, /v1/chat/completions, /v1/responses"
+                 /v1/messages, /v1/chat/completions, /v1/responses, /v1/images/generations, \
+                 /v1/videos, /v1/audio/speech, /v1/audio/transcriptions, /v1/audio/translations"
             ),
         ));
     }
@@ -280,20 +326,38 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, req: Request) -> Respons
             )
         }
     };
-    let mut payload: Value = match serde_json::from_slice(&body) {
-        Ok(p) => p,
-        Err(_) => {
-            return json_response(
-                &json!({"type": "error", "error": {"type": "api_error", "message": "invalid json"}}),
-                StatusCode::BAD_REQUEST,
-            )
+    let multipart = crate::audio::is_audio_multipart_path(&path);
+    let content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let mut payload: Value = if multipart {
+        // multipart 没有 JSON 请求体：只抽 model 供路由/协议判定，原 body 留给音频 handler。
+        match crate::audio::multipart_model(&content_type, &body) {
+            Some(m) => json!({"model": m}),
+            None => json!({}),
+        }
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(p) => p,
+            Err(_) => {
+                return json_response(
+                    &json!({"type": "error", "error": {"type": "api_error", "message": "invalid json"}}),
+                    StatusCode::BAD_REQUEST,
+                )
+            }
         }
     };
+    let proto = proto_of(&path, &payload);
     // 遗留的文本补全端点（`/v1/completions` 带 `prompt`）：入口不做 prompt→messages 转换，
     // 此前会被当成 Chat 请求、原样把 `prompt` 打到上游的 /chat/completions（真上游多半 400，
     // 有些还会回一个 Chat 形状的 200，客户端按 text_completion 解析就错了）。这里如实拒绝，
     // 并告诉客户端该用哪个端点 —— 宁可报清楚，也不要静默转发错形状。
-    if payload.get("prompt").is_some() && payload.get("messages").is_none() {
+    if !matches!(proto, Proto::Images | Proto::Videos | Proto::Audio)
+        && payload.get("prompt").is_some()
+        && payload.get("messages").is_none()
+    {
         tracing::warn!(
             "[entry] 遗留文本补全请求 POST '{path}'（body 带 prompt、无 messages）：不支持，返回 404"
         );
@@ -318,7 +382,6 @@ use /v1/chat/completions (or /v1/messages)"
     } else {
         model.clone()
     };
-    let proto = proto_of(&path, &payload);
     // 其它未知路径保持「按请求体形状判定」的兼容行为，但不再静默：记路径与判定结果。
     if !entry_known_path(&path) {
         tracing::warn!(
@@ -342,6 +405,11 @@ use /v1/chat/completions (or /v1/messages)"
     // 统计都跟着这份副本走，于是"入口服务 + 真实成员账号"自然落成一条记录。
     // 成员名另存一份，只用于路由日志 —— 排查时需要知道这次落在哪个转发单元上。
     let member = adapted.name.clone();
+    let member_key = if adapted.id.is_empty() {
+        member.clone()
+    } else {
+        adapted.id.clone()
+    };
     let (entry_id, entry_name) = app.identity();
     adapted.id = entry_id;
     adapted.name = entry_name.clone();
@@ -351,16 +419,31 @@ use /v1/chat/completions (or /v1/messages)"
         // 免得被服务层白名单二次拦下后 clamp 成主模型（别名映射与协议适配照旧生效）。
         passthrough_copy(&mut adapted);
     }
-    let body = match &ext {
-        Some(ext) => {
-            if payload.get("model").and_then(Value::as_str) != Some(ext.as_str()) {
-                if let Some(obj) = payload.as_object_mut() {
-                    obj.insert("model".into(), Value::String(ext.clone()));
+    let body = if multipart {
+        match &ext {
+            Some(ext) => {
+                if crate::audio::multipart_model(&content_type, &body).as_deref()
+                    != Some(ext.as_str())
+                {
+                    crate::audio::rewrite_multipart_model(&content_type, &body, ext).unwrap_or(body)
+                } else {
+                    body
                 }
             }
-            serde_json::to_vec(&payload).unwrap_or(body)
+            None => body,
         }
-        None => body,
+    } else {
+        match &ext {
+            Some(ext) => {
+                if payload.get("model").and_then(Value::as_str) != Some(ext.as_str()) {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("model".into(), Value::String(ext.clone()));
+                    }
+                }
+                serde_json::to_vec(&payload).unwrap_or(body)
+            }
+            None => body,
+        }
     };
     let proto_s = proto.as_str();
     match &ext {
@@ -373,6 +456,9 @@ use /v1/chat/completions (or /v1/messages)"
                     OpenaiApi::AnthropicMessages => "anthropic-messages",
                     OpenaiApi::OpenaiCompletions => "openai-completions",
                     OpenaiApi::OpenaiResponses => "openai-responses",
+                    OpenaiApi::OpenaiImages => "openai-images",
+                    OpenaiApi::OpenaiVideos => "openai-videos",
+                    OpenaiApi::OpenaiAudio => "openai-audio",
                 })
                 .unwrap_or("auto"),
         ),
@@ -381,13 +467,83 @@ use /v1/chat/completions (or /v1/messages)"
             adapted.mode().as_str()
         ),
     }
-    dispatch_request_as(
+    let response = dispatch_request_as(
         es.states[idx].clone(),
         headers,
         &path,
         query.as_deref(),
         body,
         Some(adapted),
+    )
+    .await;
+    if proto == Proto::Videos && crate::video::is_video_create_path(&path) {
+        return crate::video::prefix_video_response(response, &member_key).await;
+    }
+    response
+}
+
+/// 入口的视频查询：video id 带 `<成员服务 id>__o2a__` 前缀，凭前缀找回成员转发单元。
+async fn entry_video_get(es: &EntryState, path: &str) -> Response {
+    let req_start = std::time::Instant::now();
+    let parts = match crate::video::video_get_parts(path) {
+        Some(p) => p,
+        None => {
+            return entry_error(err(
+                StatusCode::NOT_FOUND,
+                format!(
+                    "endpoint '{path}' is not supported by the unified entry; \
+                     use GET /v1/videos/{{id}} or GET /v1/videos/{{id}}/content"
+                ),
+            ))
+        }
+    };
+    let (service_key, upstream_id) = match crate::video::split_entry_video_id(&parts.id) {
+        Some(x) => x,
+        None => {
+            return entry_error(err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "video id '{}' is not an entry video id; use the id returned by this \
+                     entry's POST /v1/videos",
+                    parts.id
+                ),
+            ))
+        }
+    };
+    let idx = es.states.iter().position(|st| {
+        let svc = st.service.read().unwrap_or_else(|e| e.into_inner());
+        svc.id == service_key || svc.name == service_key
+    });
+    let Some(idx) = idx else {
+        return entry_error(err(
+            StatusCode::NOT_FOUND,
+            format!(
+                "video '{0}' not found: no service matches '{service_key}'",
+                parts.id
+            ),
+        ));
+    };
+    let svc = es.states[idx]
+        .service
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if svc.api != Some(OpenaiApi::OpenaiVideos) {
+        return entry_error(err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "服务 '{}' 没有声明视频入口协议（api=openai-videos），不能接 GET /v1/videos/...",
+                svc.name
+            ),
+        ));
+    }
+    crate::video::handle_get(
+        es.states[idx].clone(),
+        &svc,
+        upstream_id,
+        parts.content,
+        Some(service_key),
+        req_start,
     )
     .await
 }

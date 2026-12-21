@@ -1180,6 +1180,8 @@ input[type="checkbox"].cbx.tgl:disabled { opacity: 0.5; cursor: not-allowed; }
 .acc-kind.openai { background: color-mix(in srgb, var(--ok) 12%, transparent); color: var(--ok); }
 .acc-kind.anthropic { background: color-mix(in srgb, var(--warn) 14%, transparent); color: var(--warn); }
 .acc-kind.both { background: var(--acc-2); color: var(--acc); }
+.acc-kind.image { background: var(--acc-2); color: var(--acc); }
+.acc-kind.media { background: var(--acc-2); color: var(--acc); }
 .acc-kind.none { background: var(--ink-3); color: var(--txt-3); }
 /* 三格指标：服务 / 今日 / 本月，与 KPI 的 .kv 同一套语言 */
 .acc-metrics { display: flex; align-items: flex-end; gap: 0; flex: none; }

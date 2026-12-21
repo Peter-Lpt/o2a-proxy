@@ -5,6 +5,68 @@
 
 ## [Unreleased]
 
+### 新增（视频 / 语音：通用媒体模型适配）
+
+- **新增入站协议 `api: openai-videos`**：`POST /v1/videos`（创建）、`GET /v1/videos/{id}`
+  （查询）、`GET /v1/videos/{id}/content`（内容）。上游 `upstream_api: openai-videos`（默认）
+  整包透传，或 `dashscope-videos` 转 DashScope 异步视频任务：创建时补 `X-DashScope-Async: enable`，
+  `prompt` / `input_reference.image_url` / `seconds` / `size` 映射到 `input` 与
+  `parameters.duration|ratio|resolution`，查询 `GET {origin}/api/v1/tasks/{task_id}`，
+  `task_status` 转 OpenAI Video 状态并带 `video_url`。新增 `accounts[].video_url`。
+- **新增入站协议 `api: openai-audio`**：`POST /v1/audio/speech`（JSON → 音频二进制）、
+  `POST /v1/audio/transcriptions`（multipart，`file` 字段）、`POST /v1/audio/translations`
+  （仅 OpenAI 透传）。上游 `openai-audio`（默认）整包透传（transcription 保留原始 multipart
+  字节与 Content-Type）；`dashscope-audio` 转 DashScope TTS（`input` → `input.text`、`voice`、
+  `response_format`→`format` 等；支持 `audio.url` 下载 / `audio.data` base64）与 ASR
+  （`file` → data URI、`prompt` → input_text、`parameters.format/sample_rate/language`，
+  响应转 `text` / `verbose_json` / `srt` / `vtt`）。新增 `accounts[].speech_url`、
+  `accounts[].transcription_url`。
+- **URL 归一化**：`normalize_video_url` / `normalize_speech_url` / `normalize_transcription_url`
+  （显式完整 URL 原样保留；`/chat/completions` 换对应后缀、`/v1` base 自动补后缀；空则从
+  `openai_url` 推导）。`Account::valid()` 也认只有媒体端点的账号。
+- **统一入口**：`Proto::Videos` / `Proto::Audio`；按 `entry.models` 白名单选模型。
+  视频入口创建响应的 `video.id` 带 `<服务id>__o2a__` 前缀（查询/内容靠前缀找回成员服务，
+  请原样使用）；音频 transcription 从 multipart 的 `model` 字段选服务（别名改写只改 model）。
+  非对应协议服务收到媒体路径 400；`/v1/images/edits`、`/v1/videos` 子路径、`/v1/audio/*`
+  不认识路径 404。
+- **桌面端**：服务 `api` / `upstream_api` 下拉新增视频与音频枚举，媒体 api 才显示上游协议；
+  账号页新增 `video_url` / `speech_url` / `transcription_url` 编辑与展示；校验 / 归一化把媒体
+  端点计入「至少一个端点」，媒体服务不再被「必须配置 openai_url」误拦，并默认写对应
+  `upstream_api`。
+- **限制**：视频列表/删除/remix 未接入；`file_id` 不支持（`input_reference.image_url` 可传
+  URL/data URL）；视频/语音不支持 `stream`（DashScope TTS 的 `stream_format=sse`、transcription
+  `stream=true` 明确拒绝）；`dashscope-audio` 不支持 `/v1/audio/translations`。媒体类 `usage`
+  不是统一 token 口径，暂不写入 token 统计。此次**未调用真实模型**，仅本地 mock e2e 与转换单测。
+- **验证**：`cargo test --workspace` 全绿、`cargo check --workspace --all-targets` 通过；
+  desktop `npm run test:units` 与 `npx vue-tsc --noEmit` 通过。
+
+### 新增（图片生成：通用图片模型适配 `/v1/images/generations`）
+
+- **新增 OpenAI Images 兼容入站协议 `api: openai-images`**（独立端口与统一入口均可用，仅同步非流式）：
+  `POST /v1/images/generations`，支持 `prompt`、`image`（单张/多张 URL 或 data URL，图生图用它）、
+  `n`、`size`、`response_format`（`url` / `b64_json`）、`negative_prompt`、`seed`、`prompt_extend`、
+  `prompt_extend_mode`、`enable_thinking`、`watermark`。`/v1/images/edits`、`/v1/images/variations`
+  等 multipart 端点明确 404；非图片服务收到图片路径返回 400 并提示把服务 `api` 设为 `openai-images`，
+  不静默当 chat 处理。`stream: true` 与缺 `prompt` 返回 OpenAI `invalid_request_error`。
+- **两种上游**：`upstream_api: openai-images`（默认，OpenAI Images 兼容整包透传；`image_url` 留空时
+  由 `openai_url` 推导 `/images/generations`）与 `upstream_api: dashscope-images`（转阿里云百炼
+  DashScope 原生 `multimodal-generation`，请求按 `prompt`→`{text}`、`image`→`{image}` 块 + `parameters`
+  映射（`size` 的 `x`→`*`），响应 `output.choices[].message.content[].image` → `{created,data,usage}`；
+  原生错误 `{code,message,request_id}` → OpenAI error）。新增 `accounts[].image_url` 账号字段，
+  `Account::valid()` 也认只有图片端点的账号。
+- **统一入口**：`Proto::Images`，`/v1/images/generations` 按模型名路由并复用服务级白名单 / 别名 /
+  `override_model`；服务未声明 `api=openai-images` 时拒绝。入口 `/` 发现清单同步加该端点。
+- **桌面端**：服务 `api` 选项新增 `openai-images`，`upstream_api` 新增 `openai-images` /
+  `dashscope-images` 并在图片 api 下显示；账号页新增 `image_url` 编辑与展示、第三类端点徽章；
+  保存校验把图片端点计入「至少一个端点」，图片服务不再被「必须配置 openai_url」误拦；保存归一化时
+  图片服务缺省 `upstream_api` 写成 `openai-images`（仍是 OpenAI Images 透传）。
+- **文档**：README 新增「图片生成（通用图片模型适配）」小节（qwen-image-3.0 的 DashScope 原生配置 +
+  curl 示例、两种上游对照、限制）；`config.example.json` 增加 `image_url` 与两种图片服务样例。
+- **限制**：图片 `usage` 是图片计数而非 token，目前不写 token 统计。
+- **验证**：`cargo test --workspace` 全绿；`cargo check --workspace --all-targets` 通过；
+  desktop `npm run test:units` 与 `npx vue-tsc --noEmit` 通过（新增单测覆盖请求/响应转换、路径、
+  配置解析、入口 e2e 路由/拒绝/DashScope 转换）。
+
 ### 变更（聚合页：状态总览、上游退化可见、保存与重启）
 
 - **页面顶部新增「聚合状态」总览**：状态 / 端口 / 参与账号 / 对外名 / 上游名 / 拉取于 六格，

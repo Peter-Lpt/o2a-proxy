@@ -11,7 +11,10 @@ use crate::model::{
     coerce_int, entry_placeholder_account, normalize_pricing_value, truthy, Account, ClientKind,
     ModelPolicy, ModelsMap, PricingMode, Service, ServiceKind, ThinkingMode, UpstreamApi,
 };
-use crate::paths::{normalize_openai_url, resolve_auth_path, resolve_config_path};
+use crate::paths::{
+    normalize_image_url, normalize_openai_url, normalize_speech_url, normalize_transcription_url,
+    normalize_video_url, resolve_auth_path, resolve_config_path,
+};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::fs;
@@ -119,13 +122,32 @@ fn load_config_at_inner(config_path: &Path, writeback: bool) -> Vec<Service> {
                         .get("openai_api_key")
                         .and_then(Value::as_str)
                         .unwrap_or("");
+                    let openai_url = normalize_openai_url(
+                        svc.get("openai_base_url")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                    );
                     let acc = Account {
                         api_key: resolve_api_key(&auth, &id, &name, embedded),
-                        openai_url: normalize_openai_url(
-                            svc.get("openai_base_url")
+                        image_url: normalize_image_url(
+                            svc.get("image_url").and_then(Value::as_str).unwrap_or(""),
+                            &openai_url,
+                        ),
+                        video_url: normalize_video_url(
+                            svc.get("video_url").and_then(Value::as_str).unwrap_or(""),
+                            &openai_url,
+                        ),
+                        speech_url: normalize_speech_url(
+                            svc.get("speech_url").and_then(Value::as_str).unwrap_or(""),
+                            &openai_url,
+                        ),
+                        transcription_url: normalize_transcription_url(
+                            svc.get("transcription_url")
                                 .and_then(Value::as_str)
                                 .unwrap_or(""),
+                            &openai_url,
                         ),
+                        openai_url,
                         anthropic_url: svc
                             .get("anthropic_base_url")
                             .and_then(Value::as_str)
@@ -163,6 +185,12 @@ fn load_config_at_inner(config_path: &Path, writeback: bool) -> Vec<Service> {
             {
                 "openai-responses" => UpstreamApi::OpenaiResponses,
                 "openai-completions" => UpstreamApi::OpenaiCompletions,
+                "openai-images" => UpstreamApi::OpenaiImages,
+                "dashscope-images" => UpstreamApi::DashscopeImages,
+                "openai-videos" => UpstreamApi::OpenaiVideos,
+                "dashscope-videos" => UpstreamApi::DashscopeVideos,
+                "openai-audio" => UpstreamApi::OpenaiAudio,
+                "dashscope-audio" => UpstreamApi::DashscopeAudio,
                 other => {
                     tracing::warn!(
                         "[config] 服务 {} 的 upstream_api '{}' 非法，回退 openai-completions",
@@ -412,6 +440,10 @@ fn load_config_at_inner(config_path: &Path, writeback: bool) -> Vec<Service> {
                     api_key,
                     openai_url: normalize_openai_url(&target),
                     anthropic_url: String::new(),
+                    image_url: String::new(),
+                    video_url: String::new(),
+                    speech_url: String::new(),
+                    transcription_url: String::new(),
                     api: String::new(),
                     quota_source: "auto".to_string(),
                     quota: None,

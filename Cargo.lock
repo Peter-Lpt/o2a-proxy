@@ -823,6 +823,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "base64",
  "chrono",
  "libc",
  "o2a-config",

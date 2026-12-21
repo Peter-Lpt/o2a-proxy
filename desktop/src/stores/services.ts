@@ -94,16 +94,60 @@ export const activeSvcAccount = computed(() => accountById(activeSvc.value?.acco
 export function accKindLabel(acc: any): string {
   const o = !!String(acc?.openai_url || "").trim();
   const a = !!String(acc?.anthropic_url || "").trim();
+  const m = !!String(
+    acc?.image_url || acc?.video_url || acc?.speech_url || acc?.transcription_url || ""
+  ).trim();
   if (o && a) return "双协议";
   if (o) return "OpenAI";
   if (a) return "Anthropic";
+  if (m) return "媒体";
   return "未配置端点";
 }
 
 export function accKindClass(acc: any): string {
   const o = !!String(acc?.openai_url || "").trim();
   const a = !!String(acc?.anthropic_url || "").trim();
-  return o && a ? "both" : o ? "openai" : a ? "anthropic" : "none";
+  const m = !!String(
+    acc?.image_url || acc?.video_url || acc?.speech_url || acc?.transcription_url || ""
+  ).trim();
+  return o && a ? "both" : o ? "openai" : a ? "anthropic" : m ? "media" : "none";
+}
+
+/** 媒体端点：与引擎 normalize_*_url 同口径（显式字段空时由 openai_url 推导）。 */
+function mediaEndpointOf(
+  acc: any,
+  field: "image_url" | "video_url" | "speech_url" | "transcription_url",
+  suffix: string
+): string {
+  const trimSlash = (u: string) => u.replace(/\/+$/, "");
+  const raw = trimSlash(String(acc?.[field] || "").trim());
+  if (raw) {
+    if (raw.endsWith("/chat/completions")) {
+      return raw.slice(0, -"/chat/completions".length) + suffix;
+    }
+    if (raw.endsWith("/v1") || raw.endsWith("/v1beta")) {
+      return raw + suffix;
+    }
+    return raw;
+  }
+  const o = trimSlash(String(acc?.openai_url || "").trim());
+  if (!o) return "";
+  const base = o.endsWith("/chat/completions") ? o.slice(0, -"/chat/completions".length) : o;
+  return base + suffix;
+}
+
+/** 图片生成端点：与引擎 normalize_image_url 同口径（image_url 空时由 openai_url 推导）。 */
+export function imageEndpointOf(acc: any): string {
+  return mediaEndpointOf(acc, "image_url", "/images/generations");
+}
+export function videoEndpointOf(acc: any): string {
+  return mediaEndpointOf(acc, "video_url", "/videos");
+}
+export function speechEndpointOf(acc: any): string {
+  return mediaEndpointOf(acc, "speech_url", "/audio/speech");
+}
+export function transcriptionEndpointOf(acc: any): string {
+  return mediaEndpointOf(acc, "transcription_url", "/audio/transcriptions");
 }
 
 export const accountOptions = computed(() =>
@@ -225,10 +269,19 @@ export const apiOptions = [
   { value: "openai-completions", label: "openai-completions（pi / 常规 Chat，整包透传）" },
   { value: "openai-responses", label: "openai-responses（Codex 专属 Responses）" },
   { value: "anthropic-messages", label: "anthropic-messages（Claude Code）" },
+  { value: "openai-images", label: "openai-images（图片生成 /v1/images/generations）" },
+  { value: "openai-videos", label: "openai-videos（视频生成 /v1/videos）" },
+  { value: "openai-audio", label: "openai-audio（语音合成 /v1/audio/speech · 识别 /v1/audio/transcriptions）" },
 ];
 export const upstreamApiOptions = [
   { value: "openai-completions", label: "openai-completions（上游只支持 Chat → 自动转换）" },
   { value: "openai-responses", label: "openai-responses（上游原生支持 Responses，如 DeepSeek → 整包透传）" },
+  { value: "openai-images", label: "openai-images（上游 OpenAI Images 兼容 → 整包透传）" },
+  { value: "dashscope-images", label: "dashscope-images（上游 DashScope 原生 multimodal-generation → 转协议）" },
+  { value: "openai-videos", label: "openai-videos（上游 OpenAI Videos 兼容 → 整包透传）" },
+  { value: "dashscope-videos", label: "dashscope-videos（上游 DashScope 异步视频任务 → 转协议）" },
+  { value: "openai-audio", label: "openai-audio（上游 OpenAI Audio 兼容 → 整包透传）" },
+  { value: "dashscope-audio", label: "dashscope-audio（上游 DashScope TTS / ASR 原生 → 转协议）" },
 ];
 export const thinkingOptions = [
   { value: "auto", label: "auto（按上游自动推断）" },
@@ -245,6 +298,9 @@ export const entryProto = computed(() => {
   if (api === "anthropic-messages") return "入口 /v1/messages（Anthropic Messages）";
   if (api === "openai-responses") return "入口 /v1/responses（OpenAI Responses）";
   if (api === "openai-completions") return "入口 /chat/completions（Chat Completions）";
+  if (api === "openai-images") return "入口 /v1/images/generations（OpenAI Images）";
+  if (api === "openai-videos") return "入口 /v1/videos（OpenAI Videos）";
+  if (api === "openai-audio") return "入口 /v1/audio/speech · /v1/audio/transcriptions（OpenAI Audio）";
   const c = activeSvc.value?.client || "auto";
   if (c === "anthropic") return "入口 /v1/messages（Anthropic Messages）";
   if (c === "openai") return "入口 /v1/responses · /chat/completions（OpenAI 兼容）";
@@ -276,6 +332,32 @@ export const outHint = computed(() => {
       : o
         ? `入口 /v1/messages → 出口 ${o}（转换发送）`
         : "⚠ 该账号未配置任何端点";
+  }
+  if (api === "openai-images") {
+    const i = imageEndpointOf(acc);
+    if (!i) return "⚠ 该账号未配置图片端点（image_url，或可用 openai_url 推导）";
+    const up = s.upstream_api || "openai-images";
+    return up === "dashscope-images"
+      ? `入口 Images → 出口 ${i}（转 DashScope 原生 multimodal-generation）`
+      : `入口 Images → 出口 ${i}（OpenAI Images 整包透传）`;
+  }
+  if (api === "openai-videos") {
+    const v = videoEndpointOf(acc);
+    if (!v) return "⚠ 该账号未配置视频端点（video_url，或可用 openai_url 推导）";
+    const up = s.upstream_api || "openai-videos";
+    return up === "dashscope-videos"
+      ? `入口 Videos → 出口 ${v}（转 DashScope 异步视频任务）`
+      : `入口 Videos → 出口 ${v}（OpenAI Videos 整包透传）`;
+  }
+  if (api === "openai-audio") {
+    const sp = speechEndpointOf(acc);
+    const tr = transcriptionEndpointOf(acc);
+    if (!sp && !tr) {
+      return "⚠ 该账号未配置音频端点（speech_url / transcription_url，或可用 openai_url 推导）";
+    }
+    const up = s.upstream_api || "openai-audio";
+    const how = up === "dashscope-audio" ? "转 DashScope 原生协议" : "OpenAI Audio 整包透传";
+    return `入口 Audio → 出口 speech ${sp || "未配置"} · transcriptions ${tr || "未配置"}（${how}）`;
   }
   // auto
   if (a) return `自动识别 → Claude 透传 ${a}；Codex 请求需 OpenAI 端点`;

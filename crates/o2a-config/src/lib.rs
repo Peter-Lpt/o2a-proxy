@@ -28,6 +28,7 @@ pub use model::{
     PricingMode, Service, ServiceKind, ThinkingMode, UpstreamApi,
 };
 pub use paths::{
-    normalize_openai_url, resolve_auth_path, resolve_config_path, resolve_data_file_path,
+    normalize_image_url, normalize_openai_url, normalize_speech_url, normalize_transcription_url,
+    normalize_video_url, resolve_auth_path, resolve_config_path, resolve_data_file_path,
     resolve_plans_path, resolve_pricing_path, responses_url,
 };

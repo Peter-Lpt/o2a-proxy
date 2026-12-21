@@ -4,7 +4,10 @@ use super::auth::resolve_api_key;
 use crate::model::{
     normalize_pricing_value, truthy, Account, AccountDefaults, OpenaiApi, ThinkingMode,
 };
-use crate::paths::normalize_openai_url;
+use crate::paths::{
+    normalize_image_url, normalize_openai_url, normalize_speech_url, normalize_transcription_url,
+    normalize_video_url,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -88,6 +91,9 @@ pub fn parse_openai_api(s: &str, svc_name: &str) -> Option<OpenaiApi> {
         "anthropic-messages" => Some(OpenaiApi::AnthropicMessages),
         "openai-completions" => Some(OpenaiApi::OpenaiCompletions),
         "openai-responses" => Some(OpenaiApi::OpenaiResponses),
+        "openai-images" => Some(OpenaiApi::OpenaiImages),
+        "openai-videos" => Some(OpenaiApi::OpenaiVideos),
+        "openai-audio" => Some(OpenaiApi::OpenaiAudio),
         _ => {
             tracing::warn!(
                 "[config] 服务 {} 的 api '{}' 不是已知协议，回退 auto",
@@ -129,11 +135,29 @@ pub fn parse_accounts(config: &Value, auth: &HashMap<String, String>) -> Vec<Acc
                 });
             let embedded = a.get("api_key").and_then(Value::as_str).unwrap_or("");
             let name_for_warn = name.clone();
+            let openai_url =
+                normalize_openai_url(a.get("openai_url").and_then(Value::as_str).unwrap_or(""));
             Account {
                 api_key: resolve_api_key(auth, &id, &name, embedded),
-                openai_url: normalize_openai_url(
-                    a.get("openai_url").and_then(Value::as_str).unwrap_or(""),
+                image_url: normalize_image_url(
+                    a.get("image_url").and_then(Value::as_str).unwrap_or(""),
+                    &openai_url,
                 ),
+                video_url: normalize_video_url(
+                    a.get("video_url").and_then(Value::as_str).unwrap_or(""),
+                    &openai_url,
+                ),
+                speech_url: normalize_speech_url(
+                    a.get("speech_url").and_then(Value::as_str).unwrap_or(""),
+                    &openai_url,
+                ),
+                transcription_url: normalize_transcription_url(
+                    a.get("transcription_url")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                    &openai_url,
+                ),
+                openai_url,
                 anthropic_url: a
                     .get("anthropic_url")
                     .and_then(Value::as_str)

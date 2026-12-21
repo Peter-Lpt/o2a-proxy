@@ -36,6 +36,9 @@
 //! | Claude Code / pi(anthropic) | `/v1/messages`（含 `/count_tokens`） | Anthropic Messages |
 //! | pi(openai) / 通用 SDK | `/v1/chat/completions` | OpenAI Chat |
 //! | Codex | `/v1/responses` | OpenAI Responses |
+//! | 图片客户端（OpenAI Images 兼容） | `/v1/images/generations` | OpenAI Images |
+//! | 视频客户端（OpenAI Videos 兼容） | `/v1/videos`、`/v1/videos/{id}`、`/v1/videos/{id}/content` | OpenAI Videos |
+//! | 语音客户端（OpenAI Audio 兼容） | `/v1/audio/speech`、`/v1/audio/transcriptions`、`/v1/audio/translations` | OpenAI Audio |
 //! 服务侧上游协议由账号与服务声明决定（与独立端口今天的行为一一对应）：
 //! | 服务声明 | 上游 | Anthropic 入站 | Chat 入站 | Responses 入站 |
 //! |---|---|---|---|---|
@@ -44,6 +47,13 @@
 //! | `api: openai-responses` | OpenAI Responses | ✗（无 Anthropic→Responses） | ✗（无 Chat→Responses） | Responses 透传 |
 //! | `api: openai-responses` + `upstream_api: openai-completions` | OpenAI Chat | Claude 转换 | Chat 透传 | Responses→Chat |
 //! | 未声明 `api`（auto） | 按端点推导 | 与独立端口一致 | 与独立端口一致 | 与独立端口一致 |
+//! 媒体协议各占一条：服务必须声明 `api: openai-images` 才接 `/v1/images/generations`
+//! （上游 `openai-images` 透传或 `dashscope-images` 转原生）；`api: openai-videos` 才接
+//! `/v1/videos`（`openai-videos` / `dashscope-videos`）；`api: openai-audio` 才接
+//! `/v1/audio/*`（`openai-audio` / `dashscope-audio`），其它服务收到这些路径 400。
+//! `/v1/images/edits`、`/v1/images/variations` 等未接入路径明确 404。
+//! 入口的视频查询没有 model 字段：创建响应里的 `video.id` 带成员服务 id / 显示名 +
+//! `__o2a__` 前缀，`GET /v1/videos/{id}[/content]` 靠前缀回找服务后去掉前缀请求上游。
 //! 关键不变式：**服务自身配置已经能服务的协议一字不改**（`adapt` 只在
 //! 「服务自己解析出来的模式与入站协议不匹配」时才追加 `api` + `mode_override` 覆盖），
 //! 因此入口转发与独立端口直连在共同支持的路由上语义等价（差分测试保护）。
@@ -51,7 +61,7 @@
 //! 入口路径不静默改写模型名：白名单外的名字拒绝（400 + 最接近候选），
 //! 服务名（对非钉选服务）也不再被 clamp 成主模型 —— 缺省 `reject`。
 //! ## 未知 POST 路径
-//! 明确不支持的上游端点族（embeddings / audio / images / files / batches / moderations …）
+//! 明确不支持的上游端点族（embeddings / files / batches / moderations …）
 //! 直接 404，不按请求体形状转发；其余未知路径维持「按请求体形状判定」的兼容行为，
 //! 但记一条 warn（路径 + 判定结果），不再静默改写。
 //! ## 鉴权

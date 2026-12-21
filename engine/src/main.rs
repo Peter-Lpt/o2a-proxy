@@ -7,6 +7,7 @@
 //!   o2a-engine --entry [--entry-port <N>] [--entry-accounts a,b]
 //!       兼容路径：等价于按入口服务启动，此处仅覆盖端口与参与账号（缺省沿用配置）
 
+mod audio;
 mod auth;
 mod claude;
 mod codex;
@@ -16,6 +17,7 @@ mod entry;
 mod entry_tests;
 mod forward;
 mod handlers;
+mod image;
 #[cfg(test)]
 mod m4_tests;
 mod m5_quota;
@@ -33,6 +35,7 @@ mod tests;
 #[cfg(test)]
 mod testutil;
 mod upstream;
+mod video;
 
 use std::process::ExitCode;
 use std::sync::Arc;

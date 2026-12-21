@@ -25,14 +25,29 @@ pub enum OpenaiApi {
     AnthropicMessages,
     OpenaiCompletions,
     OpenaiResponses,
+    OpenaiImages,
+    OpenaiVideos,
+    OpenaiAudio,
 }
 
-/// 上游原生协议（配合 api=openai-responses 使用）。
+/// 上游原生协议（配合 api=openai-responses / openai-images 使用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UpstreamApi {
     #[default]
     OpenaiCompletions,
     OpenaiResponses,
+    /// OpenAI Images 兼容协议（`/images/generations` 整包透传）
+    OpenaiImages,
+    /// 阿里云百炼 DashScope 原生 `multimodal-generation` 协议
+    DashscopeImages,
+    /// OpenAI Videos 兼容协议
+    OpenaiVideos,
+    /// 阿里云百炼 DashScope 原生视频生成（异步任务）
+    DashscopeVideos,
+    /// OpenAI Audio 兼容协议（speech + transcriptions/translations）
+    OpenaiAudio,
+    /// 阿里云百炼 DashScope 原生 TTS / ASR
+    DashscopeAudio,
 }
 
 /// 思考深度透传模式（`auto`/`on`/`off`）。
@@ -61,6 +76,9 @@ pub enum DispatchMode {
     Claude,
     Codex,
     Direct,
+    Images,
+    Videos,
+    Audio,
     Auto,
 }
 
@@ -70,6 +88,9 @@ impl DispatchMode {
             DispatchMode::Claude => "claude",
             DispatchMode::Codex => "codex",
             DispatchMode::Direct => "direct",
+            DispatchMode::Images => "images",
+            DispatchMode::Videos => "videos",
+            DispatchMode::Audio => "audio",
             DispatchMode::Auto => "auto",
         }
     }
@@ -108,6 +129,14 @@ pub struct Account {
     pub api_key: String,
     pub openai_url: String,
     pub anthropic_url: String,
+    /// 图片生成端点（完整 URL）；空 = 按 openai_url 推导 `/images/generations`
+    pub image_url: String,
+    /// 视频生成端点（完整 URL）；空 = 按 openai_url 推导 `/videos`
+    pub video_url: String,
+    /// 语音合成端点（完整 URL）；空 = 按 openai_url 推导 `/audio/speech`
+    pub speech_url: String,
+    /// 语音识别端点（完整 URL）；空 = 按 openai_url 推导 `/audio/transcriptions`
+    pub transcription_url: String,
     /// 账号级默认入口协议（可被 services[].api 覆盖），空 = 未声明
     pub api: String,
     /// 额度来源：auto | openrouter | anthropic | codex | zen | local | manual | none
@@ -130,9 +159,14 @@ impl Account {
         }
     }
 
-    /// 账号是否可服务：有 key 且至少一个端点。
+    /// 账号是否可服务：有 key 且至少一个端点（图片 / 视频 / 音频端点也算，可以不配文本端点）。
     pub fn valid(&self) -> bool {
-        self.kind() != AccountKind::Invalid && !self.api_key.is_empty()
+        (self.kind() != AccountKind::Invalid
+            || !self.image_url.is_empty()
+            || !self.video_url.is_empty()
+            || !self.speech_url.is_empty()
+            || !self.transcription_url.is_empty())
+            && !self.api_key.is_empty()
     }
 }
 
@@ -183,6 +217,10 @@ pub fn entry_placeholder_account(name: &str) -> Account {
         api_key: String::new(),
         openai_url: String::new(),
         anthropic_url: String::new(),
+        image_url: String::new(),
+        video_url: String::new(),
+        speech_url: String::new(),
+        transcription_url: String::new(),
         api: String::new(),
         quota_source: "none".to_string(),
         quota: None,
@@ -305,6 +343,9 @@ impl Service {
                     }
                 }
                 OpenaiApi::OpenaiCompletions | OpenaiApi::OpenaiResponses => DispatchMode::Codex,
+                OpenaiApi::OpenaiImages => DispatchMode::Images,
+                OpenaiApi::OpenaiVideos => DispatchMode::Videos,
+                OpenaiApi::OpenaiAudio => DispatchMode::Audio,
             };
         }
         match self.client {
@@ -320,12 +361,14 @@ impl Service {
         }
     }
 
-    /// 出口端点（完整 URL）。direct 用 anthropic 端点，其余用 openai 端点。
+    /// 出口端点（完整 URL）。direct 用 anthropic 端点，images 用图片端点，其余用 openai 端点。
     pub fn target_url(&self) -> &str {
-        if self.mode() == DispatchMode::Direct {
-            &self.account.anthropic_url
-        } else {
-            &self.account.openai_url
+        match self.mode() {
+            DispatchMode::Direct => &self.account.anthropic_url,
+            DispatchMode::Images => &self.account.image_url,
+            DispatchMode::Videos => &self.account.video_url,
+            DispatchMode::Audio => &self.account.speech_url,
+            _ => &self.account.openai_url,
         }
     }
 

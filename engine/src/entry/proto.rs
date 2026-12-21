@@ -16,6 +16,9 @@ pub enum Proto {
     Anthropic,
     Chat,
     Responses,
+    Images,
+    Videos,
+    Audio,
 }
 
 impl Proto {
@@ -24,6 +27,9 @@ impl Proto {
             Proto::Anthropic => "anthropic-messages",
             Proto::Chat => "openai-chat",
             Proto::Responses => "openai-responses",
+            Proto::Images => "openai-images",
+            Proto::Videos => "openai-videos",
+            Proto::Audio => "openai-audio",
         }
     }
 }
@@ -39,6 +45,15 @@ pub fn proto_of(path: &str, payload: &Value) -> Proto {
     }
     if p.contains("/completions") || p.contains("/chat") {
         return Proto::Chat;
+    }
+    if crate::image::is_images_path(path) {
+        return Proto::Images;
+    }
+    if crate::video::is_video_path(path) {
+        return Proto::Videos;
+    }
+    if crate::audio::is_audio_path(path) {
+        return Proto::Audio;
     }
     // 无路径线索（自定义端点）：按请求体形状，复用 detect_client 的判定族
     if payload.get("input").is_some() && payload.get("messages").is_none() {
@@ -66,6 +81,13 @@ const UNSUPPORTED_ENDPOINT_MARKERS: [&str; 10] = [
 
 /// 路径是否命中明确不支持的上游端点族（返回命中的关键字，供日志说明）。
 pub(super) fn unsupported_endpoint(path: &str) -> Option<&'static str> {
+    // Images 生成协议已接入；它的 edits / variations 等由入口单独提示。
+    if crate::image::is_images_path(path)
+        || crate::video::is_video_path(path)
+        || crate::audio::is_audio_path(path)
+    {
+        return None;
+    }
     let p = path.to_ascii_lowercase();
     UNSUPPORTED_ENDPOINT_MARKERS
         .iter()
@@ -81,6 +103,9 @@ pub(super) fn entry_known_path(path: &str) -> bool {
         || p.contains("/responses")
         || p.contains("/completions")
         || p.contains("/chat")
+        || crate::image::is_images_path(path)
+        || crate::video::is_video_path(path)
+        || crate::audio::is_audio_path(path)
 }
 
 /// 逐 token 常量时间比较：任一命中即放行（语义与单服务 auth 一致）。
@@ -103,6 +128,37 @@ fn target(svc: &Service, proto: Proto) -> Result<(DispatchMode, OpenaiApi), Reso
     let has_openai = !svc.account.openai_url.is_empty();
     let has_anthropic = matches!(svc.kind(), AccountKind::Anthropic | AccountKind::Both);
     let resp_upstream = svc.upstream_api == UpstreamApi::OpenaiResponses;
+    // 图片服务只接图片端点；不要拿它的账号凭证把 chat/Anthropic 请求顺手转发出去。
+    if proto != Proto::Images && svc.api == Some(OpenaiApi::OpenaiImages) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "服务 '{}' 声明的是图片入口协议（api=openai-images），只接 /v1/images/generations；\
+                 请改用聊天服务，或为这个服务另建一条文本协议的转发单元",
+                svc.name
+            ),
+        ));
+    }
+    if proto != Proto::Videos && svc.api == Some(OpenaiApi::OpenaiVideos) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "服务 '{}' 声明的是视频入口协议（api=openai-videos），只接 /v1/videos；\
+                 请改用其他服务或为视频另建一条转发单元",
+                svc.name
+            ),
+        ));
+    }
+    if proto != Proto::Audio && svc.api == Some(OpenaiApi::OpenaiAudio) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "服务 '{}' 声明的是音频入口协议（api=openai-audio），只接 /v1/audio/*；\
+                 请改用其他服务或为音频另建一条转发单元",
+                svc.name
+            ),
+        ));
+    }
     match proto {
         Proto::Anthropic => {
             // 原生 Anthropic 端点可用，且服务没有明确声明「走 OpenAI chat 上游」→ 直连透传
@@ -164,6 +220,45 @@ fn target(svc: &Service, proto: Proto) -> Result<(DispatchMode, OpenaiApi), Reso
             }
             Ok((DispatchMode::Codex, OpenaiApi::OpenaiResponses))
         }
+        Proto::Images => {
+            if svc.api != Some(OpenaiApi::OpenaiImages) {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "服务 '{}' 没有声明图片入口协议（api=openai-images），无法接 /v1/images/generations；\
+                         请在服务配置里把 api 设为 openai-images",
+                        svc.name
+                    ),
+                ));
+            }
+            Ok((DispatchMode::Images, OpenaiApi::OpenaiImages))
+        }
+        Proto::Videos => {
+            if svc.api != Some(OpenaiApi::OpenaiVideos) {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "服务 '{}' 没有声明视频入口协议（api=openai-videos），无法接 /v1/videos；\
+                         请在服务配置里把 api 设为 openai-videos",
+                        svc.name
+                    ),
+                ));
+            }
+            Ok((DispatchMode::Videos, OpenaiApi::OpenaiVideos))
+        }
+        Proto::Audio => {
+            if svc.api != Some(OpenaiApi::OpenaiAudio) {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "服务 '{}' 没有声明音频入口协议（api=openai-audio），无法接 /v1/audio/*；\
+                         请在服务配置里把 api 设为 openai-audio",
+                        svc.name
+                    ),
+                ));
+            }
+            Ok((DispatchMode::Audio, OpenaiApi::OpenaiAudio))
+        }
     }
 }
 
@@ -184,6 +279,9 @@ pub(crate) fn adapt(
         Proto::Anthropic => true,
         Proto::Chat => svc.api != Some(OpenaiApi::OpenaiResponses),
         Proto::Responses => svc.api != Some(OpenaiApi::OpenaiCompletions),
+        Proto::Images => svc.api == Some(OpenaiApi::OpenaiImages),
+        Proto::Videos => svc.api == Some(OpenaiApi::OpenaiVideos),
+        Proto::Audio => svc.api == Some(OpenaiApi::OpenaiAudio),
     };
     if already == Some(mode) && branch_ok {
         return Ok(svc.clone());

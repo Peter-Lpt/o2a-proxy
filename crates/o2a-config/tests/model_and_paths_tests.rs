@@ -7,10 +7,12 @@ use std::sync::Mutex;
 use serde_json::json;
 
 use o2a_config::{
-    load_accounts_at, load_auth_from, load_config_at, new_service_id, normalize_openai_url,
-    normalize_pricing_value, resolve_api_key, resolve_auth_path, resolve_plans_path,
-    resolve_pricing_path, responses_url, Account, ClientKind, DispatchMode, ModelPolicy, OpenaiApi,
-    PricingMode, Service, ServiceKind, ThinkingMode, UpstreamApi, ENTRY_SERVICE_ID,
+    load_accounts_at, load_auth_from, load_config_at, new_service_id, normalize_image_url,
+    normalize_openai_url, normalize_pricing_value, normalize_speech_url,
+    normalize_transcription_url, normalize_video_url, parse_openai_api, resolve_api_key,
+    resolve_auth_path, resolve_plans_path, resolve_pricing_path, responses_url, Account,
+    ClientKind, DispatchMode, ModelPolicy, OpenaiApi, PricingMode, Service, ServiceKind,
+    ThinkingMode, UpstreamApi, ENTRY_SERVICE_ID,
 };
 
 fn make_account(openai_url: &str, anthropic_url: &str) -> Account {
@@ -20,6 +22,10 @@ fn make_account(openai_url: &str, anthropic_url: &str) -> Account {
         api_key: "k".to_string(),
         openai_url: normalize_openai_url(openai_url),
         anthropic_url: anthropic_url.to_string(),
+        image_url: String::new(),
+        video_url: String::new(),
+        speech_url: String::new(),
+        transcription_url: String::new(),
         api: String::new(),
         quota_source: "auto".to_string(),
         quota: None,
@@ -292,6 +298,196 @@ fn test_normalize_openai_url() {
         normalize_openai_url("  https://y.example.com/  "),
         "https://y.example.com/chat/completions"
     );
+}
+
+#[test]
+fn test_normalize_image_url() {
+    assert_eq!(
+        normalize_image_url("", "https://x.example.com/v1/chat/completions"),
+        "https://x.example.com/v1/images/generations"
+    );
+    assert_eq!(
+        normalize_image_url("", "https://x.example.com/v1"),
+        "https://x.example.com/v1/images/generations"
+    );
+    assert_eq!(normalize_image_url("", ""), "");
+    assert_eq!(
+        normalize_image_url("https://x.example.com/v1/images/generations/", ""),
+        "https://x.example.com/v1/images/generations"
+    );
+    assert_eq!(
+        normalize_image_url("https://x.example.com/v1/chat/completions", ""),
+        "https://x.example.com/v1/images/generations"
+    );
+    assert_eq!(
+        normalize_image_url("https://x.example.com/compatible-mode/v1", ""),
+        "https://x.example.com/compatible-mode/v1/images/generations"
+    );
+    // DashScope 原生完整端点是 `/generation` 结尾，必须原样保留
+    let native =
+        "https://dashscope.example.com/api/v1/services/aigc/multimodal-generation/generation";
+    assert_eq!(normalize_image_url(native, ""), native);
+}
+
+#[test]
+fn test_openai_images_protocol_and_dispatch_mode() {
+    assert_eq!(
+        parse_openai_api("openai-images", "s"),
+        Some(OpenaiApi::OpenaiImages)
+    );
+    let mut svc = make_service(make_account("", ""), ClientKind::Auto);
+    svc.api = Some(OpenaiApi::OpenaiImages);
+    assert_eq!(svc.mode(), DispatchMode::Images);
+    assert_eq!(svc.mode().as_str(), "images");
+    assert_eq!(UpstreamApi::default(), UpstreamApi::OpenaiCompletions);
+}
+
+#[test]
+fn test_load_config_parses_image_endpoint_and_upstream() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("config.json");
+    fs::write(
+        &p,
+        json!({
+            "accounts": [
+                {
+                    "id": "acc-1", "name": "img", "api_key": "k",
+                    "image_url": "https://dashscope.example.com/api/v1/services/aigc/multimodal-generation/generation"
+                },
+                {
+                    "id": "acc-2", "name": "img2", "api_key": "k",
+                    "openai_url": "https://x.example.com/v1"
+                }
+            ],
+            "services": [
+                {
+                    "comment": "img-svc", "account": "acc-1", "api": "openai-images",
+                    "upstream_api": "dashscope-images", "listen_address": 18100,
+                    "model": "qwen-image-3.0"
+                },
+                {
+                    "comment": "img-svc2", "account": "acc-2", "api": "openai-images",
+                    "listen_address": 18101, "model": "gpt-image-1"
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let services = load_config_at(&p);
+    let a = services.iter().find(|s| s.name == "img-svc").unwrap();
+    assert_eq!(a.api, Some(OpenaiApi::OpenaiImages));
+    assert_eq!(a.upstream_api, UpstreamApi::DashscopeImages);
+    assert_eq!(
+        a.account.image_url,
+        "https://dashscope.example.com/api/v1/services/aigc/multimodal-generation/generation"
+    );
+    assert!(a.account.valid(), "只有图片端点的账号也应可服务");
+    let b = services.iter().find(|s| s.name == "img-svc2").unwrap();
+    assert_eq!(
+        b.upstream_api,
+        UpstreamApi::OpenaiCompletions,
+        "缺省沿用透传"
+    );
+    assert_eq!(
+        b.account.image_url,
+        "https://x.example.com/v1/images/generations"
+    );
+}
+
+#[test]
+fn test_normalize_media_urls() {
+    assert_eq!(
+        normalize_video_url("", "https://x.example.com/v1/chat/completions"),
+        "https://x.example.com/v1/videos"
+    );
+    assert_eq!(
+        normalize_video_url("", "https://x.example.com/v1"),
+        "https://x.example.com/v1/videos"
+    );
+    let native_video =
+        "https://dashscope.example.com/api/v1/services/aigc/video-generation/video-synthesis";
+    assert_eq!(normalize_video_url(native_video, ""), native_video);
+    assert_eq!(
+        normalize_speech_url("", "https://x.example.com/v1/chat/completions"),
+        "https://x.example.com/v1/audio/speech"
+    );
+    let native_tts = "https://dashscope.example.com/api/v1/services/audio/tts/SpeechSynthesizer";
+    assert_eq!(normalize_speech_url(native_tts, ""), native_tts);
+    assert_eq!(
+        normalize_transcription_url("", "https://x.example.com/v1/chat/completions"),
+        "https://x.example.com/v1/audio/transcriptions"
+    );
+    let native_asr =
+        "https://dashscope.example.com/api/v1/services/aigc/multimodal-generation/generation";
+    assert_eq!(normalize_transcription_url(native_asr, ""), native_asr);
+}
+
+#[test]
+fn test_video_audio_protocols_and_dispatch_modes() {
+    assert_eq!(
+        parse_openai_api("openai-videos", "s"),
+        Some(OpenaiApi::OpenaiVideos)
+    );
+    assert_eq!(
+        parse_openai_api("openai-audio", "s"),
+        Some(OpenaiApi::OpenaiAudio)
+    );
+    let mut svc = make_service(make_account("", ""), ClientKind::Auto);
+    svc.api = Some(OpenaiApi::OpenaiVideos);
+    assert_eq!(svc.mode(), DispatchMode::Videos);
+    assert_eq!(svc.mode().as_str(), "videos");
+    svc.api = Some(OpenaiApi::OpenaiAudio);
+    assert_eq!(svc.mode(), DispatchMode::Audio);
+    assert_eq!(svc.mode().as_str(), "audio");
+}
+
+#[test]
+fn test_load_config_parses_video_audio_endpoints() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("config.json");
+    fs::write(
+        &p,
+        json!({
+            "accounts": [{
+                "id": "acc-1", "name": "media", "api_key": "k",
+                "video_url": "https://dashscope.example.com/api/v1/services/aigc/video-generation/video-synthesis",
+                "speech_url": "https://dashscope.example.com/api/v1/services/audio/tts/SpeechSynthesizer",
+                "transcription_url": "https://dashscope.example.com/api/v1/services/aigc/multimodal-generation/generation"
+            }],
+            "services": [
+                {
+                    "comment": "video", "account": "acc-1", "api": "openai-videos",
+                    "upstream_api": "dashscope-videos", "listen_address": 18110,
+                    "model": "qwen-video"
+                },
+                {
+                    "comment": "audio", "account": "acc-1", "api": "openai-audio",
+                    "upstream_api": "dashscope-audio", "listen_address": 18111,
+                    "model": "qwen-audio"
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let services = load_config_at(&p);
+    let v = services.iter().find(|s| s.name == "video").unwrap();
+    assert_eq!(v.api, Some(OpenaiApi::OpenaiVideos));
+    assert_eq!(v.upstream_api, UpstreamApi::DashscopeVideos);
+    assert!(v.account.valid(), "只有视频/音频端点的账号也应可服务");
+    assert_eq!(
+        v.account.video_url,
+        "https://dashscope.example.com/api/v1/services/aigc/video-generation/video-synthesis"
+    );
+    let a = services.iter().find(|s| s.name == "audio").unwrap();
+    assert_eq!(a.api, Some(OpenaiApi::OpenaiAudio));
+    assert_eq!(a.upstream_api, UpstreamApi::DashscopeAudio);
+    assert!(a.account.speech_url.ends_with("/SpeechSynthesizer"));
+    assert!(a
+        .account
+        .transcription_url
+        .ends_with("/multimodal-generation/generation"));
 }
 
 #[test]

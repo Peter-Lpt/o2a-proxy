@@ -26,6 +26,7 @@ sha2 = "0.10"
 socket2 = "0.5"
 tokio-stream = "0.1"
 chrono = { workspace = true }
+base64 = "0.22"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

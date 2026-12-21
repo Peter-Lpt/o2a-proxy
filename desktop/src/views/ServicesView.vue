@@ -148,6 +148,22 @@
                 <span class="ep-lbl"><i class="ep-dot" :class="activeSvcAccount.anthropic_url ? 'an' : 'off'"></i>ANT</span>
                 <span class="acc-mini-ep" :class="{ none: !activeSvcAccount.anthropic_url }">{{ activeSvcAccount.anthropic_url || "未配置" }}</span>
               </div>
+              <div :title="activeSvcAccount.image_url || '未配置 Images 端点（可由 openai_url 推导）'">
+                <span class="ep-lbl"><i class="ep-dot" :class="activeSvcAccount.image_url ? 'oa' : 'off'"></i>IMG</span>
+                <span class="acc-mini-ep" :class="{ none: !activeSvcAccount.image_url }">{{ activeSvcAccount.image_url || "未配置（可推导）" }}</span>
+              </div>
+              <div :title="activeSvcAccount.video_url || '未配置 Videos 端点（可由 openai_url 推导）'">
+                <span class="ep-lbl"><i class="ep-dot" :class="activeSvcAccount.video_url ? 'oa' : 'off'"></i>VID</span>
+                <span class="acc-mini-ep" :class="{ none: !activeSvcAccount.video_url }">{{ activeSvcAccount.video_url || "未配置（可推导）" }}</span>
+              </div>
+              <div :title="activeSvcAccount.speech_url || '未配置 TTS 端点（可由 openai_url 推导）'">
+                <span class="ep-lbl"><i class="ep-dot" :class="activeSvcAccount.speech_url ? 'oa' : 'off'"></i>TTS</span>
+                <span class="acc-mini-ep" :class="{ none: !activeSvcAccount.speech_url }">{{ activeSvcAccount.speech_url || "未配置（可推导）" }}</span>
+              </div>
+              <div :title="activeSvcAccount.transcription_url || '未配置 ASR 端点（可由 openai_url 推导）'">
+                <span class="ep-lbl"><i class="ep-dot" :class="activeSvcAccount.transcription_url ? 'oa' : 'off'"></i>ASR</span>
+                <span class="acc-mini-ep" :class="{ none: !activeSvcAccount.transcription_url }">{{ activeSvcAccount.transcription_url || "未配置（可推导）" }}</span>
+              </div>
             </div>
           </div>
           <label>备注 comment
@@ -166,8 +182,8 @@
             <label>入口协议 api
               <SelectBox v-model="activeSvc.api" :options="apiOptions" placeholder="默认（回退 client/自动识别）" allow-custom :disabled="activeSvcRunning" />
             </label>
-            <label v-if="activeSvc.api === 'openai-responses'" class="upstream-api-label" title="上游原生支持 Responses 时选透传">上游协议 upstream_api
-              <SelectBox v-model="activeSvc.upstream_api" :options="upstreamApiOptions" :disabled="activeSvcRunning" />
+            <label v-if="activeSvc.api === 'openai-responses' || activeSvc.api === 'openai-images' || activeSvc.api === 'openai-videos' || activeSvc.api === 'openai-audio'" class="upstream-api-label" title="上游原生协议：可透传或转协议">上游协议 upstream_api
+              <SelectBox v-model="activeSvc.upstream_api" :options="upstreamApiOptions" :placeholder="activeSvc.api === 'openai-images' ? 'openai-images（默认，整包透传）' : activeSvc.api === 'openai-videos' ? 'openai-videos（默认，整包透传）' : activeSvc.api === 'openai-audio' ? 'openai-audio（默认，整包透传）' : ''" :disabled="activeSvcRunning" />
             </label>
             <label title="Anthropic thinking / Responses reasoning → 上游">思考透传 thinking_mode
               <SelectBox v-model="activeSvc.thinking_mode" :options="thinkingOptions" placeholder="auto（默认）" :disabled="activeSvcRunning" />

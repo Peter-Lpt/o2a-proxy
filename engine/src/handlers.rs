@@ -85,7 +85,13 @@ async fn handle_any(State(st): State<Arc<ServiceState>>, req: Request) -> Respon
     if method != Method::POST && method != Method::GET {
         tracing::warn!("[engine] 不支持的方法 {method} {path}：仅支持 GET/POST，返回 405 不转发");
         let mode = st.service.read().unwrap_or_else(|e| e.into_inner()).mode();
-        return if mode == o2a_config::DispatchMode::Codex {
+        return if matches!(
+            mode,
+            o2a_config::DispatchMode::Codex
+                | o2a_config::DispatchMode::Images
+                | o2a_config::DispatchMode::Videos
+                | o2a_config::DispatchMode::Audio
+        ) {
             openai_error_response(
                 StatusCode::METHOD_NOT_ALLOWED,
                 "method not allowed: only GET and POST are supported",
@@ -110,7 +116,10 @@ async fn handle_any(State(st): State<Arc<ServiceState>>, req: Request) -> Respon
         // 否则读不出错误内容）；Retry-After 头与响应体里的字段都给出重试提示。
         let msg = "service is reloading, retry shortly";
         let body = match st.service.read().unwrap_or_else(|e| e.into_inner()).mode() {
-            o2a_config::DispatchMode::Codex => json!({
+            o2a_config::DispatchMode::Codex
+            | o2a_config::DispatchMode::Images
+            | o2a_config::DispatchMode::Videos
+            | o2a_config::DispatchMode::Audio => json!({
                 "error": {"type": "api_error", "message": msg, "retry_after": 2},
             }),
             _ => json!({
@@ -130,6 +139,31 @@ async fn handle_any(State(st): State<Arc<ServiceState>>, req: Request) -> Respon
         }
         if path == "/pricing-meta" {
             return crate::m5_quota::handle_pricing_meta(&st);
+        }
+        // 视频任务查询：没有 model 可以按请求体路由，按路径处理（独立端口就是本服务）。
+        if crate::video::is_video_path(&path) {
+            let req_start = std::time::Instant::now();
+            let svc = st.service.read().unwrap_or_else(|e| e.into_inner()).clone();
+            return match crate::video::video_get_parts(&path) {
+                Some(parts) => {
+                    crate::video::handle_get(
+                        st.clone(),
+                        &svc,
+                        &parts.id,
+                        parts.content,
+                        None,
+                        req_start,
+                    )
+                    .await
+                }
+                None => openai_error_response(
+                    StatusCode::NOT_FOUND,
+                    &format!(
+                        "endpoint '{path}' is not supported; use GET /v1/videos/{{id}} \
+                         or GET /v1/videos/{{id}}/content"
+                    ),
+                ),
+            };
         }
         // headers 供 /v1/models 判定响应形状。
         let query = req.uri().query().map(str::to_string);

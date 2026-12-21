@@ -45,6 +45,22 @@
               <input v-model="acc.anthropic_url" type="text" spellcheck="false" autocomplete="off" placeholder="https://api.anthropic.com/v1/messages" />
             </label>
           </div>
+          <label class="ep-field" style="display: flex">
+            <span class="ep-tag" style="background: var(--acc-2); color: var(--acc)">Images</span>
+            <input v-model="acc.image_url" type="text" spellcheck="false" autocomplete="off" placeholder="图片端点（可选）：完整 URL；留空由 openai_url 推导 /images/generations" />
+          </label>
+          <label class="ep-field" style="display: flex">
+            <span class="ep-tag" style="background: var(--acc-2); color: var(--acc)">Videos</span>
+            <input v-model="acc.video_url" type="text" spellcheck="false" autocomplete="off" placeholder="视频端点（可选）：/v1/videos 或 DashScope video-synthesis 完整 URL；留空由 openai_url 推导" />
+          </label>
+          <label class="ep-field" style="display: flex">
+            <span class="ep-tag" style="background: var(--acc-2); color: var(--acc)">TTS</span>
+            <input v-model="acc.speech_url" type="text" spellcheck="false" autocomplete="off" placeholder="语音合成端点（可选）：/v1/audio/speech 或 DashScope SpeechSynthesizer 完整 URL；留空由 openai_url 推导" />
+          </label>
+          <label class="ep-field" style="display: flex">
+            <span class="ep-tag" style="background: var(--acc-2); color: var(--acc)">ASR</span>
+            <input v-model="acc.transcription_url" type="text" spellcheck="false" autocomplete="off" placeholder="语音识别端点（可选）：/v1/audio/transcriptions 或 DashScope multimodal-generation 完整 URL；留空由 openai_url 推导" />
+          </label>
           <div class="model-hint" :class="{ err: accHint.err }">{{ accHint.text }}</div>
           <div class="grid2">
             <label>max_tokens <span class="fc-sub">留空 = 未声明</span>
@@ -87,7 +103,7 @@
           <div class="acc-edit-acts">
             <button type="button" class="btn solid sm" @click="$emit('save')">保存配置</button>
             <button type="button" class="btn ghost sm" @click="editingAcc = null">收起</button>
-            <span class="acc-edit-tip">同 Key 两端点复用；保存后该账号下所有服务生效</span>
+            <span class="acc-edit-tip">同 Key 多端点复用；保存后该账号下所有服务生效</span>
           </div>
         </div>
       </template>
@@ -100,6 +116,22 @@
           <div>
             <span class="ep-lbl"><span class="ep-dot" :class="acc.anthropic_url ? 'an' : 'off'"></span>Anthropic</span>
             <span class="ep-val" :class="{ empty: !acc.anthropic_url }" :title="acc.anthropic_url || '未配置'">{{ acc.anthropic_url || "未配置" }}</span>
+          </div>
+          <div>
+            <span class="ep-lbl"><span class="ep-dot" :class="acc.image_url ? 'oa' : 'off'"></span>Images</span>
+            <span class="ep-val" :class="{ empty: !acc.image_url }" :title="acc.image_url || '未配置（可由 openai_url 推导）'">{{ acc.image_url || "未配置（可推导）" }}</span>
+          </div>
+          <div>
+            <span class="ep-lbl"><span class="ep-dot" :class="acc.video_url ? 'oa' : 'off'"></span>Videos</span>
+            <span class="ep-val" :class="{ empty: !acc.video_url }" :title="acc.video_url || '未配置（可由 openai_url 推导）'">{{ acc.video_url || "未配置（可推导）" }}</span>
+          </div>
+          <div>
+            <span class="ep-lbl"><span class="ep-dot" :class="acc.speech_url ? 'oa' : 'off'"></span>TTS</span>
+            <span class="ep-val" :class="{ empty: !acc.speech_url }" :title="acc.speech_url || '未配置（可由 openai_url 推导）'">{{ acc.speech_url || "未配置（可推导）" }}</span>
+          </div>
+          <div>
+            <span class="ep-lbl"><span class="ep-dot" :class="acc.transcription_url ? 'oa' : 'off'"></span>ASR</span>
+            <span class="ep-val" :class="{ empty: !acc.transcription_url }" :title="acc.transcription_url || '未配置（可由 openai_url 推导）'">{{ acc.transcription_url || "未配置（可推导）" }}</span>
           </div>
         </div>
         <div v-if="accDefaultsText(acc)" class="acc-defaults">已声明：{{ accDefaultsText(acc) }}</div>
@@ -115,7 +147,7 @@
 
     <div class="acc-foot">
       <button type="button" class="btn solid" @click="addAccount"><Icon name="plus" :size="12" /> 新建账号</button>
-      <span class="acc-foot-note">账号 = 一个 API Key + 最多两个端点；类型自动推导，单端点时另一类客户端走转换。</span>
+      <span class="acc-foot-note">账号 = 一个 API Key + 文本端点（OpenAI / Anthropic）+ 可选图片 / 视频 / 语音端点；类型自动推导，单端点时另一类客户端走转换。</span>
     </div>
   </div>
 </template>
@@ -242,7 +274,17 @@ function addAccount() {
   const used = new Set((cfg.accounts || []).map((a: any) => a.id));
   let n = 1;
   while (used.has("acc-" + n)) n++;
-  const acc = { id: "acc-" + n, name: "账号" + n, api_key: "", openai_url: "", anthropic_url: "" };
+  const acc = {
+    id: "acc-" + n,
+    name: "账号" + n,
+    api_key: "",
+    openai_url: "",
+    anthropic_url: "",
+    image_url: "",
+    video_url: "",
+    speech_url: "",
+    transcription_url: "",
+  };
   cfg.accounts.push(acc);
   editingAcc.value = acc.id;
   accHint.value = { text: "已新建账号，填写端点与 Key 后保存", err: false };

@@ -501,24 +501,40 @@ pub async fn dispatch_request_as(
 ) -> Response {
     let req_start = std::time::Instant::now();
 
+    // 音频转写 / 翻译是 multipart：不能先按 JSON 解析（也不能先做模型策略改写，
+    // 模型名在表单里）。这里提前用 multipart 的 model 字段走同一条路由与策略链。
+    let multipart = crate::audio::is_audio_multipart_path(path);
+
     // JSON 解析失败的错误风格按服务当前 mode 区分：
     // codex 模式 → OpenAI 风格，否则 Anthropic 风格
-    let payload: Value = match serde_json::from_slice(&body) {
-        Ok(p) => p,
-        Err(_) => {
-            let mode = st.service.read().unwrap_or_else(|e| e.into_inner()).mode();
-            return if mode == DispatchMode::Codex {
-                openai_error_response(StatusCode::BAD_REQUEST, "invalid json")
-            } else {
-                error_response(StatusCode::BAD_REQUEST, "invalid json")
-            };
+    let payload: Value = if multipart {
+        // 先占位，multipart 分支会用表单里的 model 重算路由；下面不会走到 JSON 解析。
+        json!({})
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(p) => p,
+            Err(_) => {
+                let mode = st.service.read().unwrap_or_else(|e| e.into_inner()).mode();
+                return if matches!(
+                    mode,
+                    DispatchMode::Codex
+                        | DispatchMode::Images
+                        | DispatchMode::Videos
+                        | DispatchMode::Audio
+                ) {
+                    openai_error_response(StatusCode::BAD_REQUEST, "invalid json")
+                } else {
+                    error_response(StatusCode::BAD_REQUEST, "invalid json")
+                };
+            }
         }
     };
 
     // 分派模式（api 显式时直接采用推导，不再按请求体识别）
     let locked = service_override
         .unwrap_or_else(|| st.service.read().unwrap_or_else(|e| e.into_inner()).clone());
-    let mode = match resolve_mode(&locked, path, Some(&payload)) {
+    let mode_payload = if multipart { None } else { Some(&payload) };
+    let mode = match resolve_mode(&locked, path, mode_payload) {
         Some(m) => m,
         None => {
             return openai_error_response(
@@ -534,6 +550,62 @@ pub async fn dispatch_request_as(
     } else {
         locked
     };
+
+    if multipart {
+        if mode != DispatchMode::Audio {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "服务 '{}' 未声明音频入口协议，不能接音频转写；请把服务 api 设为 openai-audio",
+                    svc.name
+                ),
+            );
+        }
+        let content_type = client_headers
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let old_model = crate::audio::multipart_model(&content_type, &body);
+        let mut synthetic = json!({"model": old_model.clone().unwrap_or_default()});
+        svc.extra_upstream_headers = opencode_session_headers(&svc, &client_headers, &synthetic);
+        if let Some(resp) = apply_model_policy(&svc, &mut synthetic) {
+            return resp;
+        }
+        let mut new_model = synthetic
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if svc.override_model && !svc.model.is_empty() {
+            new_model = svc.model.clone();
+        }
+        let mut body = body;
+        if old_model.as_deref() != Some(new_model.as_str()) {
+            match crate::audio::rewrite_multipart_model(&content_type, &body, &new_model) {
+                Some(nb) => body = nb,
+                None if old_model.is_none() => {
+                    // 无 model 字段：交给上游报缺参（不伪造字段）。
+                }
+                None => {
+                    return openai_error_response(
+                        StatusCode::BAD_REQUEST,
+                        "failed to rewrite multipart model field",
+                    )
+                }
+            }
+        }
+        return crate::audio::handle_multipart(
+            st,
+            &svc,
+            path,
+            query,
+            &content_type,
+            body,
+            req_start,
+        )
+        .await;
+    }
     // opencode.ai 会话归因头（每请求计算一次，随 svc 副本流到各模式的 upstream_headers；
     // 注入链与理由见 opencode_session_headers）。必须在模型策略改写前基于原始 payload 派生。
     svc.extra_upstream_headers = opencode_session_headers(&svc, &client_headers, &payload);
@@ -554,6 +626,69 @@ pub async fn dispatch_request_as(
         let input_tokens = o2a_convert::estimate_input_tokens(&payload);
         tracing::info!("[count_tokens] 本地估算 input_tokens={input_tokens}");
         return json_response(&json!({ "input_tokens": input_tokens }), StatusCode::OK);
+    }
+
+    // 图片生成协议只接入 /v1/images/generations（JSON，同步非流式）。
+    // edits / variations 是 multipart 端点，不按请求体形状猜，明确拒绝。
+    if crate::image::is_image_family_path(path) && !crate::image::is_images_path(path) {
+        return openai_error_response(
+            StatusCode::NOT_FOUND,
+            &format!(
+                "endpoint '{path}' is not supported; only /v1/images/generations is supported \
+                 (pass 'image' in the generation request for editing)"
+            ),
+        );
+    }
+    // 图片路径打到了非图片服务：提示改 api（而非按 chat 转换把 prompt 字段丢掉）
+    if crate::image::is_images_path(path) && mode != DispatchMode::Images {
+        return openai_error_response(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "服务 '{}' 未声明图片入口协议，不能接 /v1/images/generations；请把服务 api 设为 openai-images",
+                svc.name
+            ),
+        );
+    }
+
+    // 视频 / 音频的路径族守门：不支持的子路径明确 404，专用服务不被别的路径借走。
+    if crate::video::is_video_path(path) && !crate::video::is_video_create_path(path) {
+        return openai_error_response(
+            StatusCode::NOT_FOUND,
+            &format!(
+                "endpoint '{path}' is not supported on POST; use POST /v1/videos, \
+                 GET /v1/videos/{{id}} or GET /v1/videos/{{id}}/content"
+            ),
+        );
+    }
+    if crate::video::is_video_create_path(path) && mode != DispatchMode::Videos {
+        return openai_error_response(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "服务 '{}' 未声明视频入口协议，不能接 /v1/videos；请把服务 api 设为 openai-videos",
+                svc.name
+            ),
+        );
+    }
+    if crate::audio::is_audio_path(path)
+        && !crate::audio::is_audio_speech_path(path)
+        && !crate::audio::is_audio_multipart_path(path)
+    {
+        return openai_error_response(
+            StatusCode::NOT_FOUND,
+            &format!(
+                "endpoint '{path}' is not supported; use /v1/audio/speech, \
+                 /v1/audio/transcriptions or /v1/audio/translations"
+            ),
+        );
+    }
+    if crate::audio::is_audio_speech_path(path) && mode != DispatchMode::Audio {
+        return openai_error_response(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "服务 '{}' 未声明音频入口协议，不能接 /v1/audio/speech；请把服务 api 设为 openai-audio",
+                svc.name
+            ),
+        );
     }
 
     match mode {
@@ -599,6 +734,12 @@ pub async fn dispatch_request_as(
             let upstream_str = match svc.upstream_api {
                 UpstreamApi::OpenaiCompletions => "openai-completions",
                 UpstreamApi::OpenaiResponses => "openai-responses",
+                UpstreamApi::OpenaiImages => "openai-images",
+                UpstreamApi::DashscopeImages => "dashscope-images",
+                UpstreamApi::OpenaiVideos => "openai-videos",
+                UpstreamApi::DashscopeVideos => "dashscope-videos",
+                UpstreamApi::OpenaiAudio => "openai-audio",
+                UpstreamApi::DashscopeAudio => "dashscope-audio",
             };
             tracing::info!(
                 "[REQ][codex] model={req_model} stream={stream} api={} upstream={upstream_str} bytes={} elapsed={:.3}s",
@@ -714,6 +855,40 @@ pub async fn dispatch_request_as(
                 direct::direct_non_stream(st, &svc, path, body, query, req_start, &client_headers)
                     .await
             }
+        }
+        DispatchMode::Images => {
+            if !crate::image::is_images_path(path) {
+                return openai_error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!("图片服务 '{}' 仅支持 POST /v1/images/generations", svc.name),
+                );
+            }
+            crate::image::handle(st, &svc, payload, req_start).await
+        }
+        DispatchMode::Videos => {
+            if !crate::video::is_video_create_path(path) {
+                return openai_error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!(
+                        "视频服务 '{}' 仅支持 POST /v1/videos；查询走 GET /v1/videos/{{id}}",
+                        svc.name
+                    ),
+                );
+            }
+            crate::video::handle_create(st, &svc, payload, req_start).await
+        }
+        DispatchMode::Audio => {
+            if !crate::audio::is_audio_speech_path(path) {
+                return openai_error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!(
+                        "音频服务 '{}' 的 JSON 入口仅支持 POST /v1/audio/speech；\
+                         转写请用 multipart /v1/audio/transcriptions",
+                        svc.name
+                    ),
+                );
+            }
+            crate::audio::handle_speech(st, &svc, payload, req_start).await
         }
         DispatchMode::Auto => {
             // resolve_mode 已把 auto 归约为具体模式；防御分支（不可达）

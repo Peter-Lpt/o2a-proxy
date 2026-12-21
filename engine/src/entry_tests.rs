@@ -34,6 +34,10 @@ fn svc(
             api_key: "sk-test".to_string(),
             openai_url: "http://127.0.0.1:1/v1/chat/completions".to_string(),
             anthropic_url: String::new(),
+            image_url: String::new(),
+            video_url: String::new(),
+            speech_url: String::new(),
+            transcription_url: String::new(),
             api: String::new(),
             quota_source: "auto".to_string(),
             quota: None,
@@ -465,32 +469,53 @@ struct MockUpstream {
 async fn spawn_mock() -> MockUpstream {
     let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let captured_h = captured.clone();
-    let app = axum::Router::new().route(
-        "/v1/chat/completions",
-        axum::routing::post(move |req: axum::extract::Request| async move {
-            let body = axum::body::to_bytes(req.into_body(), 1 << 20)
-                .await
-                .unwrap_or_default();
-            let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            captured_h.lock().unwrap().push(payload.clone());
-            let model = payload.get("model").cloned().unwrap_or(json!(""));
-            let resp = json!({
-                "id": "chat-1",
-                "model": model,
-                "choices": [{
-                    "index": 0,
-                    "message": {"role": "assistant", "content": "ok"},
-                    "finish_reason": "stop",
-                }],
-                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-            });
-            axum::response::Response::builder()
-                .status(StatusCode::OK)
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from(resp.to_string()))
-                .unwrap()
-        }),
-    );
+    let captured_img = captured.clone();
+    let app = axum::Router::new()
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post(move |req: axum::extract::Request| async move {
+                let body = axum::body::to_bytes(req.into_body(), 1 << 20)
+                    .await
+                    .unwrap_or_default();
+                let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                captured_h.lock().unwrap().push(payload.clone());
+                let model = payload.get("model").cloned().unwrap_or(json!(""));
+                let resp = json!({
+                    "id": "chat-1",
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                });
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(resp.to_string()))
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/v1/images/generations",
+            axum::routing::post(move |req: axum::extract::Request| async move {
+                let body = axum::body::to_bytes(req.into_body(), 1 << 20)
+                    .await
+                    .unwrap_or_default();
+                let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                captured_img.lock().unwrap().push(payload);
+                let resp = json!({
+                    "created": 1,
+                    "data": [{"url": "http://img.local/x.png"}],
+                });
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(resp.to_string()))
+                    .unwrap()
+            }),
+        );
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
@@ -502,6 +527,33 @@ async fn spawn_mock() -> MockUpstream {
         base: format!("http://{addr}/v1/chat/completions"),
         captured,
     }
+}
+
+/// 任意路径都回固定 JSON 的捕获型 mock 上游（图片转换等自定义路由测试用）。
+async fn spawn_capture_upstream(response: Value) -> (String, Arc<Mutex<Vec<Value>>>) {
+    let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap = captured.clone();
+    let router = axum::Router::new().route(
+        "/{*tail}",
+        axum::routing::post(move |req: axum::extract::Request| {
+            let cap = cap.clone();
+            let response = response.clone();
+            async move {
+                let body = axum::body::to_bytes(req.into_body(), 1 << 20)
+                    .await
+                    .unwrap_or_default();
+                let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                cap.lock().unwrap().push(payload);
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(response.to_string()))
+                    .unwrap()
+            }
+        }),
+    );
+    let base = crate::testutil::serve_router(router).await;
+    (base, captured)
 }
 
 /// 起统一入口（随机端口），返回地址。
@@ -1802,8 +1854,7 @@ async fn e2e_unsupported_endpoint_is_404_without_forwarding() {
     let (port, caps) = spawn_entry_cfg(sample_services(), cfg_models(&["qwen3.8-flash"])).await;
     for path in [
         "/v1/embeddings",
-        "/v1/audio/transcriptions",
-        "/v1/images/generations",
+        "/v1/audio/not-a-real-endpoint",
         "/v1/files",
         "/v1/batches",
         "/v1/moderations",
@@ -1820,6 +1871,181 @@ async fn e2e_unsupported_endpoint_is_404_without_forwarding() {
     for c in &caps {
         assert!(c.lock().unwrap().is_empty(), "不支持的端点不得转发到上游");
     }
+}
+
+#[tokio::test]
+async fn e2e_images_generations_routes_to_image_service() {
+    let mut img = svc("svc-img", "img", "img-model", false, vec![], vec![]);
+    img.api = Some(OpenaiApi::OpenaiImages);
+    let (port, caps) = spawn_entry(vec![img]).await;
+    let resp = post_entry(
+        port,
+        "/v1/images/generations",
+        &json!({
+            "model": "img-model",
+            "prompt": "a cat",
+            "n": 1,
+            "size": "1024x1024"
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["data"][0]["url"], "http://img.local/x.png");
+    let cap = caps[0].lock().unwrap();
+    let req = cap.last().expect("图片服务应收到转发请求");
+    assert_eq!(req["model"], "img-model");
+    assert_eq!(req["prompt"], "a cat");
+    assert_eq!(req["n"], 1);
+    assert_eq!(req["size"], "1024x1024");
+}
+
+#[tokio::test]
+async fn e2e_images_generations_routes_when_selected_in_entry_whitelist() {
+    let mut img = svc("svc-img", "img", "qwen-image-3.0", false, vec![], vec![]);
+    img.api = Some(OpenaiApi::OpenaiImages);
+    let (port, caps) = spawn_entry_cfg(vec![img], cfg_models(&["qwen-image-3.0"])).await;
+
+    let list: Value = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{port}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ids: Vec<&str> = list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["qwen-image-3.0"],
+        "聚合白名单勾选的图片模型应出现在 /v1/models"
+    );
+
+    let resp = post_entry(
+        port,
+        "/v1/images/generations",
+        &json!({"model": "qwen-image-3.0", "prompt": "a cat"}),
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(last_model(&caps[0]), "qwen-image-3.0");
+}
+
+#[tokio::test]
+async fn e2e_image_service_rejects_chat_path() {
+    let mut img = svc("svc-img", "img", "img-model", false, vec![], vec![]);
+    img.api = Some(OpenaiApi::OpenaiImages);
+    let (port, caps) = spawn_entry(vec![img]).await;
+    let resp = post_entry(
+        port,
+        "/v1/chat/completions",
+        &json!({"model": "img-model", "messages": [{"role": "user", "content": "hi"}]}),
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(caps[0].lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn e2e_images_generations_rejected_for_non_image_service() {
+    let (port, caps) = spawn_entry(sample_services()).await;
+    let resp = post_entry(
+        port,
+        "/v1/images/generations",
+        &json!({"model": "oc-go/deepseek-v4.1-flash", "prompt": "a cat"}),
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body: Value = resp.json().await.unwrap();
+    let msg = body
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(msg.contains("openai-images"), "{body}");
+    for c in &caps {
+        assert!(c.lock().unwrap().is_empty(), "非图片服务不得收到图片请求");
+    }
+}
+
+#[tokio::test]
+async fn e2e_images_edits_is_rejected_without_forwarding() {
+    let mut img = svc("svc-img", "img", "img-model", false, vec![], vec![]);
+    img.api = Some(OpenaiApi::OpenaiImages);
+    let (port, caps) = spawn_entry(vec![img]).await;
+    let resp = post_entry(
+        port,
+        "/v1/images/edits",
+        &json!({"model": "img-model", "prompt": "x"}),
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let body: Value = resp.json().await.unwrap();
+    let msg = body
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(msg.contains("/v1/images/generations"), "{body}");
+    assert!(caps[0].lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn e2e_images_generations_dashscope_native_conversion() {
+    let (base, captured) = spawn_capture_upstream(json!({
+        "output": {
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"image": "https://img.local/a.png"}]
+                }
+            }]
+        },
+        "usage": {"output_image_count": 1},
+        "request_id": "req-1"
+    }))
+    .await;
+    let mut img = svc("svc-img", "img", "qwen-image-3.0", false, vec![], vec![]);
+    img.api = Some(OpenaiApi::OpenaiImages);
+    img.upstream_api = UpstreamApi::DashscopeImages;
+    img.account.image_url = format!("{base}/api/v1/services/aigc/multimodal-generation/generation");
+    let (port, _caps) = spawn_entry(vec![img]).await;
+    let resp = post_entry(
+        port,
+        "/v1/images/generations",
+        &json!({
+            "model": "qwen-image-3.0",
+            "prompt": "a cat",
+            "image": "https://input.local/cat.png",
+            "size": "1024x1024",
+            "prompt_extend": true,
+            "n": 2
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["data"][0]["url"], "https://img.local/a.png");
+    let cap = captured.lock().unwrap();
+    let req = cap.last().expect("DashScope 应收到原生请求");
+    assert_eq!(req["model"], "qwen-image-3.0");
+    let content = req["input"]["messages"][0]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[0]["image"], "https://input.local/cat.png");
+    assert_eq!(content[1]["text"], "a cat");
+    assert_eq!(req["parameters"]["size"], "1024*1024");
+    assert_eq!(req["parameters"]["prompt_extend"], true);
+    assert_eq!(req["parameters"]["n"], 2);
 }
 
 /// 其它未知路径保持兼容：仍按请求体形状判定并转发（只是多一条 warn）。
@@ -2056,6 +2282,10 @@ fn acct_entry(id: &str, name: &str) -> o2a_config::Account {
         api_key: "sk-test".to_string(),
         openai_url: "http://127.0.0.1:1/v1/chat/completions".to_string(),
         anthropic_url: String::new(),
+        image_url: String::new(),
+        video_url: String::new(),
+        speech_url: String::new(),
+        transcription_url: String::new(),
         api: String::new(),
         quota_source: "auto".to_string(),
         quota: None,
@@ -3360,4 +3590,600 @@ async fn refresh_models_requires_token() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+// ---------------------------------------------------------------------------
+// 视频 / 音频入口 e2e：全部用本地 mock 上游，不调用真实模型
+// ---------------------------------------------------------------------------
+
+fn multipart_body(
+    boundary: &str,
+    fields: &[(&str, &str)],
+    file: (&str, &str, &str, &[u8]),
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, value) in fields {
+        out.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    let (name, filename, content_type, data) = file;
+    out.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(data);
+    out.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    out
+}
+
+type VideoCapture = Arc<Mutex<Vec<(String, Value, Option<String>)>>>;
+type MultipartCapture = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+#[tokio::test]
+async fn e2e_video_create_get_and_content_round_trip() {
+    use axum::routing::{get, post};
+
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let s_create = seen.clone();
+    let s_get = seen.clone();
+    let s_content = seen.clone();
+    let app = axum::Router::new()
+        .route(
+            "/v1/videos",
+            post(move |req: axum::extract::Request| {
+                let s = s_create.clone();
+                async move {
+                    let method = req.method().as_str().to_string();
+                    let path = req.uri().path().to_string();
+                    let body = axum::body::to_bytes(req.into_body(), 1 << 20)
+                        .await
+                        .unwrap_or_default();
+                    let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    s.lock().unwrap().push((method, path));
+                    let resp = json!({
+                        "id": "vid-1",
+                        "object": "video",
+                        "model": payload["model"],
+                        "status": "queued",
+                        "progress": 0,
+                        "created_at": 1700000000,
+                        "size": payload["size"],
+                        "seconds": payload["seconds"],
+                        "quality": "standard",
+                    });
+                    axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(resp.to_string()))
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/v1/videos/{id}",
+            get(move |req: axum::extract::Request| {
+                let s = s_get.clone();
+                async move {
+                    let method = req.method().as_str().to_string();
+                    let path = req.uri().path().to_string();
+                    s.lock().unwrap().push((method, path));
+                    let resp = json!({
+                        "id": "vid-1",
+                        "object": "video",
+                        "model": "video-model",
+                        "status": "completed",
+                        "progress": 100,
+                        "created_at": 1700000000,
+                        "completed_at": 1700000010,
+                        "size": "1280x720",
+                        "seconds": "8",
+                        "quality": "standard",
+                    });
+                    axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(resp.to_string()))
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/v1/videos/{id}/content",
+            get(move |req: axum::extract::Request| {
+                let s = s_content.clone();
+                async move {
+                    let method = req.method().as_str().to_string();
+                    let path = req.uri().path().to_string();
+                    s.lock().unwrap().push((method, path));
+                    axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "video/mp4")
+                        .body(axum::body::Body::from(b"VIDEOBYTES".to_vec()))
+                        .unwrap()
+                }
+            }),
+        );
+
+    let base = crate::testutil::serve_router(app).await;
+    let mut vid = svc("svc-vid", "vid", "video-model", false, vec![], vec![]);
+    vid.api = Some(OpenaiApi::OpenaiVideos);
+    vid.upstream_api = UpstreamApi::OpenaiVideos;
+    vid.account.video_url = format!("{base}/v1/videos");
+    let (port, _) = spawn_entry(vec![vid]).await;
+
+    let resp = post_entry(
+        port,
+        "/v1/videos",
+        &json!({
+            "model": "video-model",
+            "prompt": "a sunrise",
+            "seconds": "8",
+            "size": "1280x720",
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let created: Value = resp.json().await.unwrap();
+    let id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(id, "svc-vid__o2a__vid-1");
+    assert_eq!(created["object"], "video");
+    assert_eq!(created["model"], "video-model");
+    assert_eq!(created["status"], "queued");
+
+    let got = reqwest::get(format!("http://127.0.0.1:{port}/v1/videos/{id}"))
+        .await
+        .unwrap();
+    assert_eq!(got.status(), StatusCode::OK);
+    let got_json: Value = got.json().await.unwrap();
+    assert_eq!(got_json["id"], id);
+    assert_eq!(got_json["status"], "completed");
+    assert_eq!(got_json["progress"], 100);
+
+    let content = reqwest::get(format!("http://127.0.0.1:{port}/v1/videos/{id}/content"))
+        .await
+        .unwrap();
+    assert_eq!(content.status(), StatusCode::OK);
+    assert_eq!(
+        content
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("video/mp4")
+    );
+    assert_eq!(&content.bytes().await.unwrap()[..], b"VIDEOBYTES");
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            ("POST".to_string(), "/v1/videos".to_string()),
+            ("GET".to_string(), "/v1/videos/vid-1".to_string()),
+            ("GET".to_string(), "/v1/videos/vid-1/content".to_string()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn e2e_videos_dashscope_native_create_and_poll() {
+    use axum::routing::{get, post};
+
+    let captured: VideoCapture = Arc::new(Mutex::new(Vec::new()));
+    let c_post = captured.clone();
+    let c_get = captured.clone();
+    let app = axum::Router::new()
+        .route(
+            "/api/v1/services/aigc/video-generation/video-synthesis",
+            post(move |req: axum::extract::Request| {
+                let c = c_post.clone();
+                async move {
+                    let path = req.uri().path().to_string();
+                    let async_header = req
+                        .headers()
+                        .get("x-dashscope-async")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    let body = axum::body::to_bytes(req.into_body(), 1 << 20)
+                        .await
+                        .unwrap_or_default();
+                    let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    c.lock().unwrap().push((path, payload, async_header));
+                    let resp = json!({
+                        "output": {"task_id": "task-7", "task_status": "PENDING"},
+                        "request_id": "req-1",
+                    });
+                    axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(resp.to_string()))
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/api/v1/tasks/task-7",
+            get(move |req: axum::extract::Request| {
+                let c = c_get.clone();
+                async move {
+                    let path = req.uri().path().to_string();
+                    c.lock().unwrap().push((path, Value::Null, None));
+                    let resp = json!({
+                        "output": {
+                            "task_id": "task-7",
+                            "task_status": "SUCCEEDED",
+                            "video_url": "http://example.invalid/v.mp4",
+                            "submit_time": "2026-12-21 10:00:00",
+                            "end_time": "2026-12-21 10:01:00",
+                            "duration": 8,
+                        },
+                        "request_id": "req-1",
+                    });
+                    axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(resp.to_string()))
+                        .unwrap()
+                }
+            }),
+        );
+
+    let base = crate::testutil::serve_router(app).await;
+    let mut vid = svc("svc-vid", "vid", "video-model", false, vec![], vec![]);
+    vid.api = Some(OpenaiApi::OpenaiVideos);
+    vid.upstream_api = UpstreamApi::DashscopeVideos;
+    vid.account.video_url = format!("{base}/api/v1/services/aigc/video-generation/video-synthesis");
+    let (port, _) = spawn_entry(vec![vid]).await;
+
+    let resp = post_entry(
+        port,
+        "/v1/videos",
+        &json!({
+            "model": "video-model",
+            "prompt": "a sunrise",
+            "seconds": "8",
+            "size": "1280x720",
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let created: Value = resp.json().await.unwrap();
+    let id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(id, "svc-vid__o2a__task-7");
+    assert_eq!(created["object"], "video");
+    assert_eq!(created["status"], "queued");
+
+    {
+        let caps = captured.lock().unwrap();
+        let (_, payload, async_header) = &caps[0];
+        assert_eq!(async_header.as_deref(), Some("enable"));
+        assert_eq!(payload["model"], "video-model");
+        assert_eq!(payload["input"]["prompt"], "a sunrise");
+        assert_eq!(payload["parameters"]["duration"], 8);
+        assert_eq!(payload["parameters"]["ratio"], "16:9");
+        assert_eq!(payload["parameters"]["resolution"], "720P");
+    }
+
+    let got = reqwest::get(format!("http://127.0.0.1:{port}/v1/videos/{id}"))
+        .await
+        .unwrap();
+    assert_eq!(got.status(), StatusCode::OK);
+    let got_json: Value = got.json().await.unwrap();
+    assert_eq!(got_json["id"], id);
+    assert_eq!(got_json["status"], "completed");
+    assert_eq!(got_json["progress"], 100);
+    assert_eq!(got_json["video_url"], "http://example.invalid/v.mp4");
+    assert_eq!(got_json["seconds"], "8");
+}
+
+#[tokio::test]
+async fn e2e_audio_speech_openai_passthrough() {
+    use axum::routing::post;
+
+    let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap = captured.clone();
+    let app = axum::Router::new().route(
+        "/v1/audio/speech",
+        post(move |req: axum::extract::Request| {
+            let cap = cap.clone();
+            async move {
+                let body = axum::body::to_bytes(req.into_body(), 1 << 20)
+                    .await
+                    .unwrap_or_default();
+                let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                cap.lock().unwrap().push(payload);
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "audio/mpeg")
+                    .body(axum::body::Body::from(b"AUDIO".to_vec()))
+                    .unwrap()
+            }
+        }),
+    );
+    let base = crate::testutil::serve_router(app).await;
+    let mut au = svc("svc-aud", "aud", "tts-model", false, vec![], vec![]);
+    au.api = Some(OpenaiApi::OpenaiAudio);
+    au.upstream_api = UpstreamApi::OpenaiAudio;
+    au.account.speech_url = format!("{base}/v1/audio/speech");
+    let (port, _) = spawn_entry(vec![au]).await;
+
+    let resp = post_entry(
+        port,
+        "/v1/audio/speech",
+        &json!({"model": "tts-model", "input": "hello", "voice": "alloy"}),
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("audio/mpeg")
+    );
+    assert_eq!(&resp.bytes().await.unwrap()[..], b"AUDIO");
+    assert_eq!(captured.lock().unwrap()[0]["input"], "hello");
+    assert_eq!(captured.lock().unwrap()[0]["voice"], "alloy");
+}
+
+#[tokio::test]
+async fn e2e_audio_speech_dashscope_tts_downloads_url() {
+    use axum::routing::post;
+
+    let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap = captured.clone();
+    let app = axum::Router::new()
+        .route(
+            "/api/v1/services/audio/tts/SpeechSynthesizer",
+            post(move |req: axum::extract::Request| {
+                let cap = cap.clone();
+                async move {
+                    let host = req
+                        .headers()
+                        .get("host")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let body = axum::body::to_bytes(req.into_body(), 1 << 20)
+                        .await
+                        .unwrap_or_default();
+                    let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    cap.lock().unwrap().push(payload);
+                    let resp = json!({
+                        "output": {"audio": {"url": format!("http://{host}/files/speech.wav")}},
+                        "request_id": "r-1",
+                    });
+                    axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(resp.to_string()))
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/files/speech.wav",
+            axum::routing::get(move || async move {
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "audio/wav")
+                    .body(axum::body::Body::from(b"TTSBYTES".to_vec()))
+                    .unwrap()
+            }),
+        );
+    let base = crate::testutil::serve_router(app).await;
+    let mut au = svc("svc-tts", "tts", "tts-model", false, vec![], vec![]);
+    au.api = Some(OpenaiApi::OpenaiAudio);
+    au.upstream_api = UpstreamApi::DashscopeAudio;
+    au.account.speech_url = format!("{base}/api/v1/services/audio/tts/SpeechSynthesizer");
+    let (port, _) = spawn_entry(vec![au]).await;
+
+    let resp = post_entry(
+        port,
+        "/v1/audio/speech",
+        &json!({
+            "model": "tts-model",
+            "input": "你好",
+            "voice": "Cherry",
+            "response_format": "wav",
+            "instructions": "calm",
+            "speed": 1.2,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("audio/wav")
+    );
+    assert_eq!(&resp.bytes().await.unwrap()[..], b"TTSBYTES");
+    let caps = captured.lock().unwrap();
+    assert_eq!(caps[0]["model"], "tts-model");
+    assert_eq!(caps[0]["input"]["text"], "你好");
+    assert_eq!(caps[0]["input"]["voice"], "Cherry");
+    assert_eq!(caps[0]["input"]["format"], "wav");
+    assert_eq!(caps[0]["input"]["instruction"], "calm");
+    assert_eq!(caps[0]["input"]["rate"], 1.2);
+}
+
+#[tokio::test]
+async fn e2e_audio_transcription_dashscope_multipart_conversion() {
+    use axum::routing::post;
+
+    let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap = captured.clone();
+    let app = axum::Router::new().route(
+        "/api/v1/services/aigc/multimodal-generation/generation",
+        post(move |req: axum::extract::Request| {
+            let cap = cap.clone();
+            async move {
+                let body = axum::body::to_bytes(req.into_body(), 1 << 20)
+                    .await
+                    .unwrap_or_default();
+                let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                cap.lock().unwrap().push(payload);
+                let resp = json!({
+                    "output": {
+                        "text": "你好世界",
+                        "sentence": {
+                            "begin_time": 0,
+                            "end_time": 1500,
+                            "text": "你好世界",
+                            "words": [
+                                {"begin_time": 0, "end_time": 700, "text": "你好"},
+                                {"begin_time": 700, "end_time": 1500, "text": "世界"}
+                            ]
+                        }
+                    },
+                    "usage": {"duration": 1.5, "input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                    "request_id": "r-1",
+                });
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(resp.to_string()))
+                    .unwrap()
+            }
+        }),
+    );
+    let base = crate::testutil::serve_router(app).await;
+    let mut au = svc("svc-asr", "asr", "asr-model", false, vec![], vec![]);
+    au.api = Some(OpenaiApi::OpenaiAudio);
+    au.upstream_api = UpstreamApi::DashscopeAudio;
+    au.account.transcription_url =
+        format!("{base}/api/v1/services/aigc/multimodal-generation/generation");
+    let (port, _) = spawn_entry(vec![au]).await;
+
+    let boundary = "----o2aAudioBoundary";
+    let body = multipart_body(
+        boundary,
+        &[
+            ("model", "asr-model"),
+            ("response_format", "json"),
+            ("prompt", "上下文"),
+            ("language", "zh"),
+            ("sample_rate", "16000"),
+        ],
+        ("file", "clip.wav", "audio/wav", b"RIFFDATA"),
+    );
+    let resp = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/v1/audio/transcriptions"))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let value: Value = resp.json().await.unwrap();
+    assert_eq!(value["text"], "你好世界");
+
+    {
+        let caps = captured.lock().unwrap();
+        let req = &caps[0];
+        assert_eq!(req["model"], "asr-model");
+        assert_eq!(
+            req["input"]["messages"][0]["content"][0]["type"],
+            "input_audio"
+        );
+        let data = req["input"]["messages"][0]["content"][0]["input_audio"]["data"]
+            .as_str()
+            .unwrap_or("");
+        assert!(data.starts_with("data:audio/wav;base64,"), "{data}");
+        assert_eq!(req["parameters"]["format"], "wav");
+        assert_eq!(req["parameters"]["sample_rate"], "16000");
+        assert_eq!(req["parameters"]["language"], "zh");
+        assert_eq!(req["input"]["messages"][0]["content"][1]["text"], "上下文");
+    }
+
+    let boundary2 = "----o2aAudioText";
+    let body2 = multipart_body(
+        boundary2,
+        &[("model", "asr-model"), ("response_format", "text")],
+        ("file", "clip.wav", "audio/wav", b"RIFFDATA"),
+    );
+    let resp2 = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/v1/audio/transcriptions"))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary2}"),
+        )
+        .body(body2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    assert_eq!(resp2.text().await.unwrap(), "你好世界");
+}
+
+#[tokio::test]
+async fn e2e_audio_transcription_openai_passthrough_keeps_multipart() {
+    use axum::routing::post;
+
+    let captured: MultipartCapture = Arc::new(Mutex::new(Vec::new()));
+    let cap = captured.clone();
+    let app = axum::Router::new().route(
+        "/v1/audio/transcriptions",
+        post(move |req: axum::extract::Request| {
+            let cap = cap.clone();
+            async move {
+                let ct = req
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let body = axum::body::to_bytes(req.into_body(), 1 << 20)
+                    .await
+                    .unwrap_or_default();
+                cap.lock().unwrap().push((ct, body.to_vec()));
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"{"text":"hi"}"#))
+                    .unwrap()
+            }
+        }),
+    );
+    let base = crate::testutil::serve_router(app).await;
+    let mut au = svc("svc-asr", "asr", "asr-model", false, vec![], vec![]);
+    au.api = Some(OpenaiApi::OpenaiAudio);
+    au.upstream_api = UpstreamApi::OpenaiAudio;
+    au.account.transcription_url = format!("{base}/v1/audio/transcriptions");
+    let (port, _) = spawn_entry(vec![au]).await;
+
+    let boundary = "----o2aPassThrough";
+    let body = multipart_body(
+        boundary,
+        &[("model", "asr-model")],
+        ("file", "clip.wav", "audio/wav", b"RIFFDATA"),
+    );
+    let resp = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/v1/audio/transcriptions"))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let value: Value = resp.json().await.unwrap();
+    assert_eq!(value["text"], "hi");
+    let caps = captured.lock().unwrap();
+    assert_eq!(caps.len(), 1);
+    assert!(caps[0].0.contains("multipart/form-data"), "{}", caps[0].0);
+    assert!(caps[0].0.contains(boundary));
+    assert_eq!(caps[0].1, body, "OpenAI 透传应保持原始 multipart 字节");
 }

@@ -1,6 +1,6 @@
 # o2a-proxy
 
-Anthropic → OpenAI 协议转换代理：把 Claude Code / Claude Desktop 发出的 Anthropic Messages API 请求转换为 OpenAI 兼容格式，转发给 DashScope、DeepSeek、Kimi 等国内模型服务；同时支持 OpenAI Responses → Chat Completions 的透传（codex 模式，可接 Codex 类客户端）与 Anthropic 原生透传（direct 模式，直连 Anthropic 协议端点）。
+Anthropic → OpenAI 协议转换代理：把 Claude Code / Claude Desktop 发出的 Anthropic Messages API 请求转换为 OpenAI 兼容格式，转发给 DashScope、DeepSeek、Kimi 等国内模型服务；同时支持 OpenAI Responses → Chat Completions 的透传（codex 模式，可接 Codex 类客户端）、Anthropic 原生透传（direct 模式，直连 Anthropic 协议端点）与通用图片 / 视频 / 语音模型适配（OpenAI Images / Videos / Audio 入口，可转 DashScope 原生协议）。
 
 ## 特性
 
@@ -12,6 +12,9 @@ Anthropic → OpenAI 协议转换代理：把 Claude Code / Claude Desktop 发�
 - **费用与缓存统计**：JSONL 原始记录 + 小时聚合，命中率 / 覆盖率 / 费用估算
 - **桌面客户端**（`desktop/`）：托盘图标 + 右键菜单、悬浮看板、统计图表、配置管理、模型列表联想、深/浅/跟随系统主题、全局快捷键（Ctrl+Alt+O 面板 / Ctrl+Alt+F 悬浮窗），跨平台（Windows / macOS / Linux）
 - **显式协议声明**：服务配置 `api` 字段声明入口协议（chat / responses / anthropic），消除自动识别误判
+- **图片生成**：`api: openai-images` 暴露 `POST /v1/images/generations`（OpenAI Images 兼容），上游可选 OpenAI Images 透传或转 DashScope 原生 multimodal-generation（qwen-image-3.0 等）
+- **视频生成**：`api: openai-videos` 暴露 `POST /v1/videos` + `GET /v1/videos/{id}[/content]`，上游可选 OpenAI Videos 透传或转 DashScope 异步视频任务
+- **语音合成 / 识别**：`api: openai-audio` 暴露 `POST /v1/audio/speech` 与 `POST /v1/audio/transcriptions`，上游可选 OpenAI Audio 透传或转 DashScope TTS / ASR
 
 ## 架构
 
@@ -193,14 +196,18 @@ o2a-engine                      # 读 /etc/o2a-proxy/config.json
 | `accounts[].api_key` | 账号 API Key（**旧配置兼容字段，新配置默认不写**，改放 `auth.json`） |
 | `accounts[].openai_url` | OpenAI 兼容端点（**base 或完整 chat/completions 地址均可**：`https://api.deepseek.com`、`…/v1`、`…/chat/completions` 都会归一化为完整 chat/completions 地址） |
 | `accounts[].anthropic_url` | Anthropic 兼容端点（如 `https://api.anthropic.com/v1/messages`，可留空） |
+| `accounts[].image_url` | **图片生成端点**（可选）：填完整 URL（DashScope 原生用 `…/api/v1/services/aigc/multimodal-generation/generation`）；留空则由 `openai_url` 推导（把 `/chat/completions` 换成 `/images/generations`，`/v1` base 自动补后缀）。只配置图片端点的账号也可以使用（不需要文本端点） |
+| `accounts[].video_url` | **视频生成端点**（可选）：OpenAI 兼容填 `.../v1/videos`；DashScope 原生填 `.../api/v1/services/aigc/video-generation/video-synthesis`；留空由 `openai_url` 推导 `/videos` |
+| `accounts[].speech_url` | **语音合成（TTS）端点**（可选）：OpenAI 兼容填 `.../v1/audio/speech`；DashScope 原生填 `.../api/v1/services/audio/tts/SpeechSynthesizer`（或模型对应的 multimodal-generation 地址）；留空由 `openai_url` 推导 `/audio/speech` |
+| `accounts[].transcription_url` | **语音识别（ASR）端点**（可选）：OpenAI 兼容填 `.../v1/audio/transcriptions`；DashScope 原生填 `.../api/v1/services/aigc/multimodal-generation/generation`；留空由 `openai_url` 推导 `/audio/transcriptions` |
 | `accounts[].max_tokens` | **账号级最大输出 token**：账号直达/兜底转发时的默认上限。客户端任一上限字段（`max_tokens` / `max_completion_tokens` / `max_output_tokens`）声明时以其为准；**都没声明 = 不注入**，交上游用它自己的缺省输出预算 |
 | `accounts[].context_1m` | 账号级 1M 上下文标记（仅用于展示/能力标注，**不影响输出上限**：上下文窗口不等于单次输出预算） |
 | `accounts[].thinking_mode` | **账号级思考透传模式**，取值同 `services[].thinking_mode`；缺省 `auto`，按端点与本次请求的模型名推断 |
 | `accounts[].pricing` | **账号级计价声明**，结构同 `services[].pricing`（如 `{"mode": "subscription", "plan": "opencode-go"}`）。声明后覆盖按 `quota_source` 的推断，`plan` 会随额度快照一起返回 |
 | `services[].comment` | 服务备注（客户端里作为服务名） |
 | `services[].account` | 引用的账号 id |
-| `services[].api` | **入口协议（推荐显式声明）**：`openai-completions`（pi/常规 Chat）/ `openai-responses`（Codex）/ `anthropic-messages`（Claude Code）；未声明时回退 `client`/自动识别（旧配置兼容）。账号级 `accounts[].api` 可作为该账号所有服务的默认值 |
-| `services[].upstream_api` | **上游原生协议**（配合 `api=openai-responses`）：`openai-completions`（默认，上游只支持 Chat → 转换）/ `openai-responses`（上游原生支持 Responses，如 DeepSeek 官方 → 整包透传零转换） |
+| `services[].api` | **入口协议（推荐显式声明）**：`openai-completions`（pi/常规 Chat）/ `openai-responses`（Codex）/ `anthropic-messages`（Claude Code）/ `openai-images`（图片生成）/ `openai-videos`（视频生成）/ `openai-audio`（语音合成 + 识别）；未声明时回退 `client`/自动识别（旧配置兼容）。账号级 `accounts[].api` 可作为该账号所有服务的默认值 |
+| `services[].upstream_api` | **上游原生协议**。Chat/Responses 配合 `api=openai-responses`：`openai-completions`（默认，上游只支持 Chat → 转换）/ `openai-responses`（上游原生支持 Responses，如 DeepSeek 官方 → 整包透传零转换）。媒体协议：`api=openai-images` → `openai-images`（默认，整包透传）/ `dashscope-images`；`api=openai-videos` → `openai-videos`（默认）/ `dashscope-videos`；`api=openai-audio` → `openai-audio`（默认）/ `dashscope-audio`（转 DashScope TTS / ASR） |
 | `services[].client` | 客户端类型（旧字段，`api` 未声明时生效）：`anthropic`（Claude Code）/ `openai`（Codex）/ `auto`（按请求自动识别，默认） |
 | `services[].model` | 模型（默认覆盖客户端请求的模型） |
 | `services[].override_model` | **模型覆盖开关**（默认 `true`）：`true` 时所有请求一律使用服务配置的 `model`（忽略客户端请求里的模型名）；`false` 时忠实透传客户端请求的模型名（缺省才回退服务配置）。`false` 适合客户端自己选模型（如 opencode / pi / hermes 各自指定主、子 agent 模型）的场景 |
@@ -290,11 +297,152 @@ reqwest 属于后者，而它**不读** Windows 的 WinHTTP/IE 设置；代理�
 | `openai-responses` + `upstream_api: openai-responses` | Responses | **整包透传**（上游原生支持 Responses，如 DeepSeek 官方 `/v1/responses`，零转换） |
 | `openai-responses`（默认 upstream=chat） | Responses | 转 Chat 发送上游，响应转回 Responses 事件 |
 | `anthropic-messages` | Anthropic Messages | 账号有 anthropic 端点 → 透传（direct）；只有 openai 端点 → 转换发送（claude） |
+| `openai-images` | Images `/v1/images/generations` | 同步非流式图片生成：OpenAI Images 兼容透传，或转 DashScope 原生协议（见下节） |
+| `openai-videos` | Videos `/v1/videos` | 异步视频任务：OpenAI Videos 兼容透传或转 DashScope 视频任务（创建 / 查询 / 内容） |
+| `openai-audio` | Audio `/v1/audio/speech`、`/v1/audio/transcriptions` | 语音合成 / 语音识别：OpenAI Audio 透传，或转 DashScope TTS / ASR；`/v1/audio/translations` 仅 OpenAI 透传 |
 | 未声明 | — | 回退旧 `client` 字段；无 client 时按请求自动识别（兼容旧配置） |
 
 > **developer 角色规范化**：Chat/Responses 整包透传前，会把 OpenAI 特有的 `developer` 角色统一降级为 `system`（chat 的 `messages` 与 responses 的 `input` 消息项都会处理）。多数非 OpenAI 上游（DeepSeek / Kimi / Qwen 等）的角色枚举不含 `developer`（DeepSeek 只认 `system / user / assistant / tool` 等），不降级会直接 400（典型报错：`unknown variant developer`）。`system` 是所有上游都接受的通用角色，语义与 OpenAI 换名前的发送方式一致，且不影响 `reasoning_effort` / `thinking` 等字段；未含 developer 角色时请求体保持字节级原样透传。
 
-> **模型列表拿不到协议**：`/models` 接口只返回模型 id，不含协议类型（同一中转账号下三种协议的模型可能并存），所以协议必须在配置中显式声明——这正是 pi 中 `provider.api` 的做法。桌面客户端「服务配置」里也已提供 `api` 下拉。
+> **模型列表拿不到协议**：`/models` 接口只返回模型 id，不含协议类型（同一中转账号下多种协议的模型可能并存），所以协议必须在配置中显式声明——这正是 pi 中 `provider.api` 的做法。桌面客户端「服务配置」里也已提供 `api` 下拉。
+
+### 图片生成（通用图片模型适配，api=openai-images）
+
+除对话外，也支持同步图片生成。入站固定为 OpenAI Images 兼容的 `POST /v1/images/generations`（JSON、非流式）；
+单服务端口与统一入口都可用。服务必须显式声明 `api: "openai-images"`（其它 api 的服务收到该路径会 400 并提示改 api）。
+
+| 上游协议 upstream_api | 上游 | 行为 |
+|---|---|---|
+| `openai-images`（默认） | OpenAI Images 兼容（OpenAI / 百炼 compatible-mode / 其它中转） | **整包透传**；`image_url` 留空时由 `openai_url` 推导 `/images/generations` |
+| `dashscope-images` | 阿里云百炼 DashScope 原生 multimodal-generation | `prompt` → `input.messages[0].content` 的 `{text}` 块，`image` → 若干 `{image}` 块，其余参数转 `parameters`（size 的 `x` → `*`）；响应 `output.choices[].message.content[].image` → `data[].url` / `data[].b64_json` |
+
+请求字段：`model`（必填，或由 override_model 使用服务主模型）、`prompt`（必填非空）、`image`（可选：URL 或
+data URL 字符串 / 字符串数组，图生图/编辑用）、`n`、`size`、`response_format`（`url` / `b64_json`）、
+`negative_prompt`、`seed`、`prompt_extend`、`prompt_extend_mode`、`enable_thinking`、`watermark`。
+`dashscope-images` 只转发上述 DashScope 支持的字段（未识别的 OpenAI 字段丢弃）；OpenAI 透传时整包转发。
+
+**qwen-image-3.0（DashScope 原生协议）示例**：
+
+```json
+{
+  "accounts": [
+    {
+      "id": "acc-img",
+      "name": "qwen-image",
+      "image_url": "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+    }
+  ],
+  "services": [
+    {
+      "comment": "qwen-image-3.0",
+      "account": "acc-img",
+      "api": "openai-images",
+      "upstream_api": "dashscope-images",
+      "model": "qwen-image-3.0",
+      "listen_address": 11020
+    }
+  ]
+}
+```
+
+（API Key 照常放 `auth.json` 或 `accounts[].api_key`。你账号专属域名下的
+`…/api/v1/services/aigc/multimodal-generation/generation` 可原样填入 `image_url`。）
+
+调用（任何 OpenAI Images 客户端等价）：
+
+```bash
+curl http://127.0.0.1:11020/v1/images/generations \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen-image-3.0","prompt":"一只坐在窗台上的橘猫","size":"1024x1024","prompt_extend":true}'
+```
+
+返回 OpenAI Images 兼容形状：`{"created":…,"data":[{"url":"…"}],"usage":{…图片计数…}}`；
+`response_format: "b64_json"` 时 `data[].b64_json` 为无前缀 Base64。DashScope 原生错误
+`{code,message,request_id}` 会转成 OpenAI `{"error":…}`（HTTP 502）。OpenAI Images 兼容上游
+（如百炼 compatible-mode 的 `/compatible-mode/v1/images/generations`）则设 `upstream_api: "openai-images"`，
+`image_url` 直接填该地址，或留空由 `openai_url` 推导。
+
+限制：
+
+- 仅同步非流式；`stream: true` 会 400。
+- 只支持 `POST /v1/images/generations`。`/v1/images/edits`、`/v1/images/variations` 等 multipart 端点未接入，
+  会 404；图生图/编辑请用 generations 的 `image` 字段。
+- 入口聚合：服务声明 `api: "openai-images"` 后即可通过统一入口 `/v1/images/generations` 按模型名调用；
+  未声明该 api 的服务收到图片路径会被 400 拒绝，不静默当 chat 处理。
+- 图片 `usage` 是图片计数而非 token，目前**不写入 token 统计**。
+
+### 视频生成（api=openai-videos）
+
+入站固定为 OpenAI Videos 兼容协议：`POST /v1/videos`（创建，JSON）、`GET /v1/videos/{id}`（查询）、
+`GET /v1/videos/{id}/content`（内容）。服务必须显式声明 `api: "openai-videos"`。
+
+| 上游协议 upstream_api | 上游 | 行为 |
+|---|---|---|
+| `openai-videos`（默认） | OpenAI Videos 兼容 | **整包透传**；`video_url` 留空时由 `openai_url` 推导 `/videos` |
+| `dashscope-videos` | 阿里云百炼 DashScope 异步视频任务 | 创建时补 `X-DashScope-Async: enable`，转到 `…/api/v1/services/aigc/video-generation/video-synthesis`；`prompt` → `input.prompt`，`input_reference.image_url` → `input.image_url`，`seconds` → `parameters.duration`，`size` → `parameters.ratio` / `parameters.resolution`；`seed`、`watermark`、`prompt_extend` 及 `input` / `parameters` 额外字段透传；查询走 `GET {origin}/api/v1/tasks/{task_id}` |
+
+请求常用字段：`model`、`prompt`（必填）、`input_reference`（`image_url` 可传 URL / data URL；
+DashScope 不支持 `file_id`）、`seconds`、`size`。模型特有字段可放在 `input` / `parameters` 里透传给
+DashScope。状态映射：`PENDING` → `queued`、`RUNNING` → `in_progress`、`SUCCEEDED` → `completed`、
+`FAILED` / `CANCELED` / `UNKNOWN` → `failed`；成功时响应额外带 `video_url`。
+
+**视频统一入口**：入口创建响应里的 `video.id` 会带 `<服务id>__o2a__` 前缀，用于后续
+`GET /v1/videos/{id}` / `/content` 回查成员服务（入口的 GET 没有 `model` 可用）。
+请原样使用入口返回的 id；单服务端口返回的 id 无前缀。
+
+```json
+{
+  "accounts": [{
+    "id": "acc-video", "name": "video",
+    "video_url": "https://dashscope.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis"
+  }],
+  "services": [{
+    "comment": "qwen-video", "account": "acc-video",
+    "api": "openai-videos", "upstream_api": "dashscope-videos",
+    "model": "你的视频模型名", "listen_address": 11021
+  }]
+}
+```
+
+限制：
+
+- 只支持上面的创建 / 查询 / 内容三个端点；列表、删除、remix 未接入（会 404）；`stream: true` 会 400。
+- DashScope 视频是异步任务：创建后需轮询 `GET /v1/videos/{id}` 到 `completed`，再取 `/content` 或 `video_url`。
+- 视频 `usage` 是时长/分辨率等计数而非 token，目前**不写入 token 统计**。
+
+### 语音合成 / 语音识别（api=openai-audio）
+
+入站为 OpenAI Audio 兼容：`POST /v1/audio/speech`（JSON → 音频二进制）、
+`POST /v1/audio/transcriptions`（multipart/form-data，`file` 字段）；`POST /v1/audio/translations`
+仅支持 OpenAI Audio 兼容上游透传。服务必须显式声明 `api: "openai-audio"`。
+
+| 上游协议 upstream_api | 上游 | 行为 |
+|---|---|---|
+| `openai-audio`（默认） | OpenAI Audio 兼容 | **整包透传**；`speech_url` / `transcription_url` 留空时由 `openai_url` 分别推导 `/audio/speech`、`/audio/transcriptions`；transcription 保留原始 multipart 字节和 Content-Type |
+| `dashscope-audio` | DashScope TTS / ASR | speech：`input` → `input.text`、`voice`、`response_format` → `format`、`instructions` → `instruction`、`speed` → `rate`；TTS 支持 URL 下载或 base64 `data` 结果并返回音频字节。transcription：`file` → `input_audio.data` 的 data URI，`prompt` → `input_text`，从文件名 / Content-Type 判断 `parameters.format`，可带 `sample_rate`、`language` |
+
+DashScope 语音识别结果会转成 OpenAI 文本格式：支持 `response_format` = `json`（默认，`{"text":…}`）、
+`text`、`srt`、`vtt`、`verbose_json`（含 segments / words，时间从毫秒换算为秒）。
+`dashscope-audio` 下 `/v1/audio/translations` 会 400；`stream_format: "sse"`（TTS）和
+transcription 的 `stream: "true"` 不支持（400）。`openai-audio` 透传时使用上游原始响应与 Content-Type。
+
+```json
+{
+  "accounts": [{
+    "id": "acc-audio", "name": "audio",
+    "speech_url": "https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer",
+    "transcription_url": "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+  }],
+  "services": [{
+    "comment": "qwen-audio", "account": "acc-audio",
+    "api": "openai-audio", "upstream_api": "dashscope-audio",
+    "model": "你的音频模型名", "listen_address": 11022
+  }]
+}
+```
+
+限制：语音类 `usage` 口径随上游而异，目前**不写入 token 统计**；multipart 请求的 `model`
+字段用于入口选服务（transcription 需带 `model` 表单字段）。
 
 ### 统一入口（聚合）：一个端口接 Claude Code / pi / Codex
 
@@ -306,6 +454,9 @@ reqwest 属于后者，而它**不读** Windows 的 WinHTTP/IE 设置；代理�
 | Claude Code、pi（anthropic provider） | `/v1/messages`（含 `/count_tokens`） | Anthropic Messages |
 | pi（openai provider）、任意 OpenAI SDK | `/v1/chat/completions` | OpenAI Chat |
 | Codex | `/v1/responses` | OpenAI Responses |
+| 图片客户端（OpenAI Images 兼容） | `/v1/images/generations` | OpenAI Images |
+| 视频客户端（OpenAI Videos 兼容） | `/v1/videos`、`/v1/videos/{id}`、`/v1/videos/{id}/content` | OpenAI Videos |
+| 语音客户端（OpenAI Audio 兼容） | `/v1/audio/speech`、`/v1/audio/transcriptions`、`/v1/audio/translations` | OpenAI Audio |
 
 **上游协议自动适配**：不同账号可能说不同协议，入口按「入站协议 × 该服务声明的上游协议」选链路；
 服务自身已经支持的组合一字不改（与独立端口直连语义等价，差分测试保护）：

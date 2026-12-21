@@ -1260,7 +1260,26 @@ function validateConfigList(): string[] {
     // 注意 client=anthropic 不需要这条：账号只有 Anthropic 端点时走原生 Direct 透传，是支持的。
     const cli = String(s.client || "auto").trim();
     const accOfSvc = accountById(s.account);
-    if (cli === "openai" && !String(accOfSvc?.openai_url || "").trim()) {
+    const mediaApi = String(s.api || "").trim();
+    const hasOpenai = !!String(accOfSvc?.openai_url || "").trim();
+    const mediaMissing =
+      mediaApi === "openai-images"
+        ? !String(accOfSvc?.image_url || "").trim() && !hasOpenai
+        : mediaApi === "openai-videos"
+          ? !String(accOfSvc?.video_url || "").trim() && !hasOpenai
+          : mediaApi === "openai-audio"
+            ? !String(accOfSvc?.speech_url || "").trim() &&
+              !String(accOfSvc?.transcription_url || "").trim() &&
+              !hasOpenai
+            : false;
+    const isMediaApi =
+      mediaApi === "openai-images" || mediaApi === "openai-videos" || mediaApi === "openai-audio";
+    if (mediaMissing) {
+      errs.push(
+        `服务「${comment}」选了媒体入口协议 api=${mediaApi}，但账号「${accOfSvc?.name || s.account}」没有对应端点：` +
+          "请填写 image_url / video_url / speech_url / transcription_url，或填写 openai_url 以推导默认端点"
+      );
+    } else if (!isMediaApi && cli === "openai" && !hasOpenai) {
       errs.push(
         `服务「${comment}」选了 OpenAI 形状客户端，但账号「${accOfSvc?.name || s.account}」没有 OpenAI 端点：` +
           "引擎会在运行时报 400 无法接入。请给账号补 openai_url，或把客户端形状改为 auto / anthropic"
@@ -1273,8 +1292,17 @@ function validateConfigList(): string[] {
   }
   for (const a of cfg.accounts || []) {
     if (!String(a.name || "").trim()) errs.push("账号名称不能为空");
-    if (!String(a.openai_url || "").trim() && !String(a.anthropic_url || "").trim()) {
-      errs.push(`账号「${a.name || a.id}」未配置任何端点（OpenAI / Anthropic 至少填一个）`);
+    if (
+      !String(a.openai_url || "").trim() &&
+      !String(a.anthropic_url || "").trim() &&
+      !String(a.image_url || "").trim() &&
+      !String(a.video_url || "").trim() &&
+      !String(a.speech_url || "").trim() &&
+      !String(a.transcription_url || "").trim()
+    ) {
+      errs.push(
+        `账号「${a.name || a.id}」未配置任何端点（OpenAI / Anthropic / 图片 / 视频 / 语音至少填一个）`
+      );
     }
   }
   // 聚合（统一入口）按服务形状校验：它与普通服务共用端口、账号与名字空间
@@ -1417,6 +1445,12 @@ function normalizeConfig() {
     }
     s.context_1m = !!s.context_1m;
     if (!s.api) delete s.api;
+    const apiNow = String(s.api || "").trim();
+    if (!s.upstream_api || s.upstream_api === "openai-completions") {
+      if (apiNow === "openai-images") s.upstream_api = "openai-images";
+      else if (apiNow === "openai-videos") s.upstream_api = "openai-videos";
+      else if (apiNow === "openai-audio") s.upstream_api = "openai-audio";
+    }
     if (!s.upstream_api || s.upstream_api === "openai-completions") delete s.upstream_api;
     if (!s.thinking_mode || s.thinking_mode === "auto") delete s.thinking_mode;
     //  白名单 / 别名 / 策略归一化（空值删除字段，与 normalizeConfig 风格一致）
@@ -1444,6 +1478,10 @@ function normalizeConfig() {
     a.api_key = String(a.api_key || "");
     a.openai_url = String(a.openai_url || "").trim();
     a.anthropic_url = String(a.anthropic_url || "").trim();
+    a.image_url = String(a.image_url || "").trim();
+    a.video_url = String(a.video_url || "").trim();
+    a.speech_url = String(a.speech_url || "").trim();
+    a.transcription_url = String(a.transcription_url || "").trim();
     // 账号级转发默认值（max_tokens / context_1m / thinking_mode / pricing）：
     // 留空 / 未勾选 / 非法一律不落配置，避免把「未声明」写成显式默认值。
     // quota_source / quota / api 等其它账号字段不在这里动。
