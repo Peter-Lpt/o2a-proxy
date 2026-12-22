@@ -3,6 +3,9 @@ use super::{collect, ADAPTERS};
 use chrono::{DateTime, Local, Timelike};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 use tauri::Manager;
 
 #[derive(Default, serde::Serialize)]
@@ -46,43 +49,100 @@ fn summarize(scan: collect::Scan) -> Value {
     json!({"days":days,"warning":scan.warning})
 }
 
-#[tauri::command]
-pub async fn local_agent_usage(app: tauri::AppHandle) -> Result<Vec<Value>, String> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    tauri::async_runtime::spawn_blocking(move || {
-        let _guard = LOCK.lock().map_err(|_| "扫描失败")?;
-        let root = crate::base_dir(&app.state::<crate::AppState>()).join("data/agents/local");
+// 切标签页会重新挂载页面并调用本命令；短时间内复用上次汇总，手动刷新可绕过。
+const USAGE_TTL: Duration = Duration::from_secs(120);
 
-        let mut rows = Vec::new();
-        for a in ADAPTERS.iter() {
-            let Some(path) = a.path() else {
-                continue;
-            };
-            let scan = match path.try_exists() {
-                Ok(false) => Ok(collect::Scan::default()),
-                Ok(true) => collect::scan(a.kind, &path, &root.join(a.kind)),
-                Err(_) => Err("无法访问本地目录".into()),
-            };
-            let mut row = summarize(scan.unwrap_or_else(|warning| collect::Scan {
-                warning,
-                ..Default::default()
-            }));
-            row["detected"] = json!(path.exists());
-            row["official"] = json!(a.official.is_some());
-            if a.kind == "doubaowork" && !row["days"].as_object().unwrap().is_empty() {
-                row["warning"] = json!(format!(
-                    "来自 VibeBar，仅记录输入量，输出及缓存未知。{}",
-                    row["warning"].as_str().unwrap_or_default()
-                ));
-            }
-            row["kind"] = json!(a.kind);
-            row["name"] = json!(a.name);
-            rows.push(row);
+struct UsageCache {
+    root: Option<PathBuf>,
+    rows: Option<Vec<Value>>,
+    built_at: Option<Instant>,
+    scanning: bool,
+}
+
+static USAGE_CACHE: Mutex<UsageCache> = Mutex::new(UsageCache {
+    root: None,
+    rows: None,
+    built_at: None,
+    scanning: false,
+});
+static USAGE_READY: Condvar = Condvar::new();
+
+fn scan_rows(root: &Path) -> Result<Vec<Value>, String> {
+    let mut rows = Vec::new();
+    for a in ADAPTERS.iter() {
+        let Some(path) = a.path() else {
+            continue;
+        };
+        let scan = match path.try_exists() {
+            Ok(false) => Ok(collect::Scan::default()),
+            Ok(true) => collect::scan(a.kind, &path, &root.join(a.kind)),
+            Err(_) => Err("无法访问本地目录".into()),
+        };
+        let mut row = summarize(scan.unwrap_or_else(|warning| collect::Scan {
+            warning,
+            ..Default::default()
+        }));
+        row["detected"] = json!(path.exists());
+        row["official"] = json!(a.official.is_some());
+        if a.kind == "doubaowork" && !row["days"].as_object().unwrap().is_empty() {
+            row["warning"] = json!(format!(
+                "来自 VibeBar，仅记录输入量，输出及缓存未知。{}",
+                row["warning"].as_str().unwrap_or_default()
+            ));
         }
-        Ok(rows)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+        row["kind"] = json!(a.kind);
+        row["name"] = json!(a.name);
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+fn local_usage(app: &tauri::AppHandle, force: bool) -> Result<Vec<Value>, String> {
+    let requested_at = Instant::now();
+    let root = crate::base_dir(&app.state::<crate::AppState>()).join("data/agents/local");
+    let mut cache = USAGE_CACHE.lock().map_err(|_| "扫描失败")?;
+    loop {
+        if cache.scanning {
+            cache = USAGE_READY.wait(cache).map_err(|_| "扫描失败")?;
+            continue;
+        }
+        // 「统一位置」可在设置里切换，缓存必须跟着数据目录走。
+        if cache.root.as_deref() != Some(root.as_path()) {
+            cache.root = Some(root.clone());
+            cache.rows = None;
+            cache.built_at = None;
+        }
+        if let Some(at) = cache.built_at {
+            // 扫描期间到达的调用（含强制刷新）直接复用刚产出的结果。
+            if (!force && at.elapsed() < USAGE_TTL) || at >= requested_at {
+                return Ok(cache.rows.clone().unwrap_or_default());
+            }
+        }
+        cache.scanning = true;
+        drop(cache);
+        // 即使扫描 panic 也要复位 scanning，否则后续调用会一直等。
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scan_rows(&root)))
+            .unwrap_or_else(|_| Err("扫描失败".into()));
+        let mut cache = USAGE_CACHE.lock().map_err(|_| "扫描失败")?;
+        cache.scanning = false;
+        if let Ok(rows) = &result {
+            cache.rows = Some(rows.clone());
+            cache.built_at = Some(Instant::now());
+        }
+        USAGE_READY.notify_all();
+        return result;
+    }
+}
+
+#[tauri::command]
+pub async fn local_agent_usage(
+    app: tauri::AppHandle,
+    force: Option<bool>,
+) -> Result<Vec<Value>, String> {
+    let force = force.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || local_usage(&app, force))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[test]

@@ -7,6 +7,10 @@ use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Mutex,
+    },
     time::{Duration, Instant, SystemTime},
 };
 mod database;
@@ -66,11 +70,14 @@ fn label(raw: &str) -> String {
     }
 }
 
-const MAX_EVENTS: usize = 100_000;
+// 全量建索引可能累计十万级事件，上限只防失控，正常不会触发。
+const MAX_EVENTS: usize = 1_000_000;
 const MAX_FILES: usize = 12_000;
 const MIB: u64 = 1024 * 1024;
 const MAX_CACHE: u64 = 96 * MIB;
 const MAX_LINE: u64 = 8 * MIB;
+const SCAN_DEADLINE: Duration = Duration::from_secs(60);
+const SCAN_WORKERS: usize = 4;
 
 #[derive(Default, Serialize, Deserialize)]
 struct Index {
@@ -321,7 +328,7 @@ pub fn scan(kind: &str, path: &Path, cache_dir: &Path) -> Result<Scan, String> {
         "omp" => "pi",
         codec => codec,
     };
-    let deadline = Instant::now() + Duration::from_secs(25);
+    let deadline = Instant::now() + SCAN_DEADLINE;
     let (paths, incomplete) = files(kind, path, deadline)?;
     let mut warnings = Vec::new();
     if incomplete {
@@ -358,73 +365,94 @@ pub fn scan(kind: &str, path: &Path, cache_dir: &Path) -> Result<Scan, String> {
         }
     }
     let mut out = Scan::default();
-    let mut events = BTreeMap::new();
-    let mut failed = 0;
-    let mut skipped = 0;
-    let mut limited = false;
+    let events = Mutex::new(BTreeMap::new());
+    let failed = AtomicUsize::new(0);
+    let skipped = AtomicUsize::new(0);
+    let limited = AtomicBool::new(false);
+    let bytes = AtomicU64::new(0);
+    let cache_size = Mutex::new(cache_size);
+    let next = AtomicUsize::new(0);
     let db = database::supports(kind);
-    for (path, key) in paths.iter().zip(keys) {
-        if Instant::now() > deadline || events.len() >= MAX_EVENTS {
-            limited = true;
-            break;
-        }
-        let cp = cache_dir.join(key);
-        let mut idx = cached(&cp).unwrap_or_default();
-        let Ok(s) = stamp(path, db) else {
-            failed += 1;
-            continue;
-        };
-        if idx.stamp.as_ref() != Some(&s) {
-            if out.bytes >= 256 * MIB {
-                limited = true;
-            } else {
-                let update = if db {
-                    database::read(kind, path, &mut idx, &mut out.bytes)
-                } else if kind == "gemini" && path.extension().is_some_and(|s| s == "json") {
-                    extra::gemini(path, &mut idx, &mut out.bytes)
-                } else {
-                    update_log(kind, path, &mut idx, &s, &mut out.bytes, deadline)
-                };
-                if update.is_err() {
-                    failed += 1;
-                    idx = cached(&cp).unwrap_or_default();
-                } else {
-                    idx.stamp = Some(s);
-                    let old = cp.metadata().map_or(0, |m| m.len());
-                    let save = (|| -> io::Result<()> {
-                        let buf = serde_json::to_vec(&idx)?;
-                        let new = cache_size.saturating_sub(old) + buf.len() as u64;
-                        if new > MAX_CACHE {
-                            return Err(io::Error::other("cache limit"));
+    let workers = SCAN_WORKERS.min(paths.len());
+    // 各文件的解析、缓存读写互不共享状态；事件去重与磁盘占用在各自的锁内合并。
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut bytes_read = 0u64;
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= paths.len() {
+                        break;
+                    }
+                    if Instant::now() > deadline || limited.load(Ordering::Relaxed) {
+                        limited.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    let path = &paths[i];
+                    let cp = cache_dir.join(&keys[i]);
+                    let mut idx = cached(&cp).unwrap_or_default();
+                    let Ok(s) = stamp(path, db) else {
+                        failed.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    };
+                    if idx.stamp.as_ref() != Some(&s) {
+                        let update = if db {
+                            database::read(kind, path, &mut idx, &mut bytes_read)
+                        } else if kind == "gemini" && path.extension().is_some_and(|s| s == "json")
+                        {
+                            extra::gemini(path, &mut idx, &mut bytes_read)
+                        } else {
+                            update_log(kind, path, &mut idx, &s, &mut bytes_read, deadline)
+                        };
+                        if update.is_err() {
+                            failed.fetch_add(1, Ordering::Relaxed);
+                            idx = cached(&cp).unwrap_or_default();
+                        } else {
+                            idx.stamp = Some(s);
+                            let old = cp.metadata().map_or(0, |m| m.len());
+                            let buf = serde_json::to_vec(&idx).unwrap_or_default();
+                            let mut size = cache_size.lock().unwrap_or_else(|e| e.into_inner());
+                            let new = size.saturating_sub(old) + buf.len() as u64;
+                            let saved = !buf.is_empty()
+                                && new <= MAX_CACHE
+                                && (|| -> io::Result<()> {
+                                    let mut file = tempfile::NamedTempFile::new_in(cache_dir)?;
+                                    std::io::Write::write_all(&mut file, &buf)?;
+                                    file.persist(&cp)?;
+                                    Ok(())
+                                })()
+                                .is_ok();
+                            if saved {
+                                *size = new;
+                            } else {
+                                limited.store(true, Ordering::Relaxed);
+                            }
                         }
-                        let mut file = tempfile::NamedTempFile::new_in(cache_dir)?;
-                        std::io::Write::write_all(&mut file, &buf)?;
-                        file.persist(&cp)?;
-                        cache_size = new;
-                        Ok(())
-                    })();
-                    if save.is_err() {
-                        limited = true
+                    }
+                    skipped.fetch_add(idx.skipped, Ordering::Relaxed);
+                    let mut merged = events.lock().unwrap_or_else(|e| e.into_inner());
+                    for ev in idx.events {
+                        if !ev.valid() {
+                            continue;
+                        }
+                        if merged.len() >= MAX_EVENTS {
+                            limited.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        let entry = merged.entry(ev.id.clone()).or_insert_with(|| ev.clone());
+                        if (ev.output, ev.timestamp) > (entry.output, entry.timestamp) {
+                            *entry = ev
+                        }
                     }
                 }
-            }
+                bytes.fetch_add(bytes_read, Ordering::Relaxed);
+            });
         }
-        skipped += idx.skipped;
-        for ev in idx.events {
-            if !ev.valid() {
-                continue;
-            }
-            if events.len() >= MAX_EVENTS {
-                limited = true;
-                break;
-            }
-            let entry = events.entry(ev.id.clone()).or_insert_with(|| ev.clone());
-            if (ev.output, ev.timestamp) > (entry.output, entry.timestamp) {
-                *entry = ev
-            }
-        }
-    }
-    if limited {
+    });
+    let events = events.into_inner().unwrap_or_else(|e| e.into_inner());
+    let failed = failed.load(Ordering::Relaxed);
+    let skipped = skipped.load(Ordering::Relaxed);
+    if limited.load(Ordering::Relaxed) {
         warnings.push("索引达到资源上限或写入失败，统计可能不完整".into())
     }
     if skipped > 0 {
@@ -439,6 +467,7 @@ pub fn scan(kind: &str, path: &Path, cache_dir: &Path) -> Result<Scan, String> {
     if kind == "hermes" {
         warnings.push("会话模型汇总按末次使用日期归属，无法逐请求匹配".into())
     }
+    out.bytes = bytes.load(Ordering::Relaxed);
     out.events = events.into_values().collect();
     out.events.sort_by_key(|e| e.timestamp);
     out.warning = warnings.join("；");

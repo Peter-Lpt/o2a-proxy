@@ -116,11 +116,11 @@ async function toggle(kind: string, event: MouseEvent) {
   await nextTick();
   button.parentElement?.scrollIntoView({ block: "nearest" });
 }
-async function refresh() {
+async function refresh(force = false) {
   loading.value = true;
   error.value = "";
   try {
-    sources.value = await call<LocalAgent[]>("local_agent_usage");
+    sources.value = await call<LocalAgent[]>("local_agent_usage", force ? { force: true } : undefined);
     for (const a of sources.value) visibility.value[a.kind] = localStorage.getItem(visibilityKey(a.kind)) || "auto";
     now.value = new Date();
     if (!models.value.some(m => m.value === filter.value)) filter.value = "";
@@ -139,7 +139,7 @@ function bind(kind: string, event: Event) {
   else localStorage.removeItem(key(kind));
   bindings.value[kind] = id;
 }
-onMounted(refresh);
+onMounted(() => refresh());
 </script>
 
 <template>
@@ -156,7 +156,7 @@ onMounted(refresh);
       <SelectBox v-model="filter" :options="models" size="sm" title="按模型筛选本地用量" />
       <button v-if="period !== 'today' || filter" class="reset" @click="reset">重置</button>
       <button class="settings" :disabled="!updated" @click="manage = true">来源与额度</button>
-      <button class="icon-btn" :disabled="loading" :class="{spinning:loading}" title="重新扫描" @click="refresh"><Icon name="refresh" :size="14"/></button>
+      <button class="icon-btn" :disabled="loading" :class="{spinning:loading}" title="重新扫描" @click="refresh(true)"><Icon name="refresh" :size="14"/></button>
     </div>
     <CalendarHeat v-if="calendar" service="" :local-tokens="heat" :show-cost="false"
       :sel-start="axis.start" :sel-end="axis.end" @quick="choose" @reset="choose('today')" @select="selectDays" />
