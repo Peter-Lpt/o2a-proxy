@@ -15,7 +15,7 @@ check(!canBind("pi", official) && !canBind("hermes", official) && !canBind("clau
   && !canBind("codex", { id: "fake", openai_url: "https://api.openai.com.example.org" })
   && !canBind("codex", { id: "none" }), "拒绝第三方、混合端点与无对应官方账号的客户端");
 
-import { bounds, timeline, summarize as summarizeAgent } from "./agentTimeline.ts";
+import { agentChartMax, bounds, groupAgentSeries, timeline, summarize as summarizeAgent, rankAgentUsage } from "./agentTimeline.ts";
 const newYear = new Date(2025, 0, 1);
 check(bounds("week", newYear).start === "2024-12-30" &&
   bounds("lastweek", newYear).end === "2024-12-29" &&
@@ -33,3 +33,28 @@ check(weekUsage.series.join() === "0,10,20" && weekUsage.sessions === 1 &&
   hourly.series.length === 24 && hourly.series[0] === 10 && hourly.tokens === 10 &&
   long.series.length <= 45 && long.series.reduce((x,y) => x+y, 0) === 30,
   "小时、跨日、长区间与模型筛选守恒，会话跨模型去重");
+
+const many=Array.from({length:200},(_,i)=>({
+  kind:"agent-"+i,name:"Agent "+i,tokens:i+1,series:[200-i,i+1],last:i,
+}));
+const tokenTotal=many.reduce((n,a)=>n+a.tokens,0);
+const top=rankAgentUsage(many,-1,tokenTotal,6);
+check(top.rows.length===6 && top.count===200 && top.rows[0].kind==="agent-199",
+  "大量 Agent 默认只渲染前六项，完整计数可展开");
+const all=rankAgentUsage(many,-1,tokenTotal,200);
+check(all.count===200 && all.rows.length===200 &&
+  all.rows.find(a=>a.kind==="agent-42")?.share===43/tokenTotal*100,"展开不改变汇总或占比分母");
+const pinned=rankAgentUsage(many,0,tokenTotal,200);
+check(pinned.rows[0].kind==="agent-0" && pinned.rows[0].amount===200 &&
+  Math.abs(pinned.rows.reduce((n,a)=>n+a.share,0)-100)<1e-8,"固定柱形按该时段排序，全部 Agent 占比守恒");
+
+check(agentChartMax(0)===1 && agentChartMax(130200)===200000 &&
+  agentChartMax(2500000)===2500000 && agentChartMax(2500001)===5000000 &&
+  agentChartMax(9900000000)===10000000000,
+  "趋势坐标轴刻度向上取整且真实峰值不溢出");
+
+const grouped = groupAgentSeries([...many].reverse());
+check(grouped.length === 6 && grouped[5].grouped &&
+  [0, 1].every(i => grouped.reduce((n, a) => n + a.series[i], 0) === many.reduce((n, a) => n + a.series[i], 0)) &&
+  groupAgentSeries(many.slice(0, 6)).every(a => !a.grouped),
+  "多 Agent 图表合并其他来源但每个时段总量守恒");

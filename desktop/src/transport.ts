@@ -10,7 +10,7 @@
  * （`window.__O2A_WRY__` + `/invoke` + `o2a://event`），那版 Rust 实现
  * （原 `crates/o2a-desktop-wry`）已废弃删除，前端分支已随之移除。
  */
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { emit as tauriEmit, listen as tauriListen } from "@tauri-apps/api/event";
 import { DEV_MOCK, mockCall, mockEmit, mockListen } from "./devmock";
 
@@ -21,6 +21,14 @@ export async function call<T = any>(
 ): Promise<T> {
   if (DEV_MOCK) return mockCall<T>(command, args);
   return invoke<T>(command, args);
+}
+
+/** Optional per-invocation progress, never broadcast to other windows. */
+export async function callWithProgress<T, P>(
+  command: string, args: Record<string, unknown>, onProgress: (progress: P) => void,
+): Promise<T> {
+  if (DEV_MOCK) return mockCall<T>(command, { ...args, onProgress });
+  return invoke<T>(command, { ...args, onProgress: new Channel<P>(onProgress) });
 }
 
 /** 事件订阅：返回取消函数。 */

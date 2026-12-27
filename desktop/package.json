@@ -10,6 +10,7 @@
     "dev:dual": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-dual.ps1",
     "build": "vue-tsc --noEmit && vite build",
     "test:units": "node src/stores/config.test.ts && node src/stores/quotaScope.test.ts && node src/stores/accountDefaults.test.ts && node src/stores/entryShape.test.ts && node src/stores/serviceAttribution.test.ts && node src/stores/ui.test.ts && node src/stores/agentUsage.test.ts && node scripts/stats.test.mjs",
+    "test:agent-ui": "node scripts/agent-ui.test.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

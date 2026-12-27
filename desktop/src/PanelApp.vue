@@ -141,7 +141,9 @@
     </nav>
 
     <main ref="panelMain">
-      <AgentsView v-if="page === 'agents'" />
+      <KeepAlive>
+        <AgentsView v-if="page === 'agents'" />
+      </KeepAlive>
       <!-- 统计（拆分为 views/StatsView.vue） -->
       <section v-show="page === 'stats'" class="panel stats-panel" :class="{ active: page === 'stats' }">
         <StatsView :theme="theme" @add-service="addService" @go-accounts="goAccounts" />

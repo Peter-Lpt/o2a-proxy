@@ -505,23 +505,47 @@ function buildStatus() {
 
 const handlers: Record<string, Handler> = {
   local_agent_quota: () => [{label:"5 小时", usedPercent:32, resetAt:Math.floor(Date.now()/1000)+4800, updatedAt:Math.floor(Date.now()/1000)}],
-  local_agent_usage: () => [
-    ["zcode", "ZCode", "", 0],
-    ["codex", "Codex", "gpt-5", 8200],
-    ["claude", "Claude Code", "claude-sonnet", 5200],
-    ["dsh", "DeepSeek Harness", "deepseek-chat", 1500],
-  ].map(([kind, name, model, rate]) => {
-    const days = Object.fromEntries(Array.from({ length: 90 }, (_, i) => {
-      const date = new Date();
-      date.setDate(date.getDate() - i);
-      const hours = Array.from({ length: 24 }, (_, h) =>
-        h < 7 || (!i && h > NOW.getHours()) ? 0 : ((h * 7 + i + Number(rate)) % 11) * Number(rate));
-      const tokens = hours.reduce((a, b) => a + b);
-      return [iso(date), { [model]: { parts: [tokens * .4, tokens * .1, tokens / 2, 0],
-        hours, sessions: [i, i + 1], last: Math.floor(date.getTime() / 1000) } }];
-    }));
-    return { kind, name, days: rate ? days : {}, warning: "", detected: !!rate, official: !!rate };
-  }),
+  local_agent_usage: async (args) => {
+    const params = typeof window === "undefined" ? new URLSearchParams() : new URLSearchParams(window.location.search);
+    const stress = params.get("agentFixture") === "many";
+    const fixtures: [string, string, string, number][] = [
+      ["zcode", "ZCode", "", 0],
+      ["codex", "Codex", "gpt-5", 8200],
+      ["claude", "Claude Code", "claude-sonnet", 5200],
+      ["dsh", "DeepSeek Harness", "deepseek-chat", 1500],
+    ];
+    if (stress) {
+      fixtures.push(["pi", "Pi", "deepseek-chat", 1300], ["hermes", "Hermes", "gpt-5", 200]);
+      for (let i = 0; i < 40; i++) {
+        fixtures.push(["fixture-" + i, "Synthetic Agent " + i + " · 长名称验证", "fixture-model-" + (i % 7), i + 10]);
+      }
+    }
+    const checkedAt = Math.floor(Date.now() / 1000);
+    const rows = fixtures.map(([kind, name, model, rate]) => {
+      const days = Object.fromEntries(Array.from({ length: 90 }, (_, i) => {
+        const date = new Date();
+        date.setDate(date.getDate() - i);
+        // Stress fixtures are deterministic even when tests run before 07:00.
+        const hours = Array.from({ length: 24 }, (_, h) =>
+          h < 7 || (!stress && !i && h > NOW.getHours()) ? 0 : ((h * 7 + i + rate) % 11) * rate);
+        const tokens = hours.reduce((a, b) => a + b);
+        return [iso(date), { [model]: {
+          parts: [tokens * .4, tokens * .1, tokens / 2, 0],
+          hours, sessions: [i, i + 1], last: Math.floor(date.getTime() / 1000),
+        } }];
+      }));
+      return { kind, name, days: rate ? days : {}, warning: "", detected: !!rate,
+        official: ["codex", "claude", "dsh"].includes(kind), checkedAt, scannedAt: checkedAt };
+    });
+    // A deliberately slow synthetic final provider for browser-only progress tests.
+    if (params.get("agentProgress") === "1") {
+      for (let i = 0; i < rows.length; i++) {
+        if (i === rows.length - 1) await new Promise(r => setTimeout(r, 900));
+        args?.onProgress?.({ completed: i + 1, total: rows.length, row: args?.includeRows ? rows[i] : undefined });
+      }
+    }
+    return rows;
+  },
   read_config: () => JSON.parse(JSON.stringify(CONFIG)),
   // 真的把改动并回 CONFIG：保存后 loadConfig 才能读回新值，
   // 否则「保存 → 脏标清空 → 再读一次」这条链路在浏览器里永远验不了。

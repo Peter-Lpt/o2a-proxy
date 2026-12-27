@@ -51,12 +51,12 @@ async function query(kind: string) {
   if (busy.value || !enabled.value[kind]) return;
   busy.value = kind;
   errors.value[kind] = "";
-  delete results.value[kind];
   try {
-    results.value[kind] = await call<Limit[]>("local_agent_quota", { kind });
-    if (!results.value[kind].length) errors.value[kind] = "当前登录未返回额度";
+    const next = await call<Limit[]>("local_agent_quota", { kind });
+    if (next.length) results.value[kind] = next;
+    else errors.value[kind] = (results.value[kind]?.length ? "保留上次额度；" : "") + "当前登录未返回额度";
   } catch (e) {
-    errors.value[kind] = String(e);
+    errors.value[kind] = (results.value[kind]?.length ? "保留上次额度；" : "") + String(e);
   } finally {
     busy.value = "";
   }
@@ -73,7 +73,7 @@ async function query(kind: string) {
       <button class="done" @click="$emit('close')"><Icon name="check" :size="14"/>完成</button>
     </div>
     <div v-if="!quota" class="pane">
-      <p>自动显示有历史用量的来源。隐藏后仍会扫描，用量不计入汇总。</p>
+      <p>自动显示已检测到、有历史用量或暂时读取失败的来源。隐藏后仍会扫描，用量不计入汇总。</p>
       <section v-for="group in groups" :key="group.title">
         <h3>{{ group.title }} <span>{{ group.rows.length }}</span></h3>
         <article v-for="a in group.rows" :key="a.kind">
@@ -81,7 +81,8 @@ async function query(kind: string) {
             <AgentMark :kind="a.kind" :name="a.name" />
             <div class="identity">
               <b>{{ a.name }}</b>
-              <small v-if="a.count" class="active">{{ a.count }} 天有记录</small>
+              <small v-if="a.stale" class="warn">读取失败 · {{ a.count ? '保留旧记录' : '暂无可信用量' }}</small>
+              <small v-else-if="a.count" class="active">{{ a.count }} 天有记录</small>
               <small v-else-if="a.detected">暂无用量</small>
             </div>
             <div class="seg" role="group" :aria-label="a.name + ' 显示方式'">

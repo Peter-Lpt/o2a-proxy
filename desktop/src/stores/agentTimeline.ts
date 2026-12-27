@@ -4,6 +4,10 @@ export interface LocalAgent {
   warning: string;
   detected?: boolean;
   official?: boolean;
+  checkedAt?: number;
+  scannedAt?: number;
+  scanMs?: number;
+  stale?: boolean;
   days: Record<string, Record<string, {
     hours: number[]; sessions: number[]; parts: number[]; last: number;
   }>>;
@@ -67,4 +71,40 @@ export function summarize(a: LocalAgent, axis: ReturnType<typeof timeline>, filt
   }
   return { ...a, parts, series, last, sessions: sessions.size, tokens: parts.reduce((x, y) => x + y, 0),
     models: [...models].sort((a, b) => b[1] - a[1]) };
+}
+
+// List expansion never changes the accounting scope or share denominator.
+export function rankAgentUsage<T extends {
+  kind: string; name: string; tokens: number; series: number[]; last: number;
+}>(
+  rows: readonly T[], focus: number, total: number, limit: number,
+) {
+  const ranked = rows.map(a => {
+    const amount = focus < 0 ? a.tokens : (a.series[focus] ?? 0);
+    return { ...a, amount, share: total > 0 ? amount / total * 100 : 0 };
+  }).sort((a, b) => b.amount - a.amount || b.last - a.last || a.kind.localeCompare(b.kind));
+  return { rows: ranked.slice(0, limit), count: ranked.length };
+}
+
+// Rounded upper bound for a labeled linear axis; no artificially inflated
+// minimum bar heights that misrepresent small usage values.
+export function agentChartMax(rawPeak: number) {
+  const peak = Number.isFinite(rawPeak) ? Math.max(1, rawPeak) : 1;
+  const magnitude = 10 ** Math.floor(Math.log10(peak));
+  return ([1, 2, 2.5, 5, 10].find(n => n * magnitude >= peak) ?? 10) * magnitude;
+}
+
+// Keep the six-series chart bounded without truncating the underlying usage.
+// Input rows are ranked by selected-date token total.
+export function groupAgentSeries(rows: readonly { kind: string; tokens: number; series: number[] }[]) {
+  const nonzero = rows.filter(a => a.tokens > 0);
+  const top = (nonzero.length <= 6 ? nonzero : nonzero.slice(0, 5))
+    .map(a => ({ kind: a.kind, series: a.series, grouped: false }));
+  if (nonzero.length <= 6) return top;
+  const rest = nonzero.slice(5);
+  return [...top, {
+    kind: "other-agents",
+    series: rest[0].series.map((_, i) => rest.reduce((n, a) => n + a.series[i], 0)),
+    grouped: true,
+  }];
 }
