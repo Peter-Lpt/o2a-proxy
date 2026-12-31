@@ -18,7 +18,7 @@ const server = await createServer({ configFile: false, optimizeDeps: { noDiscove
 try {
   const { api } = await server.ssrLoadModule("/src/api.ts");
   const s = await server.ssrLoadModule("/src/stores/stats.ts");
-  const { selected, selectedSvc, cfg } = await server.ssrLoadModule("/src/stores/config.ts");
+  const { selected, selectedSvc, cfg, status, page, snapCfg, rollbackCfg } = await server.ssrLoadModule("/src/stores/config.ts");
   const stats = [], live = [];
   api.getStats = () => new Promise((resolve, reject) => stats.push({ resolve, reject }));
   api.getLive = () => new Promise((resolve, reject) => live.push({ resolve, reject }));
@@ -85,6 +85,77 @@ try {
   await before;
   assert.equal(s.quotaSnapshot.value.remaining, 8);
   console.log("stats, live and quota race tests passed");
+
+  const entry = await server.ssrLoadModule("/src/stores/services.ts");
+  selected.value = "__entry__";
+  selectedSvc.value = null;
+  page.value = "config";
+  cfg.accounts = ["a", "b", "c", "d"].map((id, index) => ({
+    id, name: index === 0 ? "d" : id.toUpperCase(), openai_url: "https://" + id + ".invalid", api_key: "test", pricing: "none",
+  }));
+  cfg.services = [
+    { id: "svc-entry", kind: "entry", members: ["d"], providers: { common: "d" } },
+    { id: "pin", account: "a", comment: "excluded", override_model: true },
+    { id: "b-service", account: "b", models: ["common", "only-b"] },
+    { id: "d-service", account: "d", models: ["common", "only-d"] },
+  ];
+  status.entry = { running: true, members: ["excluded"], accounts: ["d", "B", "C", "D"] };
+  entry.ensureEntryCfg(cfg);
+  snapCfg();
+  assert.deepEqual(entry.entryAccounts.value, ["D"], "a display name must not shadow a selected id");
+  assert.deepEqual(entry.entryAccountChoices.value.map(a => a.on), [false, false, false, true]);
+  assert.deepEqual(entry.entryPinnedServices.value, [], "old status cannot reintroduce a service");
+  assert.deepEqual(s.quotaAccounts.value, ["d"]);
+  api.getStats = async () => ({});
+  const quotaRequests = [];
+  api.getQuota = async id => { quotaRequests.push(id); };
+  await s.loadStats();
+  assert.deepEqual(quotaRequests, [], "no background quota probe during editing");
+  entry.entryOverview.rows = [{account:"d", accountName:"D", requests:3}, {account:"a", accountName:"d", requests:7}];
+  assert.equal(entry.entryAccountGroups.value[0].requests, 3, "a display name must not override another id's usage");
+  status.entry.task = {upstream_failed:["d"], upstream_cached:["B","D"]};
+  assert.deepEqual(entry.entryUpstream.value.failed, []);
+  assert.deepEqual(entry.entryUpstream.value.cached, ["D"]);
+  cfg.entry.providers.stale = "deleted";
+  assert.deepEqual(entry.entryMissingProviders.value, ["stale"]);
+  entry.setEntryProvider("stale", "");
+
+  const calls = [];
+  let finish;
+  api.fetchModels = url => {
+    calls.push(url);
+    return new Promise(resolve => { finish = resolve; });
+  };
+  const pending = entry.fetchEntryAccountModels();
+  assert.deepEqual(calls, ["https://d.invalid"]);
+  entry.toggleEntryAccount("d", false);
+  assert.deepEqual(cfg.entry.accounts, ["d"], "unchecking the last selected account must not select all");
+  entry.toggleEntryAccount("b", true);
+  assert.equal(entry.entryDupSummary.value.fixed, 1);
+  entry.toggleEntryAccount("d", false);
+  finish({ ok: true, models: ["common", "late-d"] });
+  await pending;
+  assert.deepEqual(entry.entryModelChoices.value, ["common", "only-b"]);
+  assert.deepEqual(entry.entryDuplicates.value, []);
+  assert.deepEqual(entry.entryUnusedProviders.value, []);
+  assert.deepEqual(cfg.entry.providers, { common: "d" });
+  assert.deepEqual(s.quotaAccounts.value, ["b"]);
+  assert.deepEqual(calls, ["https://d.invalid"], "changing selection is local");
+  cfg.entry.accounts = ["B", "D"];
+  entry.toggleEntryAccount("d", false);
+  assert.deepEqual(cfg.entry.accounts, ["b"], "legacy display names can be deselected");
+  cfg.entry.accounts = ["deleted"];
+  entry.clearStaleEntryAccounts();
+  assert.equal(await entry.fetchEntryAccountModels(), 0);
+  assert.deepEqual(entry.entryAccounts.value, []);
+  assert.deepEqual(entry.entryModelChoices.value, []);
+  assert.equal(calls.length, 1);
+  entry.setEntryAllAccounts(true);
+  assert.equal(entry.entryParticipantAccounts.value.length, 4);
+  assert(rollbackCfg());
+  assert.deepEqual(entry.entryAccounts.value, ["D"]);
+  assert.deepEqual(entry.entryModelChoices.value, ["common", "late-d", "only-d"]);
+  console.log("entry account scope, model requests, quota and delayed results passed");
 } finally {
   await server.close();
 }

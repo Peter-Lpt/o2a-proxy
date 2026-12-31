@@ -384,12 +384,12 @@ a:focus-visible {
 .swapfade-enter-from { opacity: 0; transform: translateY(-3px); }
 .swapfade-leave-to { opacity: 0; transform: translateY(3px); }
 /* 列表卡片高度展开/收起（grid rows 0fr→1fr 动画，无需 JS 测高）
-   列表在 main 之外（夹在服务标签栏与状态行之间），所以自己要留出 16px 侧距，
+   列表在 main 之外（服务栏下方），所以自己要留出 16px 侧距，
    否则工具条和账目行会顶到窗口边缘。 */
 .slv-roll { display: grid; grid-template-rows: 1fr; opacity: 1; padding: 6px 16px 0; }
 /* 列表本体不再套 .card 的上下留白与分割线：它自己就是一整屏账目 */
 .card.slv-card { padding: 0; border-bottom: none; }
-.slv-roll-clip { overflow: hidden; min-height: 0; }
+.slv-roll-clip { overflow:auto; min-height:0; max-height:min(40vh,340px); overscroll-behavior:contain; }
 .slvroll-enter-active, .slvroll-leave-active {
   transition: grid-template-rows 0.26s cubic-bezier(0.22, 0.61, 0.36, 1), opacity 0.2s ease;
 }
@@ -413,32 +413,26 @@ a:focus-visible {
 }
 .off-err { color: var(--err); font-size: var(--fs-fine); overflow: hidden; text-overflow: ellipsis; }
 
-/* ---------- 页面页签 ----------
-   统计 / 配置 / 账号：12px，选中项下方 2px 蓝线，未保存改动是静止的琥珀实心点
-   （旧版那个 2s 呼吸动画已删——一个点反复闪会持续抢走注意力，而它只是提醒「记得保存」）。 */
-.tabs { display: flex; gap: 20px; padding: 0 16px; border-bottom: 1px solid var(--line); margin-top: 6px; }
-.tab {
-  position: relative;
-  display: inline-flex; align-items: center; gap: 5px;
-  padding: 7px 0 9px;
-  font-size: var(--fs-title); color: var(--txt-3);
-  transition: color var(--t-hover);
+/* 四个主页面等宽，服务数量、运行状态和未保存标记不改变点击位置。 */
+.tabs {
+  display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); flex:none;
+  gap:2px; margin:3px 16px 2px; padding:3px; background:var(--ink-3); border-radius:10px;
 }
-.tab-dirty { width: 5px; height: 5px; border-radius: 50%; background: var(--warn); }
-.tab:hover { color: var(--txt-2); }
-.tab.active { color: var(--txt); font-weight: 600; }
-
-main { flex: 1; overflow-y: auto; padding: 12px 16px 4px; }
+.tab {
+  position:relative; display:flex; align-items:center; justify-content:center; gap:5px;
+  height:29px; color:var(--txt-2); font-size:var(--fs-title); font-weight:550; border-radius:7px;
+  transition:color var(--t-hover),background var(--t-hover);
+}
+.tab-dirty { position:absolute; top:5px; right:6px; width:5px; height:5px; border-radius:50%; background:var(--warn); }
+.tab:hover { background:var(--hover-strong); color:var(--txt); }
+.tab.active { color:var(--acc); background:var(--ink-1); box-shadow:var(--sh-soft); font-weight:650; }
+.service-context { flex:none; padding-top:3px; border-bottom:1px solid var(--line); }
+main { flex:1; min-height:0; overflow-y:auto; padding:12px 16px 4px; overflow-anchor:none; }
 main::-webkit-scrollbar { width: 6px; }
 main::-webkit-scrollbar-thumb { background: var(--scrollbar); border-radius: 3px; }
 .panel { display: none; }
 .panel.active {
   display: block;
-  animation: panel-in 0.18s ease-out;
-}
-@keyframes panel-in {
-  from { opacity: 0; transform: translateY(4px); }
-  to { opacity: 1; transform: none; }
 }
 
 /* ---------- 板块 slab ----------
@@ -1312,11 +1306,6 @@ input[type="checkbox"].cbx.tgl:disabled { opacity: 0.5; cursor: not-allowed; }
 .load-error > div { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:6px; margin-top:4px; }
 
 /* 面板导航及配置表单 */
-.tab::after {
-  content:""; position:absolute; inset:auto 0 -1px; height:2px; border-radius:2px;
-  background:var(--txt); transform:scaleX(0); transition:transform .2s var(--ease-sw);
-}
-.tab.active::after { transform:scaleX(1); }
 .settings .sec { scroll-margin-top:47px; outline:none; }
 .settings .sec-h { align-items:center; }
 .settings .sec-h .t { display:flex; align-items:center; gap:7px; font-size:var(--fs-title); }

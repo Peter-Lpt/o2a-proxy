@@ -279,6 +279,21 @@ fn entry_membership_lists_accounts_and_enabled_services() {
 
 /// 聚合页只勾了一个账号：未勾选账号既不列入参与账号，也不贡献成员服务。
 #[test]
+fn entry_membership_prefers_id_over_another_accounts_name() {
+    let cfg = serde_json::json!({
+        "accounts": [{"id":"first","name":"chosen"}, {"id":"chosen","name":"second"}],
+        "services": [
+            {"kind":"entry","members":["chosen"]},
+            {"comment":"excluded","account":"first"},
+            {"comment":"included","account":"chosen"}
+        ]
+    });
+    let (accounts, members) = entry_membership(&cfg);
+    assert_eq!(accounts, ["second"]);
+    assert_eq!(members, ["included"]);
+}
+
+#[test]
 fn entry_membership_respects_selected_accounts() {
     let cfg = serde_json::json!({
         "entry": {"accounts": ["acc-2"]},
@@ -907,6 +922,24 @@ fn quota_cache_isolated_after_account_changes() {
     cfg["accounts"][0]["api_key"] = "fixture".into();
     cfg["accounts"][0]["openai_url"] = "https://two.invalid".into();
     assert!(quota_cache_get(&quota_cache_key(&cfg, "a")).is_none());
+}
+
+#[test]
+fn stale_window_cannot_refresh_another_account_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let state = app_state_at(root.path());
+    let service = serde_json::json!({"id":"svc-entry","kind":"entry","comment":"entry",
+        "enabled":true,"members":["a"],"listen_address":19159});
+    let mut cfg = serde_json::json!({"accounts":[{"id":"a"},{"id":"b"}],"services":[service]});
+    let first = persist_config(&state, cfg.clone(), &config_revision(None, None)).unwrap();
+    cfg["services"][0]["members"] = serde_json::json!(["b"]);
+    let current = persist_config(&state, cfg, &first).unwrap();
+    assert!(refresh_entry_models_impl(&state, &first)
+        .unwrap_err()
+        .contains("其他窗口"));
+    assert!(refresh_entry_models_impl(&state, &current)
+        .unwrap_err()
+        .contains("未在监听"));
 }
 
 #[test]

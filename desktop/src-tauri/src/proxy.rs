@@ -836,12 +836,6 @@ pub fn entry_selected_accounts(cfg: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// 账号是否参与聚合：未勾选任何账号 = 全部参与；否则按 id 或显示名匹配
-/// （与引擎 pick_by_accounts 同一口径）。
-pub fn account_in_entry(selected: &[String], id: &str, name: &str) -> bool {
-    selected.is_empty() || selected.iter().any(|k| k == id || k == name)
-}
-
 /// 统一入口引擎是否存活（本桌面端管理的子进程）。
 pub fn entry_running(state: &AppState) -> bool {
     let mut children = state.children.lock().unwrap();

@@ -6,7 +6,7 @@
  * PanelApp 与 ServicesView 共享同一份实例。
  */
 import { computed, reactive, ref, watch } from "vue";
-import { cfg, status, selected, selectedSvc, page, isSvcEnabled, ALL } from "./config";
+import { cfg, dirty, status, selected, selectedSvc, page, isSvcEnabled, ALL } from "./config";
 import {
   DEFAULT_ENTRY_PORT,
   ensureEntryMirror,
@@ -70,21 +70,14 @@ export function accountById(id: string | undefined | null): any {
   return (cfg.accounts || []).find((a: any) => a.id === id);
 }
 
-/**
- * 账号引用是否命中该账号：id 优先，显示名兜底（两者都 trim 后比较）。
- *
- * 服务的 `account`、勾选的 `entry.accounts`、`entry.providers` 的值历史上都允许写
- * 账号 id 或显示名；各处以前各写一份（有的只 String() 一侧、有的漏 trim），这里收敛成一个口径。
- */
-export function accountMatches(acc: any, ref: unknown): boolean {
-  const v = String(ref ?? "").trim();
-  if (!v) return false;
-  return String(acc?.id ?? "").trim() === v || String(acc?.name ?? "").trim() === v;
-}
-
-/** 按引用（id 或显示名）找账号；找不到返回 null。只认 id 的路径用 `accountById`，别混用。 */
+/** 配置里既有稳定 id，也有历史显示名。若显示名恰好与另一个 id 相同，优先认 id。 */
 export function findAccountByRef(ref: unknown): any | null {
-  return (cfg.accounts || []).find((a: any) => accountMatches(a, ref)) || null;
+  const key = String(ref ?? "").trim();
+  if (!key) return null;
+  const accounts = cfg.accounts || [];
+  return accounts.find((a: any) => String(a.id || "").trim() === key)
+    || accounts.find((a: any) => String(a.name || "").trim() === key)
+    || null;
 }
 
 export const activeSvcAccount = computed(() => accountById(activeSvc.value?.account));
@@ -434,7 +427,7 @@ function svcExternalNames(s: any): string[] {
 
 /** 服务所属账号 {id, comment}（聚合单位 = 账号；服务经 account 字段引用账号 id）。 */
 function accountOfService(svc: any): { id: string; comment: string } | null {
-  const acc = (cfg.accounts || []).find((a: any) => String(a.id) === String(svc.account || ""));
+  const acc = findAccountByRef(svc.account);
   if (acc) return { id: String(acc.id), comment: String(acc.name || acc.id) };
   // 服务未引用已声明账号：以账号字段自身兜底（显示名 = 该值）
   const raw = String(svc.account || "").trim();
@@ -463,10 +456,18 @@ export function setEntryProvider(name: string, accountId: string) {
   else delete entryCfg.value.providers[name];
 }
 
+// 即使只有一个账号，也要允许修复阻止保存的悬空引用；有效但暂时未勾选的提供方保留。
+export const entryMissingProviders = computed(() =>
+  Object.keys(entryCfg.value.providers).filter(name => !name.trim() || !findAccountByRef(entryProviderOf(name)))
+);
+
 /** providers 里已无对应重名的条目：只有跨账号重名才需要指定提供方，这些条目不生效。 */
 export const entryUnusedProviders = computed<string[]>(() => {
-  const dups = new Set(entryDuplicates.value.map((d: any) => d.name));
-  return Object.keys(entryCfg.value.providers || {}).filter((n) => !dups.has(n));
+  // 单账号或模型列表尚未拉齐时，不能据此判定原来的多账号规则已经失效。
+  if (!entryMultiAccount.value || !entryModelListsComplete.value) return [];
+  const dups = new Set(entryDuplicates.value.map(d => d.name));
+  const selected = new Set(entryParticipantAccounts.value.map(a => a.id));
+  return Object.keys(entryCfg.value.providers).filter(n => n.trim() && !dups.has(n) && selected.has(entryProviderOf(n)));
 });
 
 /** 一键清理不生效的重名指定（只删 providers 条目，不碰其它配置）。 */
@@ -485,95 +486,71 @@ export const entryAccountsSelected = computed<string[]>(() => entryCfg.value.acc
 /** 未做任何勾选限制 = 全部账号参与。 */
 export const entryAccountAll = computed(() => entryAccountsSelected.value.length === 0);
 
-/** entry.accounts 里已经对不上任何已配置账号的条目（账号被删/改名/拼错）。
- *  非空时入口一个账号都不满足（选择集非空），会静默变成空聚合——必须显式提醒。 */
-export const entryStaleAccounts = computed<string[]>(() =>
-  entryAccountsSelected.value.filter((k) => !findAccountByRef(k))
+/** 勾选、模型候选、统计和重名检测统一读当前编辑中的参与范围。空数组沿用「全部」语义。 */
+export const entryParticipantAccounts = computed<any[]>(() => {
+  const all = cfg.accounts || [];
+  if (entryAccountAll.value) return all;
+  const selected = new Set(entryAccountsSelected.value.map(findAccountByRef));
+  return all.filter((a: any) => selected.has(a));
+});
+
+export const entryMultiAccount = computed(() => entryParticipantAccounts.value.length > 1);
+export const entryAccounts = computed<string[]>(() =>
+  entryParticipantAccounts.value.map(a => String(a.name || a.id || "").trim()).filter(Boolean)
 );
 
-/** 清理无效勾选项：清完为空 = 回到「全部账号参与」（entry.accounts 留空）。 */
+export const entryStaleAccounts = computed<string[]>(() =>
+  entryAccountsSelected.value.filter(k => !findAccountByRef(k))
+);
+
 export function clearStaleEntryAccounts() {
   const stale = new Set(entryStaleAccounts.value);
-  if (!stale.size) return;
-  entryCfg.value.accounts = entryAccountsSelected.value.filter((k) => !stale.has(k));
-  showToast(
-    entryCfg.value.accounts.length
-      ? `已移除 ${stale.size} 个无效账号条目`
-      : `已移除 ${stale.size} 个无效条目：未勾选任何账号 = 全部账号参与`,
-    "success"
-  );
+  // 移除最后一个无效引用会把「无匹配」变成「全部」，必须先明确选择参与账号。
+  if (!stale.size || !entryParticipantAccounts.value.length) return;
+  entryCfg.value.accounts = entryAccountsSelected.value.filter(k => !stale.has(k));
+  showToast(`已移除 ${stale.size} 个无效账号条目`, "success");
 }
 
-/** 账号勾选面板数据源：id / 显示名 / 该账号下 enabled 服务数 / 当前是否参与。 */
 export const entryAccountChoices = computed(() => {
-  const sel = entryAccountsSelected.value;
-  return (cfg.accounts || []).map((a: any) => {
-    const id = String(a.id || "").trim();
-    const name = String(a.name || id).trim();
-    const services = (cfg.services || []).filter(
-      (s: any) => String(s.account || "") === id && isSvcEnabled(s.enabled),
-    ).length;
-    // 匹配口径与引擎一致：id 或显示名都算勾选（手写 config 用显示名时不至于界面骗人）
-    const on = entryAccountAll.value || sel.some((k: string) => accountMatches(a, k));
-    return { id, name, services, on };
-  });
+  const participants = new Set(entryParticipantAccounts.value);
+  return (cfg.accounts || []).map((a: any) => ({
+    id: String(a.id || "").trim(),
+    name: String(a.name || a.id || "").trim(),
+    on: participants.has(a),
+  }));
 });
 
 /** 「全部账号参与」开关：开 = entry.accounts 置空；关 = 固化为当前全部账号 id。 */
 export function setEntryAllAccounts(on: boolean) {
-  const all = (cfg.accounts || []).map((a: any) => String(a.id || "").trim()).filter(Boolean);
-  entryCfg.value.accounts = on ? [] : all;
+  entryCfg.value.accounts = on ? [] : entryAccountChoices.value.map((a: any) => a.id).filter(Boolean);
 }
 
-/**
- * 勾选 / 取消某个账号。从「全部参与」状态开始取消时，先把其余账号固化为显式列表；
- * 取消到空 = 回到「全部参与」（与 entry.accounts 留空同语义）。
- */
 export function toggleEntryAccount(id: string, on: boolean) {
-  const e = entryCfg.value;
-  const all = (cfg.accounts || []).map((a: any) => String(a.id || "").trim()).filter(Boolean);
-  if (!on && !e.accounts.length) {
-    e.accounts = all.filter((x: string) => x !== id);
-    return;
-  }
-  const next = new Set<string>(e.accounts);
+  if (!id || !accountById(id)) return;
+  // 旧配置可能写显示名，编辑时统一转成账号 id，避免取消勾选后旧名字仍然命中。
+  const next = new Set(entryParticipantAccounts.value.map(a => String(a.id)));
   if (on) next.add(id);
   else next.delete(id);
-  e.accounts = [...next];
-  // 取消到空 = 「全部账号参与」：反直觉，明确告知一下（否则看起来像“没选任何账号”）
-  if (!e.accounts.length) showToast("未勾选任何账号 = 全部账号参与（entry.accounts 留空）", "info");
+  if (!next.size) return;
+  entryCfg.value.accounts = [...next, ...entryStaleAccounts.value];
 }
 
-/** 参与聚合的账号显示名（来自桌面端 status，回退配置 + entry.accounts 勾选）。 */
-export const entryAccounts = computed<string[]>(() => {
-  const fromStatus: string[] = status.entry?.accounts || [];
-  if (fromStatus.length) return fromStatus;
-  const sel = entryAccountsSelected.value;
-  return (cfg.accounts || [])
-    .filter((a: any) => !sel.length || sel.some((k: string) => accountMatches(a, k)))
-    .map((a: any) => String(a.name || a.id || "").trim())
-    .filter(Boolean);
-});
-
-/** 参与聚合的服务显示名（= 参与账号下 enabled 的服务）。 */
-export const entryMembers = computed<string[]>(() => {
-  const fromStatus: string[] = status.entry?.members || [];
-  if (fromStatus.length) return fromStatus;
-  const sel = entryAccountsSelected.value;
-  return (cfg.services || [])
-    .filter((x: any) => x.enabled !== false)
-    .filter((x: any) => !sel.length || sel.includes(String(x.account || "")))
-    .map((x: any) => String(x.comment || x.id || "").trim())
-    .filter(Boolean);
+/** 只从已勾选账号构造服务集，未保存时不能拿旧进程的 members 回填。 */
+const entryMemberServices = computed<any[]>(() => {
+  const participants = new Set(entryParticipantAccounts.value);
+  return (cfg.services || []).filter((s: any) =>
+    !isEntryService(s) && isSvcEnabled(s.enabled) && participants.has(findAccountByRef(s.account))
+  );
 });
 
 /**
  * 重名检测（对齐引擎 EntryState.acct_bare，聚合单位 = 账号）：参与聚合账号的名字集合
  * （上游模型 ∪ 服务发布对外名）里，同一名字被 2 个以上账号提供 → 需要指定提供方。
  * 同一账号下的服务模型天然不重：owners 按账号去重，同账号多服务同名不算重名。
- * 上游列表没拉到的账号（见 entryAccountModelsReady）只剩服务发布名参与判定。
+ * 上游列表没拉到的账号只剩服务发布名参与判定。
  */
 export const entryDuplicates = computed(() => {
+  if (!entryMultiAccount.value) return [];
   const byName = new Map<string, { id: string; comment: string }[]>();
   for (const [id, u] of entryAccountNames.value) {
     for (const n of u.names) {
@@ -591,7 +568,7 @@ export const entryDuplicates = computed(() => {
 /** 已指定 / 待指定的重名数（筛选摘要）。 */
 export const entryDupSummary = computed(() => {
   const all = entryDuplicates.value;
-  const fixed = all.filter((d: any) => !!entryProviderOf(d.name)).length;
+  const fixed = all.filter(d => d.owners.some(o => o.id === entryProviderOf(d.name))).length;
   return { total: all.length, fixed, pending: all.length - fixed };
 });
 
@@ -607,10 +584,10 @@ const entryAccountNames = computed<Map<string, { comment: string; names: Set<str
     const id = String(a.id || "").trim();
     const comment = String(a.name || id).trim();
     if (!id || !comment) continue;
-    out.set(id, { comment, names: new Set(entryAccountModels.value.get(comment) || []) });
+    out.set(id, { comment, names: new Set(entryAccountModels.value.get(id) || []) });
   }
-  for (const s of cfg.services || []) {
-    if (!isSvcEnabled(s.enabled) || s.override_model) continue;
+  for (const s of entryMemberServices.value) {
+    if (s.override_model) continue;
     const acc = accountOfService(s);
     const slot = acc && out.get(acc.id);
     if (!slot) continue;
@@ -619,49 +596,25 @@ const entryAccountNames = computed<Map<string, { comment: string; names: Set<str
   return out;
 });
 
-/** 名字被几个参与账号提供（>1 = 跨账号重名，需用 账号名/模型名 消歧）。 */
-function ownersOf(name: string, table: Map<string, { names: Set<string> }>): number {
-  let n = 0;
-  for (const u of table.values()) if (u.names.has(name)) n++;
-  return n;
-}
-
-/** 参与聚合的账号对象（与引擎 account_in_entry 同口径：entry.accounts 空 = 全部）。 */
-export const entryParticipantAccounts = computed<any[]>(() => {
-  const sel = entryAccountsSelected.value;
-  return (cfg.accounts || []).filter(
-    (a: any) => !sel.length || sel.some((k: string) => accountMatches(a, k))
-  );
-});
-
-/** 参与账号的上游模型列表（与服务页同一份 modelCache）：账号显示名 → 模型名。 */
+/** 按 id 隔离账号的上游候选，显示名只用于构造客户端可见的名字。 */
 export const entryAccountModels = computed<Map<string, string[]>>(() => {
   // touch 版本号：拉取完成后要立刻重算（候选列表与重名检测都读这份）
   modelCacheVersion.value;
   const out = new Map<string, string[]>();
   for (const a of entryParticipantAccounts.value) {
-    const disp = String(a.name || a.id || "").trim();
+    const id = String(a.id || "").trim();
     const baseUrl = String(a.openai_url || "").trim();
     const apiKey = String(a.api_key || "").trim();
-    if (!disp || !baseUrl || !apiKey) continue;
+    if (!id || !baseUrl || !apiKey) continue;
     const models = modelCache.get(cacheKey(baseUrl, apiKey))?.models || [];
-    if (models.length) out.set(disp, models);
+    if (models.length) out.set(id, models);
   }
   return out;
 });
 
-/** 有没有拉到任何参与账号的模型列表（没拉过时要提醒去 ↻ 刷新）。 */
-export const entryAccountModelsReady = computed(() => entryAccountModels.value.size > 0);
-
-/**
- * 手动刷新模型名：先让入口重拉上游名字表（引擎 /_refresh_models），再拉各账号的前端候选。
- * 两步都要：引擎那张表决定「能不能路由」，前端这份决定「白名单/重名检测能选什么」。
- * 返回 { names } = 引擎侧刷新后的对外名数；未运行时会抛错由调用方提示。
- */
-export async function refreshEntryModels(): Promise<{ names: number }> {
-  const r = await api.refreshEntryModels();
-  return { names: Number(r?.names || 0) };
-}
+export const entryModelListsComplete = computed(() =>
+  entryParticipantAccounts.value.length > 0 && entryAccountModels.value.size === entryParticipantAccounts.value.length
+);
 
 /** 逐参与账号拉上游模型列表（复用服务页的缓存与并发去重）。 */
 export async function fetchEntryAccountModels(): Promise<number> {
@@ -679,51 +632,34 @@ export async function fetchEntryAccountModels(): Promise<number> {
  * 权威声明 + 账号兜底归属转发）。
  */
 export const entryModelChoices = computed<string[]>(() => {
-  const table = entryAccountNames.value;
-  const out: string[] = [];
-  const push = (v: string) => {
-    const x = String(v ?? "").trim();
-    if (x && !out.includes(x)) out.push(x);
-  };
-  for (const u of table.values()) {
-    for (const n of [...u.names].sort()) {
-      // 唯一名出裸名；跨账号重名裸名与前缀都可选（裸名条目 = 全账号放行，
-      // 调用时用 账号名/模型名 消歧，或在重名检测里指定提供方后直接用裸名）
-      push(n);
-      if (ownersOf(n, table) > 1) push(`${u.comment}/${n}`);
+  const duplicates = new Set(entryDuplicates.value.map(d => d.name));
+  const choices = new Set<string>();
+  for (const u of entryAccountNames.value.values()) {
+    for (const name of [...u.names].sort()) {
+      choices.add(name);
+      if (duplicates.has(name)) choices.add(`${u.comment}/${name}`);
     }
   }
-  return out;
+  return [...choices];
 });
 
-/** 参与聚合的钉选式服务名（只能以服务名调用；启用白名单后会被入口挡住）。 */
-export const entryPinnedServices = computed<string[]>(() => {
-  const members = new Set(entryMembers.value);
-  return (cfg.services || [])
-    .filter((s: any) => isSvcEnabled(s.enabled) && s.override_model)
-    .map((s: any) => String(s.comment || s.id || "").trim())
-    .filter((n: string) => n && (!members.size || members.has(n)));
-});
+export const entryPinnedServices = computed<string[]>(() =>
+  entryMemberServices.value.filter(s => s.override_model)
+    .map(s => String(s.comment || s.id || "").trim()).filter(Boolean)
+);
 
-/**
- * 入口路由表对外名（与引擎 EntryState.candidates 同口径 = 能当模型名用的名字）：
- * 模型对外名（同账号多服务同名算一个；跨账号重名展开为 账号名/裸名）
- * + 钉选式（override_model）服务名。非钉选服务的服务名不列。
- */
+/** 未监听时按当前勾选与缓存估算，已指定提供方的重名只列裸名。 */
 export const entryNames = computed<string[]>(() => {
-  const list: string[] = [...entryPinnedServices.value];
-  const push = (v: string) => {
-    const x = String(v ?? "").trim();
-    if (x && !list.includes(x)) list.push(x);
-  };
-  const table = entryAccountNames.value;
-  const bare = [...new Set([...table.values()].flatMap((u) => [...u.names]))].sort();
-  for (const n of bare) {
-    const owners = [...table.values()].filter((u) => u.names.has(n));
-    if (owners.length > 1) for (const u of owners) push(`${u.comment}/${n}`);
-    else push(n);
+  const names = new Set(entryPinnedServices.value);
+  const duplicates = new Map(entryDuplicates.value.map(d => [d.name, d.owners]));
+  const bare = new Set([...entryAccountNames.value.values()].flatMap(u => [...u.names]));
+  for (const name of [...bare].sort()) {
+    const owners = duplicates.get(name);
+    if (owners && !owners.some(o => o.id === entryProviderOf(name))) {
+      for (const o of owners) names.add(`${o.comment}/${name}`);
+    } else names.add(name);
   }
-  return list;
+  return [...names];
 });
 
 /** 聚合模型白名单（entry.models；空 = 不限制）。 */
@@ -805,18 +741,20 @@ export async function loadEntryOverview() {
  * 所以它也会有真实流量（以前按服务列会整个看不到）。
  */
 export const entryAccountGroups = computed(() => {
-  const statOf = new Map<string, any>();
-  for (const r of entryOverview.rows || []) {
-    for (const k of [String(r.account || ""), String(r.accountName || "")]) if (k) statOf.set(k, r);
+  const byId = new Map<string, any>();
+  const legacyByName = new Map<string, any>();
+  for (const r of entryOverview.rows) {
+    if (r.account) byId.set(String(r.account), r);
+    else if (r.accountName) legacyByName.set(String(r.accountName), r);
   }
   const statusOf = new Map<string, any>();
   for (const s of status.services || []) statusOf.set(String(s.name || ""), s);
   return entryParticipantAccounts.value.map((a: any) => {
     const id = String(a.id || "").trim();
     const name = String(a.name || id).trim();
-    const stat = statOf.get(id) || statOf.get(name);
-    const services = (cfg.services || [])
-      .filter((s: any) => String(s.account || "") === id && isSvcEnabled(s.enabled))
+    const stat = byId.get(id) || legacyByName.get(name);
+    const services = entryMemberServices.value
+      .filter(s => findAccountByRef(s.account) === a)
       .map((s: any) => {
         const n = String(s.comment || s.id || "");
         const st = statusOf.get(n) || {};
@@ -852,21 +790,21 @@ export const entryBusy = computed(() => !!status.entry?.task?.active);
  */
 export const entryUpstream = computed(() => {
   const t: any = status.entry?.task || {};
-  const asList = (v: any): string[] =>
-    Array.isArray(v) ? v.map((x: any) => String(x || "").trim()).filter(Boolean) : [];
+  const participants = new Set(entryAccounts.value);
+  const asList = (v: unknown): string[] =>
+    Array.isArray(v) ? v.map(x => String(x || "").trim()).filter(name => participants.has(name)) : [];
+  const failed = asList(t.upstream_failed);
+  const cached = asList(t.upstream_cached);
   return {
     total: Number(t.upstream_total || 0),
     names: Number(t.upstream_names || 0),
     // 入口当前真正可路由的对外名数（引擎按白名单算好的 candidates）
     routes: Number(t.names || 0),
-    failed: asList(t.upstream_failed),
-    cached: asList(t.upstream_cached),
+    failed,
+    cached,
     fetchedAt: String(t.models_fetched_at || "").trim(),
     // 拉过（total>0）、没有失败账号、也没用过期缓存 = 上游名是完整的
-    ready:
-      Number(t.upstream_total || 0) > 0 &&
-      asList(t.upstream_failed).length === 0 &&
-      asList(t.upstream_cached).length === 0,
+    ready: Number(t.upstream_total || 0) > 0 && !failed.length && !cached.length,
   };
 });
 
@@ -887,6 +825,10 @@ export async function toggleEntryRun() {
     showToast("已勾选「启用聚合」：到聚合页保存后生效", "info");
     selected.value = "__entry__";
     page.value = "config";
+    return;
+  }
+  if (dirty.value) {
+    showToast("请先保存或丢弃修改，再启动聚合", "info");
     return;
   }
   try {

@@ -178,33 +178,24 @@ pub fn bind_listener_with_reuse(host: &str, port: u16) -> std::io::Result<tokio:
     tokio::net::TcpListener::from_std(socket.into())
 }
 
-/// 按 --entry-accounts 选择参与聚合的服务（服务所属账号按 id 或显示名匹配）；空 = 全部保留。
-/// 匹配不到的账号（已删除/改名）不猜，结果里自然没有它的服务。
-pub fn pick_by_accounts(services: Vec<Service>, wanted: &[String]) -> Vec<Service> {
-    if wanted.is_empty() {
-        return services;
-    }
-    let hits = |acc: &o2a_config::Account| wanted.iter().any(|k| k == &acc.id || k == &acc.name);
-    let all: Vec<Service> = services.into_iter().filter(|s| hits(&s.account)).collect();
-    tracing::info!(
-        "[聚合] 参与账号 {} 个 → 服务 {} 个",
-        wanted.len(),
-        all.len()
-    );
-    all
-}
-/// 按参与账号过滤配置账号（id 或显示名匹配）；空 = 全部保留。
-pub fn pick_accounts(
-    accounts: Vec<o2a_config::Account>,
+/// 账号和成员服务共用筛选结果。加入服务携带的账号以兼容旧式内嵌端点配置。
+fn pick_by_accounts(
+    mut services: Vec<Service>,
+    mut accounts: Vec<o2a_config::Account>,
     wanted: &[String],
-) -> Vec<o2a_config::Account> {
-    if wanted.is_empty() {
-        return accounts;
+) -> (Vec<Service>, Vec<o2a_config::Account>) {
+    if !wanted.is_empty() {
+        let ids = o2a_config::model::entry_member_ids(
+            accounts
+                .iter()
+                .chain(services.iter().map(|s| &s.account))
+                .map(|a| (a.id.as_str(), a.name.as_str())),
+            wanted,
+        );
+        accounts.retain(|a| ids.contains(&a.id));
+        services.retain(|s| ids.contains(&s.account.id));
     }
-    accounts
-        .into_iter()
-        .filter(|a| wanted.iter().any(|k| k == &a.id || k == &a.name))
-        .collect()
+    (services, accounts)
 }
 
 fn main() -> ExitCode {

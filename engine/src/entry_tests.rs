@@ -923,17 +923,19 @@ fn pick_by_accounts_selects_all_services_of_picked_accounts() {
         svc("svc-b", "hermes", "m-b", false, vec![], vec![]),
     ];
     // 空选择 = 全部账号参与
-    assert_eq!(crate::pick_by_accounts(all.clone(), &[]).len(), 3);
+    assert_eq!(crate::pick_by_accounts(all.clone(), vec![], &[]).0.len(), 3);
     // 按账号显示名或 id 命中，该账号下所有服务一起进聚合
-    let got = crate::pick_by_accounts(all.clone(), &["direct".to_string()]);
+    let got = crate::pick_by_accounts(all.clone(), vec![], &["direct".to_string()]).0;
     assert_eq!(got.len(), 2);
-    let got = crate::pick_by_accounts(all.clone(), &["acc-svc-b".to_string()]);
+    let got = crate::pick_by_accounts(all.clone(), vec![], &["acc-svc-b".to_string()]).0;
     assert_eq!(
         got.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
         vec!["hermes"]
     );
     // 全都不匹配 → 空（不静默回退为全部，避免把无关账号塞进聚合）
-    assert!(crate::pick_by_accounts(all, &["ghost".to_string()]).is_empty());
+    assert!(crate::pick_by_accounts(all, vec![], &["ghost".to_string()])
+        .0
+        .is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -1411,6 +1413,11 @@ fn provider_designation_by_account_and_legacy_service_value() {
     let es = entry_state_with(cross_dup(), &[("m".to_string(), "acc-1".to_string())], "");
     let (i, _) = resolve_ok(&es, "m");
     assert_eq!(i, 0);
+    // 前一个账号的显示名不能抢走后一个账号的稳定 id。
+    let mut overlap = cross_dup();
+    overlap[0].account.name = "acc-2".into();
+    let es = entry_state_with(overlap, &[("m".into(), "acc-2".into())], "");
+    assert_eq!(resolve_ok(&es, "m").0, 1);
     // 旧格式：服务 id 折算其所属账号
     let es = entry_state_with(cross_dup(), &[("m".to_string(), "svc-a2".to_string())], "");
     let (i, _) = resolve_ok(&es, "m");
@@ -3488,6 +3495,79 @@ async fn disk_cache_is_not_clobbered_when_every_fetch_fails() {
         json!(["keep-me"]),
         "全失败时不得覆写缓存: {after}"
     );
+}
+
+/// 同时观察上游实际收到的请求和入口的名字表，避免只是在 UI 里隐藏未勾选的账号。
+#[tokio::test]
+async fn entry_probes_only_selected_accounts_even_when_an_old_refresh_finishes_late() {
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let waiting = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let stub = axum::Router::new().fallback({
+        let (calls, waiting, release) = (calls.clone(), waiting.clone(), release.clone());
+        move |uri: axum::http::Uri| {
+            let (calls, waiting, release) = (calls.clone(), waiting.clone(), release.clone());
+            async move {
+                let account = uri.path().split('/').nth(1).unwrap().to_string();
+                let number = {
+                    let mut log = calls.lock().unwrap();
+                    log.push(account.clone());
+                    log.len()
+                };
+                // 第三次是刻意延迟的旧名单刷新，等新账号完成热重载再放行。
+                if number == 3 {
+                    waiting.notify_one();
+                    release.notified().await;
+                }
+                axum::Json(json!({"data":[{"id":format!("model-{account}")}]}))
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, stub).await.unwrap() });
+    let mut cfg = json!({
+        "accounts":[
+            {"id":"first","name":"chosen","api_key":"k","openai_url":format!("http://{addr}/first/v1")},
+            {"id":"chosen","name":"second","api_key":"k","openai_url":format!("http://{addr}/second/v1")}
+        ],
+        "services":[
+            {"kind":"entry","id":"svc-entry","enabled":true,"listen_address":19032,
+             "members":["chosen"],"providers":{"unused":"first"}},
+            {"id":"svc-other","account":"first","comment":"hidden","listen_address":19132,
+             "override_model":false,"model":"other-only"}
+        ]
+    });
+    let (dir, app) = entry_app_from_config(cfg.clone()).await;
+    assert_eq!(app.state().candidates, ["model-second"]);
+    assert_eq!(app.state().upstream_total, 1);
+    app.refresh_models().await.unwrap();
+    assert_eq!(*calls.lock().unwrap(), ["second", "second"]);
+
+    let old_refresh = tokio::spawn({
+        let app = app.clone();
+        async move { app.refresh_models().await }
+    });
+    tokio::time::timeout(Duration::from_secs(3), waiting.notified())
+        .await
+        .unwrap();
+    cfg["services"][0]["members"] = json!(["first"]);
+    std::fs::write(dir.path().join("config.json"), cfg.to_string()).unwrap();
+    // 新名单尚未装载，单独刷新应拒绝串用新旧账号，并且不打任何上游。
+    assert!(app.refresh_models().await.is_err());
+    assert_eq!(calls.lock().unwrap().len(), 3);
+    app.reload().await.unwrap();
+    release.notify_one();
+    assert!(old_refresh.await.unwrap().is_err());
+    assert_eq!(
+        *calls.lock().unwrap(),
+        ["second", "second", "second", "first"]
+    );
+    let live = app.state();
+    assert!(live.candidates.iter().any(|n| n == "model-first"));
+    assert!(!live.candidates.iter().any(|n| n == "model-second"));
 }
 
 /// `POST /_refresh_models`：不重读服务配置、只重拉上游名字，新名字立刻进 /v1/models。

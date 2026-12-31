@@ -19,7 +19,7 @@ export const api = {
   startEntry: () => call<void>("start_entry"),
   stopEntry: () => call<void>("stop_entry"),
   // 让聚合入口重拉上游模型名（引擎 /_refresh_models）：返回 { port, names }
-  refreshEntryModels: () => call<any>("refresh_entry_models"),
+  refreshEntryModels: (expectedRevision: string) => call<{port:number; names:number}>("refresh_entry_models", {expectedRevision}),
   // service = 服务 id 或显示名；聚合（入口）就是普通服务的一种（入口服务 id/显示名）。
   // 入口已不再是独立维度：经入口的流量直接记在入口服务名下。
   getStats: (service: string, range = "today", start?: string, end?: string, model?: string) =>

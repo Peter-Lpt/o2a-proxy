@@ -84,79 +84,80 @@
       </div>
     </header>
 
-    <div v-show="!unavailable && page !== 'agents' && page !== 'accounts'" class="svc-bar" :inert="saving || recovering">
-      <div class="svc-tabs-zone">
-        <Transition name="swapfade">
-          <div v-if="!useListView" class="svc-tabs" ref="svcTabs" @mousedown="onTabsDown" @wheel.prevent="onTabsWheel" @scroll="onTabsScroll">
-            <button class="svc-tab" :class="{ active: selected === '__all__' }" @click="selectAll">
-              <span class="dot" :class="{ on: anyRunning, busy: anyBusy }"></span>全部
-            </button>
-            <!-- 聚合标签常驻：「未启用」时也要能点进去勾选启用（否则入口开关藏在全局配置里，
-                 新用户根本找不到聚合页） -->
-            <button
-              class="svc-tab svc-entry-tab"
-              :class="{ active: selected === ENTRY_KEY, 'entry-off': !entryCfg.enabled }"
-              :title="entryDisplayName + ' · :' + entryPortLive + ' · ' + (!entryCfg.enabled ? '未启用' : entryRunning ? '运行中' : '已停止')"
-              @click="selectEntry"
-            >
-              <span class="dot" :class="{ on: entryRunning, busy: entryBusy }"></span>{{ entryDisplayName }}
-              <span class="power" @click.stop="toggleEntryRun" :title="entryRunning ? '停止聚合' : '启动聚合'">
-                <Icon :name="entryRunning ? 'stop' : 'play'" :size="10" />
-              </span>
-            </button>
-            <button
-              v-for="s in serviceList"
-              :key="s.id || s.comment"
-              class="svc-tab"
-              :class="{ active: selected === (s.id || s.comment) }"
-              @click="selectService(s)"
-              :title="s.comment + ' · ' + (s.client || 'auto') + ' · :' + (s.listen_address ?? '?')"
-            >
-              <span class="dot" :class="{ on: runningMap[s.id], busy: busyMap[s.id] }"></span>{{ s.comment }}
-              <span class="power" @click.stop="toggleSvc(s.id)" :title="runningMap[s.id] ? '停止' : '启动'">
-                <Icon :name="runningMap[s.id] ? 'stop' : 'play'" :size="10" />
-              </span>
-            </button>
-          </div>
-          <span v-else class="svc-mode-hint" aria-hidden="true">
-            <Icon name="grip" :size="11" />拖动调整服务顺序 · 松手自动保存
-          </span>
-        </Transition>
-        <span v-if="tabEdgeL && !useListView" class="tab-edge left" aria-hidden="true"></span>
-        <span v-if="tabEdgeR && !useListView" class="tab-edge right" aria-hidden="true"></span>
-      </div>
-      <button class="icon-btn svc-toggle" :class="{ active: useListView }"
-              :title="useListView ? '切换为标签栏' : '切换为服务列表（拖动排序）'"
-              @click="toggleListView">
-        <Icon :name="useListView ? 'panel' : 'chevron-down'" :size="12" />
+    <!-- 主导航始终在同一位置。服务选择只属于统计与配置，不参与主导航的布局。 -->
+    <nav class="tabs" aria-label="主导航" :inert="saving || recovering" @keydown="navigateTabs">
+      <button v-for="(item,index) in navigation" :key="item.id" class="tab"
+        :class="{ active: page === item.id }" :aria-current="page === item.id ? 'page' : undefined"
+        :title="item.label + ' · Ctrl / ⌘ ' + (index + 1)" @click="goPage(item.id)">
+        <Icon :name="item.icon" :size="14"/>{{ item.label }}
+        <span v-if="item.id === 'config' && dirty && !unavailable" class="tab-dirty" role="status" aria-label="配置有未保存改动" :title="dirtyCount + ' 处改动未保存'"></span>
       </button>
-    </div>
+    </nav>
 
-    <!--  服务列表视图：服务 >6 自动启用，或手动切换；拖动行 ⠿ 调整顺序（松手自动保存） -->
-    <Transition name="slvroll">
-      <div v-if="useListView && page !== 'agents' && page !== 'accounts'" class="slv-roll">
-        <div class="slv-roll-clip">
-          <div class="card slv-card">
-            <ServiceListView ref="listViewRef" :services="listRows" @open="openServiceFromList" @toggle="toggleSvc"
-                             @clone="cloneById" @remove="removeById"
-                             @reorder="reorderServices" @reorder-end="onReorderEnd"
-                             @batch-start="(ids) => batchRun(ids, true)" @batch-stop="(ids) => batchRun(ids, false)"
-                             @batch-remove="batchRemove" />
+    <div v-show="!unavailable && isServicePage" class="service-context" :inert="saving || recovering">
+      <div class="svc-bar">
+        <div class="svc-tabs-zone">
+          <Transition name="swapfade">
+            <div v-if="!useListView" class="svc-tabs" ref="svcTabs" @mousedown="onTabsDown" @wheel.prevent="onTabsWheel" @scroll="onTabsScroll">
+              <button class="svc-tab" :class="{ active: selected === '__all__' }" @click="selectAll">
+                <span class="dot" :class="{ on: anyRunning, busy: anyBusy }"></span>全部
+              </button>
+              <!-- 聚合标签常驻：「未启用」时也要能点进去勾选启用（否则入口开关藏在全局配置里，
+                   新用户根本找不到聚合页） -->
+              <button
+                class="svc-tab svc-entry-tab"
+                :class="{ active: selected === ENTRY_KEY, 'entry-off': !entryCfg.enabled }"
+                :title="entryDisplayName + ' · :' + entryPortLive + ' · ' + (!entryCfg.enabled ? '未启用' : entryRunning ? '运行中' : '已停止')"
+                @click="selectEntry"
+              >
+                <span class="dot" :class="{ on: entryRunning, busy: entryBusy }"></span>{{ entryDisplayName }}
+                <span class="power" @click.stop="toggleEntryRun" :title="entryRunning ? '停止聚合' : '启动聚合'">
+                  <Icon :name="entryRunning ? 'stop' : 'play'" :size="10" />
+                </span>
+              </button>
+              <button
+                v-for="s in serviceList"
+                :key="s.id || s.comment"
+                class="svc-tab"
+                :class="{ active: selected === (s.id || s.comment) }"
+                @click="selectService(s)"
+                :title="s.comment + ' · ' + (s.client || 'auto') + ' · :' + (s.listen_address ?? '?')"
+              >
+                <span class="dot" :class="{ on: runningMap[s.id], busy: busyMap[s.id] }"></span>{{ s.comment }}
+                <span class="power" @click.stop="toggleSvc(s.id)" :title="runningMap[s.id] ? '停止' : '启动'">
+                  <Icon :name="runningMap[s.id] ? 'stop' : 'play'" :size="10" />
+                </span>
+              </button>
+            </div>
+            <span v-else class="svc-mode-hint" aria-hidden="true">
+              <Icon name="grip" :size="11" />拖动调整服务顺序 · 松手自动保存
+            </span>
+          </Transition>
+          <span v-if="tabEdgeL && !useListView" class="tab-edge left" aria-hidden="true"></span>
+          <span v-if="tabEdgeR && !useListView" class="tab-edge right" aria-hidden="true"></span>
+        </div>
+        <button class="icon-btn svc-toggle" :class="{ active: useListView }"
+                :title="useListView ? '切换为标签栏' : '切换为服务列表（拖动排序）'"
+                @click="toggleListView">
+          <Icon :name="useListView ? 'panel' : 'chevron-down'" :size="12" />
+        </button>
+      </div>
+
+      <!--  服务列表视图：服务 >6 自动启用，或手动切换；拖动行 ⠿ 调整顺序（松手自动保存） -->
+      <Transition name="slvroll">
+        <div v-if="useListView" class="slv-roll">
+          <div class="slv-roll-clip">
+            <div class="card slv-card">
+              <ServiceListView ref="listViewRef" :services="listRows" @open="openServiceFromList" @toggle="toggleSvc"
+                               @clone="cloneById" @remove="removeById"
+                               @reorder="reorderServices" @reorder-end="onReorderEnd"
+                               @batch-start="(ids) => batchRun(ids, true)" @batch-stop="(ids) => batchRun(ids, false)"
+                               @batch-remove="batchRemove" />
+            </div>
           </div>
         </div>
-      </div>
-    </Transition>
-
-
-    <nav class="tabs" :inert="saving || recovering">
-      <button class="tab" :class="{ active: page === 'stats' }" @click="goPage('stats')">统计</button>
-      <button class="tab" :class="{ active: page === 'config' }" @click="goPage('config')">
-        配置
-        <span v-if="dirty && !unavailable" class="tab-dirty" role="status" :title="dirtyCount + ' 处改动未保存'"></span>
-      </button>
-      <button class="tab" :class="{ active: page === 'accounts' }" @click="goPage('accounts')">账号</button>
-      <button class="tab" :class="{ active: page === 'agents' }" @click="goPage('agents')">Agent</button>
-    </nav>
+      </Transition>
+    </div>
 
     <main ref="panelMain" :inert="saving || recovering">
       <KeepAlive>
@@ -175,6 +176,8 @@
       <section v-show="page === 'config'" class="panel" :class="{ active: page === 'config' }">
         <EntryView
           v-if="selected === ENTRY_KEY"
+          :active="page === 'config' && panelVisible"
+          :revision="revision"
           :saving="saving"
           :restarting="restarting"
           :save-errors="saveErrors"
@@ -257,7 +260,6 @@ import {
   cacheKey,
   fmtModelTime,
   modelCache,
-  putModelCache,
   performFetchModels,
   setModelHint,
 } from "./composables/useModels";
@@ -305,6 +307,7 @@ import {
   entryCfg,
   entryBusy,
   entryNameCount,
+  entryProviderOf,
   entryPortLive,
   entryRunning,
   toggleEntryRun,
@@ -444,7 +447,15 @@ function setSaveErrors(errs: string[]) {
 /** 保存 / 重启的进行中标记：两个按钮各自防重入，且互不锁死。 */
 const saving = ref(false);
 const restarting = ref(false);
-const PAGE_LABEL: Record<string, string> = { stats: "统计", config: "配置", accounts: "账号", agents: "Agent" };
+const navigation = [
+  { id: "stats", label: "统计", icon: "chart" },
+  { id: "config", label: "配置", icon: "sliders" },
+  { id: "accounts", label: "账号", icon: "person" },
+  { id: "agents", label: "Agent", icon: "agent" },
+] as const;
+type Page = typeof page.value;
+const isServicePage = computed(() => page.value === "stats" || page.value === "config");
+let lastServicePage: "stats" | "config" = "stats";
 const theme = ref<Theme>(getTheme());
 const tabEdgeL = ref(false);
 const tabEdgeR = ref(false);
@@ -452,7 +463,6 @@ const tabEdgeR = ref(false);
 // 模型缓存子系统移至 composables/useModels.ts（与账号页连通性测试共享）
 const accStats = reactive<Record<string, any>>({});
 const accStatsState = reactive<Record<string, "loading" | "ok" | "err">>({});
-let warmSeq = 0;
 
 // ---------- 确认弹层（状态移至 stores/ui.ts） ----------
 
@@ -486,6 +496,7 @@ function onTabsScroll() {
 
 // 账号聚合统计（前端合并该账号下各服务的 getStats）
 function loadAccountStats() {
+  if (page.value !== "accounts") return;
   (cfg.accounts || []).forEach((acc: any) => {
     const svcs = (cfg.services || []).filter((s: any) => s.account === acc.id);
     if (!svcs.length) {
@@ -548,6 +559,8 @@ function loadAccountDirectStats(acc: any) {
 //   已移至 views/AccountsView.vue）
 
 async function fetchModels(force = false) {
+  // 聚合页只在用户手动拉取时请求参与账号，不能沿用上次选中的独立服务。
+  if (selected.value === ENTRY_KEY) return;
   if (selected.value === ALL) {
     setModelHint("选择具体服务后可拉取模型列表", false);
     return;
@@ -621,25 +634,6 @@ async function refreshModels(force = true) {
   await fetchModels(force);
 }
 
-async function warmModels() {
-  const first = (cfg.accounts || []).find(
-    (a: any) => String(a.openai_url || "").trim() && String(a.api_key || "").trim()
-  );
-  if (!first) return;
-  const baseUrl = String(first.openai_url).trim();
-  const apiKey = String(first.api_key).trim();
-  const entry = modelCache.get(cacheKey(baseUrl, apiKey));
-  if (entry && Date.now() - entry.fetchedAt < MODEL_CACHE_TTL) return;
-  if (entry?.inflight) return;
-  const seq = ++warmSeq;
-  try {
-    const res = await api.fetchModels(baseUrl, apiKey);
-    if (seq === warmSeq && res.ok) {
-      putModelCache(cacheKey(baseUrl, apiKey), res.models);
-    }
-  } catch (_) {}
-}
-
 // ---------- Toast（状态与逻辑移至 stores/ui.ts） ----------
 
 // 退出应用：确认（运行中的代理会被停止）
@@ -692,9 +686,25 @@ function selectAll() {
   selectedSvc.value = null;
   selected.value = ALL;
 }
-function goPage(p: "stats" | "config" | "accounts" | "agents") {
+function navigateTabs(event: KeyboardEvent) {
+  const nav = event.currentTarget as HTMLElement;
+  const tabs = [...nav.querySelectorAll<HTMLButtonElement>(".tab")];
+  const current = tabs.indexOf(event.target as HTMLButtonElement);
+  if (current < 0 || event.altKey || event.ctrlKey || event.metaKey) return;
+  const next = ({ ArrowLeft: (current + tabs.length - 1) % tabs.length, ArrowRight: (current + 1) % tabs.length,
+    Home: 0, End: tabs.length - 1 } as Record<string, number>)[event.key];
+  if (next === undefined) return;
+  event.preventDefault();
+  tabs[next].focus({ preventScroll: true });
+  goPage(navigation[next].id);
+}
+
+// 查看本地用量不会提交或丢弃表单。返回原编辑页也无需打断，其余切页仍按原规则确认。
+let beforeAgents: Page = "stats";
+function goPage(p: Page) {
   if (p === page.value) return;
-  if (dirty.value && !unavailable.value) {
+  const visiting = p === "agents" || (page.value === "agents" && p === beforeAgents);
+  if (!visiting && dirty.value && !unavailable.value) {
     askUnsaved(
       // 保留：先落盘（失败就停在原页，不带着未保存状态跳走）
       async () => {
@@ -705,7 +715,7 @@ function goPage(p: "stats" | "config" | "accounts" | "agents") {
         discardChanges();
         page.value = p;
       },
-      `当前修改尚未保存。切换到「${PAGE_LABEL[p]}」前请选择如何处理：
+      `当前修改尚未保存。切换到「${navigation.find(item => item.id === p)?.label}」前请选择如何处理：
 · 保留并继续 = 先写入 config.json，再切页
 · 丢弃改动 = 还原到上次保存的内容，再切页`
     );
@@ -1489,7 +1499,7 @@ function validateConfigList(): string[] {
       const k = String(m || "").trim();
       if (!k) continue;
       if (!findAccountByRef(k)) {
-        errs.push(`聚合的参与账号「${k}」不存在（写账号 id 或显示名；留空 = 全部账号参与，会让聚合变空）`);
+        errs.push(`聚合的参与账号「${k}」不存在，请在聚合配置中重新选择参与账号`);
       }
     }
     const models: any[] = Array.isArray(entry.models) ? entry.models : [];
@@ -1500,7 +1510,7 @@ function validateConfigList(): string[] {
     for (const [name, target] of Object.entries(providers)) {
       if (!String(name || "").trim()) errs.push("聚合的重名指定里有空模型名，请删除后再保存");
       const t = String(target ?? "").trim();
-      if (!t || !findAccountByRef(t)) {
+      if (!t || !findAccountByRef(entryProviderOf(name))) {
         errs.push(`聚合的重名指定「${name}」的提供方「${t || "（空）"}」不是已配置的账号（写账号 id 或显示名）`);
       }
     }
@@ -1876,12 +1886,37 @@ watch(modelFilter, () => {
   loadLive();
 });
 
-watch([page, selected], () => {
-  if (panelMain.value) panelMain.value.scrollTop = 0;
+// main 在四页之间复用。DOM 更新前读取旧位置，更新后同步还原，避免先显示页首再跳回。
+const positions = new Map<string, number>();
+const scrollKey = computed(() => isServicePage.value ? `${page.value}:${selected.value}` : page.value);
+watch(scrollKey, (_, previous) => {
+  if (panelMain.value) positions.set(previous, panelMain.value.scrollTop);
+});
+watch(scrollKey, async key => {
+  // v-show 的显示切换也在本轮 post 队列。等它完成，否则隐藏页的滚动高度仍是 0。
+  await nextTick();
+  if (scrollKey.value !== key) return;
+  if (panelMain.value) panelMain.value.scrollTop = positions.get(key) ?? 0;
+  if (!isServicePage.value || !svcTabs.value) return;
+  const rail = svcTabs.value;
+  const tab = rail.querySelector<HTMLElement>(".svc-tab.active");
+  if (tab) {
+    const delta = tab.getBoundingClientRect().left - rail.getBoundingClientRect().left;
+    if (delta < 0) rail.scrollLeft += delta;
+    else if (delta + tab.offsetWidth > rail.clientWidth) rail.scrollLeft += delta + tab.offsetWidth - rail.clientWidth;
+  }
+  onTabsScroll();
 }, { flush: "post" });
 
-watch(page, (p) => {
+watch(page, (p, previous) => {
+  if (p === "agents") beforeAgents = previous;
+  if (p === "config" || p === "stats") lastServicePage = p;
   if (p === "config") fetchModels();
+  if (p === "accounts") loadAccountStats();
+  if (p === "stats") {
+    loadStats();
+    loadLive();
+  }
 });
 
 // 切换服务绑定的账号时，模型列表跟随新账号的端点刷新
@@ -1913,6 +1948,7 @@ function heartbeatTick() {
   if (!panelVisible.value || document.hidden) return;
   const now = Date.now();
   if (now - lastStatus >= 3000) { lastStatus = now; loadStatus(); }
+  if (page.value === "agents") return;
   if (now - lastLive >= 5000) { lastLive = now; loadLive(); }
   if (now - lastStats >= statsInterval()) {
     lastStats = now;
@@ -1937,24 +1973,15 @@ function startHeartbeat() {
 const panelVisible = ref(!document.hidden);
 const proxyListeners: Array<() => void> = [];
 let unlistenPanel: (() => void) | null = null;
-// 模型列表只在面板首次可见时预热一次：避免启动即发 /models 请求
-// （端点不可达时白白占用 8s 阻塞线程），面板隐藏期间不预热。
-let modelsWarmed = false;
-function warmModelsOnce() {
-  if (modelsWarmed) return;
-  modelsWarmed = true;
-  warmModels();
-}
-
 function onPanelVisible(visible: boolean) {
   const was = panelVisible.value;
   panelVisible.value = visible;
   if (visible && !was) {
     loadStatus();
+    if (page.value === "agents") return;
     loadStats();
     loadLive();
     loadAccountStats();
-    warmModelsOnce();
   }
 }
 function onVisibilityChange() {
@@ -1976,10 +2003,18 @@ function onGlobalKeydown(e: KeyboardEvent) {
   // 已被更内层控件处理过的按键（如搜索框里按 Esc 清空）不再接力，
   // 否则「清空搜索」会顺带把整个面板收起来。
   if (e.defaultPrevented) return;
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-    e.preventDefault();
-    if (!useListView.value) toggleListView();
-    nextTick(() => listViewRef.value?.focusList());
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
+    if (confirmBox.value || helpOpen.value || logOpen.value || ioOpen.value || saving.value || recovering.value) return;
+    if (/^[1-4]$/.test(e.key) && !isEditableTarget(e.target)) {
+      e.preventDefault();
+      goPage(navigation[Number(e.key) - 1].id);
+    } else if (e.key.toLowerCase() === "k" && !unavailable.value) {
+      e.preventDefault();
+      if (!isServicePage.value) goPage(lastServicePage);
+      if (!isServicePage.value) return;
+      if (!useListView.value) toggleListView();
+      nextTick(() => listViewRef.value?.focusSearch());
+    }
   } else if (e.key === "Escape") {
     // Esc 分层：更多菜单 → 弹层（帮助/导入导出/日志）→ 确认弹层 → 提示条 → 面板本身。
     // 顺序反了就会「在输入框里按 Esc，整个面板消失」。
@@ -2016,7 +2051,6 @@ onMounted(async () => {
   loadStats();
   loadLive();
   loadAccountStats();
-  if (panelVisible.value) warmModelsOnce();
   listen<boolean>("panel-visible", (e) => onPanelVisible(!!e.payload)).then(
     (f) => (unlistenPanel = f)
   );

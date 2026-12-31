@@ -1473,18 +1473,21 @@ fn first_line(body: &str) -> String {
     out
 }
 
-/// 让聚合入口重新拉取上游模型名（引擎 `POST /_refresh_models`）。
-/// 面板上的 ↻ 原先只重拉浏览器侧的候选列表，引擎里那张候选名字表要等重启才会变，
-/// 于是「聚合页能看到的名字」和「入口真能路由的名字」可能长时间不一致。
-/// 入口进程自己拉上游（它知道每个账号的端点与凭证），所以这里只负责叫它刷新一次。
-fn refresh_entry_models_impl(state: &AppState) -> Result<serde_json::Value, String> {
-    if !crate::proxy::entry_enabled(state) {
+/// 路由刷新使用磁盘配置。另一窗口修改了参与账号时，旧面板不得触发新账号的探测。
+fn refresh_entry_models_impl(
+    state: &AppState,
+    expected_revision: &str,
+) -> Result<serde_json::Value, String> {
+    let cfg = merged_config(&config_store(state)?, true)?;
+    if cfg["_o2aRevision"].as_str() != Some(expected_revision) {
+        return Err("配置已被其他窗口修改，请重新读取配置后再刷新".into());
+    }
+    if !crate::proxy::entry_service(&cfg).is_some_and(|svc| svc["enabled"] == true) {
         return Err("聚合未启用：勾选「启用聚合」并保存后再刷新".to_string());
     }
     if !crate::proxy::entry_running(state) {
         return Err("聚合未在监听：先启动监听再刷新上游模型".to_string());
     }
-    let cfg = read_config_value(state)?;
     let top_token = cfg
         .get("auth_token")
         .and_then(|v| v.as_str())
@@ -1543,10 +1546,13 @@ fn refresh_entry_models_impl(state: &AppState) -> Result<serde_json::Value, Stri
 }
 
 #[tauri::command]
-async fn refresh_entry_models(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+async fn refresh_entry_models(
+    app: tauri::AppHandle,
+    expected_revision: String,
+) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        refresh_entry_models_impl(&state)
+        refresh_entry_models_impl(&state, &expected_revision)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1838,30 +1844,38 @@ fn entry_token_or_top(cfg: &serde_json::Value, top_token: &str) -> String {
 /// 悬浮窗据此把「聚合」当作可观测目标（记录按真实服务记账）。
 fn entry_membership(cfg: &serde_json::Value) -> (Vec<String>, Vec<String>) {
     let selected = crate::proxy::entry_selected_accounts(cfg);
-    let mut accounts: Vec<String> = Vec::new();
-    let mut by_id: HashMap<String, String> = Default::default();
-    if let Some(list) = cfg.get("accounts").and_then(|v| v.as_array()) {
-        for a in list {
+    let configured = cfg
+        .get("accounts")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(index, a)| {
             let id = a
                 .get("id")
                 .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("acc-{}", index + 1));
             let name = a
                 .get("name")
                 .and_then(|v| v.as_str())
                 .filter(|n| !n.trim().is_empty())
                 .unwrap_or(&id)
                 .to_string();
-            if !id.is_empty() {
-                by_id.insert(id.clone(), name.clone());
-            }
-            if !crate::proxy::account_in_entry(&selected, &id, &name) {
-                continue; // 未勾选的账号不参与聚合
-            }
-            if !name.is_empty() && !accounts.contains(&name) {
-                accounts.push(name);
-            }
+            (id, name)
+        })
+        .collect::<Vec<_>>();
+    let ids = o2a_config::model::entry_member_ids(
+        configured
+            .iter()
+            .map(|(id, name)| (id.as_str(), name.as_str())),
+        &selected,
+    );
+    let mut accounts: Vec<String> = Vec::new();
+    for (id, name) in configured {
+        if ids.contains(&id) && !accounts.contains(&name) {
+            accounts.push(name);
         }
     }
     let mut members: Vec<String> = Vec::new();
@@ -1870,17 +1884,11 @@ fn entry_membership(cfg: &serde_json::Value) -> (Vec<String>, Vec<String>) {
             // 只认 accounts[] 里声明过、且参与聚合的账号：引擎按 --entry-accounts 过滤，
             // 引用了未知/未勾选账号的服务不会被传进去，这里也不列入，保持同一口径。
             let acc = svc.get("account").and_then(|v| v.as_str()).unwrap_or("");
-            let Some(acc_name) = by_id.get(acc).cloned() else {
-                continue;
-            };
-            if !crate::proxy::account_in_entry(&selected, acc, &acc_name) {
+            if !ids.contains(acc) {
                 continue;
             }
             if !o2a_config::parse_service_enabled(svc.get("enabled")) {
                 continue;
-            }
-            if !accounts.contains(&acc_name) {
-                accounts.push(acc_name.clone());
             }
             if let Some(c) = svc.get("comment").and_then(|v| v.as_str()) {
                 if !c.is_empty() && !members.contains(&c.to_string()) {

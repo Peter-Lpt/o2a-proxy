@@ -448,6 +448,9 @@ function configuredEntryPort(): number {
 function buildStatus() {
   const configPort = configuredEntryPort();
   const entryPort = entryLive ? entryLivePort : configPort;
+  const participants = CONFIG.accounts.filter(a => !CONFIG.entry.accounts.length || CONFIG.entry.accounts.includes(a.id));
+  const accounts = participants.map(a => a.name);
+  const members = CONFIG.services.filter(s => participants.some(a => a.id === s.account)).map(s => s.comment);
   return {
     root: "F:\\workspace\\demo\\o2a-proxy",
     statsDir: "F:\\workspace\\demo\\o2a-proxy\\data\\cache_stats",
@@ -469,8 +472,8 @@ function buildStatus() {
         model: "按模型名路由",
         isEntry: true,
         task: ENTRY_TASK,
-        accounts: ["oc-go", "ds"],
-        members: ["oc-go", "ds", "codex-ds"],
+        accounts,
+        members,
       },
       ...SERVICES.map((s) => ({
         id: s.id,
@@ -496,14 +499,21 @@ function buildStatus() {
       port: entryPort,
       configPort,
       running: entryLive,
-      accounts: ["oc-go", "ds"],
-      members: ["oc-go", "ds", "codex-ds"],
+      accounts,
+      members,
       task: ENTRY_TASK,
     },
   };
 }
 
 const configFixture = typeof window === "undefined" ? null : new URLSearchParams(window.location.search).get("configFixture");
+// 浏览器回归使用第 4 个账号，确保能发现“预热第 1 个账号”的越界请求。
+if (configFixture === "entry") {
+  CONFIG.entry.accounts = ["acc-4"];
+  ENTRY_TASK.upstream_total = 1;
+  ENTRY_TASK.upstream_failed = [];
+  ENTRY_TASK.upstream_cached = [];
+}
 let mockRevision = 0;
 const pausedSources = new Set<string>();
 const clearedSources = new Set<string>();
@@ -680,6 +690,16 @@ export const DEV_MOCK =
 
 /** 假命令调用：未知命令一律返回 null 而不是抛错（避免某个没覆盖到的入口把界面打红）。 */
 export async function mockCall<T = any>(command: string, args?: Record<string, any>): Promise<T> {
+  if (configFixture === "entry") {
+    if (command === "fetch_models") {
+      const account = ACCOUNTS.find(a => a.openai_url === args?.baseUrl);
+      performance.mark("entry:models:" + (account?.id || "unknown"));
+    }
+    if (command === "refresh_entry_models") {
+      if (args?.expectedRevision !== String(mockRevision)) throw new Error("[CONFIG_CONFLICT]");
+      performance.mark("entry:routes");
+    }
+  }
   const fn = handlers[command];
   if (!fn) {
     // 便于发现遗漏：控制台留痕，但界面不报错

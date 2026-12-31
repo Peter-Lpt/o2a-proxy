@@ -308,10 +308,10 @@ function onDragMove(ev: PointerEvent) {
   // 不依赖动画中的瞬时 DOM 位置，避免 FLIP 位移与命中检测互相反馈导致抖动。
   const first = items[0].getBoundingClientRect();
   const box = container.getBoundingClientRect();
-  const slot = first.height + 3; // 3px = .slv-rows gap
+  const slot = first.height; // .slv-rows 的 gap 为 0
   if (slot <= 0) return;
   // 接近上下边缘时自动滚动（列表由外层 main 滚动时同样生效）
-  const scroller = container.closest<HTMLElement>("main");
+  const scroller = container.closest<HTMLElement>(".slv-roll-clip, main");
   const EDGE = 18;
   if (scroller) {
     const sb = scroller.getBoundingClientRect();

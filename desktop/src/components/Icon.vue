@@ -14,6 +14,19 @@
       <circle cx="12" cy="12" r="4" />
       <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
     </template>
+    <template v-else-if="name === 'chart'">
+      <path d="M4 20h16M6 16V9m6 7V4m6 12v-5"/>
+    </template>
+    <template v-else-if="name === 'sliders'">
+      <path d="M3 7h4m4 0h10M3 17h10m4 0h4"/>
+      <circle cx="9" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/>
+    </template>
+    <template v-else-if="name === 'person'">
+      <circle cx="12" cy="8" r="4"/><path d="M4 21a8 7 0 0 1 16 0"/>
+    </template>
+    <template v-else-if="name === 'agent'">
+      <rect x="4" y="7" width="16" height="13" rx="4"/><path d="M12 3v4M9 12v2m6-2v2M2 12v3m20-3v3"/>
+    </template>
     <template v-else-if="name === 'moon'">
       <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
     </template>

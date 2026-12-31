@@ -14,6 +14,18 @@ use super::upstream::{
     fetch_upstream_names_with_cache, models_cache_path, upstream_timeout, UpstreamFetch,
 };
 
+fn entry_members(
+    services: Vec<Service>,
+    accounts: Vec<o2a_config::Account>,
+    selected: &[String],
+) -> (Vec<Service>, Vec<o2a_config::Account>) {
+    let services = crate::select_services(services, None)
+        .into_iter()
+        .filter(|s| !s.is_entry())
+        .collect();
+    crate::pick_by_accounts(services, accounts, selected)
+}
+
 /// 装配入口运行态：参与账号 → 转发单元 → 上游模型名 → 名字表。
 ///
 /// - 参与账号：`cfg.accounts` 为空 = 全部已配置账号（动态全集，不做启动快照）
@@ -35,15 +47,8 @@ pub(super) async fn assemble_entry_state(
     // 热重载与启动共用本函数，所以配置改动随热重载自动生效。
     let timeout = upstream_timeout(&cfg_raw);
 
-    let loaded_accounts = snapshot.accounts;
-    let configured_total = loaded_accounts.len();
-    let accounts = crate::pick_accounts(loaded_accounts, &cfg.accounts);
-    // 普通服务（入口自身不参与转发单元的装载），再按参与账号收窄。
-    let services: Vec<Service> = crate::select_services(snapshot.services, None)
-        .into_iter()
-        .filter(|s| !s.is_entry())
-        .collect();
-    let members = crate::pick_by_accounts(services, &cfg.accounts);
+    let configured_total = snapshot.accounts.len();
+    let (members, accounts) = entry_members(snapshot.services, snapshot.accounts, &cfg.accounts);
     // 拉名字表：成功即落盘，失败的账号用缓存顶上。
     let cache_path = models_cache_path(Some(engine.config_path.as_path()));
     let upstream = fetch_upstream_names_with_cache(
@@ -303,7 +308,7 @@ impl EntryApp {
 
     /// 重拉各账号上游 `/models` 并替换名字表（`POST /_refresh_models`）。
     ///
-    /// 与 [`EntryApp::reload`] 的区别：不重读配置、不重建 `ServiceState`、不动端口与连接池。
+    /// 核对磁盘上的参与账号后复用现有转发单元，不动端口与连接池。
     /// 刷新后名字表为空则不提交，保留旧表。
     pub async fn refresh_models(&self) -> anyhow::Result<usize> {
         let Some(ctx) = &self.reload else {
@@ -314,7 +319,19 @@ impl EntryApp {
         let snapshot = load_snapshot(&ctx.engine)?;
         let entry_svc = snapshot.services.iter().find(|s| s.is_entry());
         let entry_cfg = entry_settings_for(&snapshot.raw, entry_svc, &ctx.accounts);
-        let accounts = crate::pick_accounts(snapshot.accounts, &entry_cfg.accounts);
+        let (members, accounts) =
+            entry_members(snapshot.services, snapshot.accounts, &entry_cfg.accounts);
+        // 刷新会复用 current.states。成员已变时不能拿新账号探测，再让旧账号通过旧服务回到名字表。
+        let expected: std::collections::HashSet<_> = accounts
+            .iter()
+            .chain(members.iter().map(|s| &s.account))
+            .map(|a| super::state::account_key(&a.id, &a.name))
+            .collect();
+        if expected.len() != current.accounts.len()
+            || current.accounts.iter().any(|a| !expected.contains(&a.key))
+        {
+            anyhow::bail!("聚合参与账号已变更，请先重新加载配置");
+        }
         let cfg_raw = snapshot.raw;
         let timeout = upstream_timeout(&cfg_raw);
         let cache_path = models_cache_path(Some(ctx.engine.config_path.as_path()));
@@ -346,7 +363,12 @@ impl EntryApp {
         next.upstream_cached = cached;
         next.models_fetched_at = fetched_at;
         let n = next.candidates.len();
-        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+        // 上游较慢时可能已有新配置生效。只允许用本次刷新开始时的那份状态提交结果。
+        let mut live = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if !Arc::ptr_eq(&live, &current) {
+            anyhow::bail!("刷新期间聚合配置或路由已更新，已丢弃本次结果");
+        }
+        *live = Arc::new(next);
         tracing::info!("[entry] 模型列表刷新完成：{n} 个对外名");
         Ok(n)
     }

@@ -1,16 +1,17 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, ref, shallowRef, watch } from "vue";
-import { showToast } from "../stores/ui";
+import { confirmBox, showToast } from "../stores/ui";
 import { call, callWithProgress } from "../transport";
 import { cfg } from "../stores/config";
 import { canBind, type AgentAccount } from "../stores/officialAgent";
-import { agentChartMax, bounds, groupAgentSeries, presets, rankAgentUsage, rankModels, summarize, timeline, tokenBreakdown, usageComparison, type LocalAgent } from "../stores/agentTimeline";
+import { bounds, presets, rankAgentUsage, rankModels, summarize, timeline, tokenBreakdown, usageComparison, type LocalAgent } from "../stores/agentTimeline";
 import { fmtActivity, fmtNum, fmtPct } from "../format";
 import SelectBox from "../components/SelectBox.vue";
 import CalendarHeat from "../components/CalendarHeat.vue";
 import Icon from "../components/Icon.vue";
 
 import AgentMark, { agentColor } from "../components/AgentMark.vue";
+import AgentTrend from "../components/AgentTrend.vue";
 import AgentInsights from "../components/AgentInsights.vue";
 import AgentSources from "../components/AgentSources.vue";
 
@@ -31,7 +32,15 @@ function setVisibility(kind: string, mode: string) {
   localStorage.setItem(visibilityKey(kind), mode);
   if (!models.value.some(m => m.value === filter.value)) filter.value = "";
 }
-watch(manage, toTop);
+const settingsButton = ref<HTMLButtonElement>();
+let scrollBeforeManage = 0;
+watch(manage, async open => {
+  if (open) scrollBeforeManage = root.value?.parentElement?.scrollTop || 0;
+  await nextTick();
+  root.value?.parentElement?.scrollTo({ top: open ? 0 : scrollBeforeManage });
+  const target = open ? root.value?.querySelector<HTMLButtonElement>(".done") : settingsButton.value;
+  target?.focus({ preventScroll: true });
+});
 const loading = ref(false);
 const error = ref("");
 const updated = ref("");
@@ -49,9 +58,27 @@ const key = (kind: string) => "o2a.agent.account." + kind;
 const bindings = ref<Record<string, string>>({});
 const configured = computed<AgentAccount[]>(() => cfg.accounts || []);
 const calendar = ref(false);
+const filtersOpen = ref(false);
+const quickPeriods = [{ id: "today", label: "今日" }, { id: "7d", label: "7 天" }, { id: "30d", label: "30 天" }];
+const sourceOptions = computed(() => [
+  { value: "", label: "全部 Agent" },
+  ...visible.value.map(a => ({ value: a.kind, label: a.name })),
+]);
+function toggleFilters() {
+  filtersOpen.value = !filtersOpen.value;
+  if (filtersOpen.value) {
+    calendar.value = false;
+    toTop();
+  }
+}
+function chooseSource(kind: string) {
+  sourceFilter.value = kind;
+  if (!models.value.some(m => m.value === filter.value)) filter.value = "";
+}
+
 const root = ref<HTMLElement>();
 function toTop() { root.value?.parentElement?.scrollTo({top: 0}); }
-watch(calendar, open => { if (open) toTop(); });
+watch(calendar, open => { if (open) { filtersOpen.value = false; toTop(); } });
 const filter = ref("");
 watch(filter, toTop);
 const expanded = ref("");
@@ -61,12 +88,14 @@ const custom = ref(bounds("today", now.value));
 const stored = localStorage.getItem("o2a.agent.period");
 const period = ref(presets.find(p => p.value === stored)?.value || "today");
 const axis = computed(() => timeline(period.value === "custom" ? custom.value : bounds(period.value, now.value)));
+const quickActive = computed(() => quickPeriods.some(item => item.id === period.value));
 const options = computed(() => period.value === "custom"
   ? [...presets, {value: "custom", label: axis.value.start.slice(5) + " – " + axis.value.end.slice(5)}] : presets);
 function choose(value: string) {
   toTop();
   period.value = value;
   calendar.value = false;
+  comparisonOpen.value = cacheOpen.value = false;
   now.value = new Date();
   if (value !== "custom") localStorage.setItem("o2a.agent.period", value);
 }
@@ -103,6 +132,12 @@ const changeText = computed(() => {
   return (delta > 0 ? "+" : delta < 0 ? "−" : "") + shareText(Math.abs(delta));
 });
 const comparisonOpen = ref(false);
+const cacheOpen = ref(false);
+const insights = ref<InstanceType<typeof AgentInsights>>();
+function toggleExplanation(cache: boolean) {
+  cacheOpen.value = cache && !cacheOpen.value;
+  comparisonOpen.value = !cache && !comparisonOpen.value;
+}
 const rows = computed(() => agents.value.map(a => {
   const accounts = configured.value.filter(acc => canBind(a.kind, acc));
   const bound = accounts.find(acc => acc.id === bindings.value[a.kind]);
@@ -128,30 +163,53 @@ const activeCount = computed(() => rows.value.filter(a => a.parts.some(n => n > 
 const warnings = computed(() => rows.value.filter(row => row.warning || row.stale));
 const staleCount = computed(() => rows.value.filter(row => row.stale).length);
 const sums = computed(() => axis.value.labels.map((_, i) => rows.value.reduce((n, r) => n + r.series[i], 0)));
-const chartRows = computed(() => groupAgentSeries(rows.value).map(a => ({
-  ...a, color: a.grouped ? "var(--txt-3)" : agentColor(a.kind),
-})));
-const peak = computed(() => Math.max(0, ...sums.value));
 const missingHours = computed(() => axis.value.hourly && metric.value >= 0 &&
   Math.abs(sums.value.reduce((n, v) => n + v, 0) - trendTotal.value) > 0.01);
-const cursor = ref(-1);
 const pinned = ref(-1);
-// A preview only changes the chart readout. The ranked ledger changes
-// only on explicit pinning, so moving across bars cannot reorder click targets.
-const chartFocus = computed(() => pinned.value >= 0 ? pinned.value : cursor.value);
-const chartValue = computed(() => chartFocus.value < 0 ? trendTotal.value : sums.value[chartFocus.value] ?? 0);
 const pinnedTotal = computed(() => pinned.value < 0 ? trendTotal.value : sums.value[pinned.value] ?? 0);
-const chartMax = computed(() => agentChartMax(peak.value));
-const chartTicks = computed(() => [chartMax.value, chartMax.value / 2, 0]);
-const eligible = computed(() => rows.value.filter(a => !filter.value || a.parts.some(n => n > 0)));
+const eligible = computed(() => rows.value.filter(a => {
+  if (pinned.value >= 0) return a.series[pinned.value] > 0;
+  if (metric.value >= 0) return a.tokens > 0;
+  return !filter.value || a.parts.some(n => n > 0);
+}));
 const byModel = ref(false);
 const modelRows = computed(() => rankModels(rows.value, axis.value, pinned.value, filter.value, metric.value));
+const searchOpen = ref(false);
+const searchBox = ref<HTMLInputElement>();
+const searchButton = ref<HTMLButtonElement>();
+const query = ref("");
+const keyword = computed(() => query.value.trim().toLowerCase());
+const matches = (text: string) => !keyword.value || text.toLowerCase().includes(keyword.value);
+// Ranking searches are local to the list. Shares always use the full filtered range.
+const matchedAgents = computed(() => eligible.value.filter(a => matches(a.name) || matches(a.kind)));
+const matchedModels = computed(() => modelRows.value.filter(m => matches(m.model) || m.sources.some(matches)));
 const limit = computed(() => showMore.value ? Number.MAX_SAFE_INTEGER : LIST_LIMIT);
-const displayRows = computed(() => rankAgentUsage(eligible.value, pinned.value, pinnedTotal.value, limit.value).rows);
-const listCount = computed(() => byModel.value ? modelRows.value.length : eligible.value.length);
+const displayRows = computed(() => rankAgentUsage(matchedAgents.value, pinned.value, pinnedTotal.value, limit.value).rows);
+const listCount = computed(() => byModel.value ? matchedModels.value.length : matchedAgents.value.length);
 const listLabel = computed(() => byModel.value ? "模型" : "Agent");
 const hiddenCount = computed(() => Math.max(0, listCount.value - limit.value));
+const hasFilters = computed(() => !!(selectedAgent.value || filter.value));
+function toggleSearch(open: boolean) {
+  searchOpen.value = open;
+  if (!open) query.value = "";
+  nextTick(() => (open ? searchBox.value : searchButton.value)?.focus({preventScroll: !open}));
+}
+watch(query, () => { showMore.value = false; expanded.value = ""; });
+function escape(event: KeyboardEvent) {
+  if (event.defaultPrevented || confirmBox.value) return;
+  if (manage.value) manage.value = false;
+  else if (calendar.value) calendar.value = false;
+  else if (filtersOpen.value) filtersOpen.value = false;
+  else if (searchOpen.value) toggleSearch(false);
+  else if (expanded.value) expanded.value = "";
+  else if (pinned.value >= 0) clearFocus();
+  else if (comparisonOpen.value || cacheOpen.value) comparisonOpen.value = cacheOpen.value = false;
+  else return;
+  event.preventDefault();
+}
 function selectRanking(models: boolean) {
+  searchOpen.value = false;
+  query.value = "";
   byModel.value = models;
   expanded.value = "";
   showMore.value = false;
@@ -161,29 +219,15 @@ function focusModel(model: string) {
   selectRanking(false);
 }
 function focusAgent(kind: string) {
-  sourceFilter.value = kind;
+  chooseSource(kind);
   selectRanking(!!kind);
   toTop();
 }
-function move(event: KeyboardEvent, step: number) {
-  const button = event.currentTarget as HTMLElement;
-  const next = step > 0 ? button.nextElementSibling : button.previousElementSibling;
-  if (next instanceof HTMLElement) {
-    pinned.value = -1;
-    next.focus();
-  }
-}
-const ticks = computed(() => {
-  const labels = axis.value.labels;
-  const n = labels.length <= 7 ? labels.length : 5;
-  return Array.from({length:n}, (_,i) => {
-    const index = Math.round(i * (labels.length - 1) / (n - 1));
-    const label = labels[index];
-    const text = axis.value.hourly ? label : (i === n - 1 ? axis.value.end : label).slice(5,10);
-    return {text, left: Math.max(5, Math.min(95, (index + .5) / labels.length * 100))};
-  });
+function clearFocus() { pinned.value = -1; }
+watch(pinned, () => {
+  expanded.value = "";
+  showMore.value = false;
 });
-function clearFocus() { cursor.value = pinned.value = -1; }
 watch([() => axis.value.start, () => axis.value.end, filter, sourceFilter, visibility, metric], () => {
   clearFocus();
   expanded.value = "";
@@ -192,6 +236,7 @@ watch([() => axis.value.start, () => axis.value.end, filter, sourceFilter, visib
 watch(missing, value => { if (value[metric.value]) metric.value = -1; });
 function reset() {
   metric.value = -1;
+  filtersOpen.value = false;
   filter.value = "";
   sourceFilter.value = "";
   selectRanking(false);
@@ -308,24 +353,50 @@ onActivated(() => { void refresh(); });
 </script>
 
 <template>
-  <section ref="root" class="agents" @keydown.esc="manage = false; calendar = false; clearFocus()">
+  <section ref="root" class="agents" @keydown.esc="escape">
     <AgentSources v-if="manage" :sources="sources" :visibility="visibility" :disabled="loading || changing" @collect="collect" @change="setVisibility" @close="manage = false" />
     <template v-else>
     <div class="tools">
-      <SelectBox class="period-select" :model-value="period" :options="options" size="sm" title="时间范围" @update:model-value="choose" />
-      <button class="date" :aria-label="calendar ? '收起日历' : '日历'" :class="{active:calendar}" :aria-expanded="calendar" @click="calendar = !calendar">
-        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+      <div class="periods" role="group" aria-label="常用时间范围">
+        <button v-for="item in quickPeriods" :key="item.id" :aria-pressed="period === item.id && !calendar"
+          @click="choose(item.id)">{{ item.label }}</button>
+        <SelectBox class="period-select" :class="{ compact:quickActive, chosen:!quickActive }"
+          :model-value="period" :options="options" size="sm" title="更多时间范围" @update:model-value="choose" />
+      </div>
+      <button class="date" :aria-label="calendar ? '收起日历' : '日历'" :title="calendar ? '收起日历' : '日历与自定日期'"
+        :aria-expanded="calendar" @click="calendar = !calendar">
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
           <rect x="1.5" y="3" width="13" height="11.5" rx="2"/><path d="M2 6.5H14M5 1V5M11 1V5M5 10H7M9 10H11"/>
-        </svg><span>{{ calendar ? '收起' : '日历' }}</span>
+        </svg>
       </button>
-      <SelectBox class="model-select" v-model="filter" :options="models" size="sm" title="按模型筛选本地用量" />
-      <button v-if="period !== 'today' || filter || selectedAgent || metric !== -1" class="reset" title="重置到今日及全部来源、模型" aria-label="重置筛选" @click="reset"><Icon name="x" :size="13"/></button>
-      <button class="settings" :disabled="!updated" @click="manage = true" title="管理本机来源及官方额度">来源与额度</button>
+      <button class="filters-toggle" :aria-expanded="filtersOpen" :class="{ active:hasFilters }" aria-label="筛选 Agent 和模型"
+        @click="toggleFilters" title="筛选 Agent 和模型">
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round">
+          <path d="M1.5 2.5h13l-5 6v4L6.5 14V8.5z"/>
+        </svg><span>筛选</span>
+      </button>
+      <button class="settings" ref="settingsButton" :disabled="!updated" @click="manage = true" title="管理本机来源及官方额度">
+        来源<span>与额度</span>
+      </button>
       <button class="icon-btn" :disabled="loading" :class="{spinning:loading}" title="重新扫描本机来源" aria-label="重新扫描本机来源" @click="refresh(true)"><Icon name="refresh" :size="14"/></button>
     </div>
-    <button v-if="selectedAgent" class="source-filter" @click="focusAgent('')" title="取消 Agent 筛选">
-      <span>仅看 {{ selectedAgent.name }}</span><Icon name="x" :size="12"/>
-    </button>
+    <div v-show="filtersOpen" class="filters">
+      <div class="filter-field">Agent
+        <SelectBox class="agent-select" :model-value="sourceFilter" :options="sourceOptions" size="sm" @update:model-value="chooseSource"/>
+      </div>
+      <div class="filter-field">模型
+        <SelectBox class="model-select" v-model="filter" :options="models" size="sm"/>
+      </div>
+      <button @click="filtersOpen = false">完成</button>
+    </div>
+    <div v-if="hasFilters && !filtersOpen" class="trail">
+      <button v-if="selectedAgent" class="source-filter" @click="focusAgent('')" title="取消 Agent 筛选">
+        <span>仅看 {{ selectedAgent.name }}</span><Icon name="x" :size="12"/>
+      </button>
+      <button v-if="filter" class="source-filter model-filter" @click="filter = ''" title="取消模型筛选">
+        <span>{{ filter }}</span><Icon name="x" :size="12"/>
+      </button>
+    </div>
     <form v-if="calendar" class="range-editor" @submit.prevent="validRange && selectDays(draftRange.start, draftRange.end)">
       <input type="date" v-model="draftRange.start" aria-label="开始日期" min="1970-01-01" :max="bounds('today', now).end" required>
       <span>至</span>
@@ -337,49 +408,60 @@ onActivated(() => { void refresh(); });
       :sel-start="axis.start" :sel-end="axis.end" @quick="choose" @reset="choose('today')" @select="selectDays" />
     <p v-if="agents.some(a => a.paused)" class="warning">含已停止采集的来源，仅统计其保留的历史用量。</p>
     <p v-if="error" class="warning" role="status">{{ updated ? '刷新失败，保留上次用量 · ' : '' }}{{ error }}</p>
-    <div v-if="loading || (partial && rows.length)" class="scan-state" role="status">
+    <div v-if="loading || (partial && rows.length)" class="scan-state" :class="{warm:!partial}" role="status">
       <span>{{ partial ? (loading ? '正在读取 · 暂计用量' : '读取未完成 · 暂计用量') : '正在刷新 · 保留上次完整统计' }}</span>
       <span v-if="scanProgress.total">{{ scanProgress.completed }} / {{ scanProgress.total }} 来源</span>
       <div v-if="loading" class="scan-track"><i :style="{width:scanProgress.total ? scanProgress.completed/scanProgress.total*100+'%' : '8%'}"></i></div>
     </div>
     <div v-if="!updated && loading && !rows.length" class="waiting" aria-label="正在索引本地会话"><i v-for="i in 4" :key="i"></i></div>
-    <p v-else-if="updated && !rows.length">暂无可显示的用量。可在「来源与额度」查看扫描状态或选择常显来源。</p>
-    <template v-if="rows.length">
+    <div v-else-if="updated && !rows.length" class="empty start-empty">
+      <Icon name="panel" :size="26"/>
+      <b>暂无可显示的本机用量</b>
+      <span>在来源管理中检查采集状态和显示设置。</span>
+      <button @click="manage = true">管理来源</button>
+    </div>
+    <div v-if="rows.length" class="report">
       <div class="overview">
-        <div class="overview-context">
-          <span class="overview-label" :title="filter || '全部模型'">{{ filter || "Token 总用量" }}</span>
-          <span class="range-label" :title="axis.start + ' – ' + axis.end">{{ axis.start }}{{ axis.start !== axis.end ? ' – ' + axis.end : '' }}</span>
-        </div>
-        <div class="hero">
-          <div class="total-usage">
-            <strong :title="total.toLocaleString()">{{ fmtNum(total) }}</strong>
+        <div class="summary">
+          <div class="overview-context">
+            <span class="overview-label">Token 总用量</span>
+            <button class="comparison" :aria-expanded="comparisonOpen" @click="toggleExplanation(false)"
+              :title="comparison.start + ' 至 ' + comparison.end + ' · 查看等长时段对比'">
+              <span>{{ period === 'today' ? '较昨日' : '较上期' }}</span><b>{{ changeText }}</b>
+              <Icon name="chevron-down" :size="10" :class="{turned:comparisonOpen}"/>
+            </button>
+            <span class="range-label" :class="{long:axis.start !== axis.end}" :title="axis.start + ' – ' + axis.end"><span class="year">{{ axis.start.slice(0,5) }}</span>{{ axis.start.slice(5) }}<template v-if="axis.start !== axis.end"> – <span class="year">{{ axis.end.slice(0,5) }}</span>{{ axis.end.slice(5) }}</template></span>
+            <button v-if="period !== 'today' || hasFilters || metric !== -1" class="reset" title="重置到今日及全部来源、模型" aria-label="重置筛选" @click="reset">重置</button>
           </div>
-          <div class="count" :title="sessions.toLocaleString() + ' 个会话'"><b>{{ !sessions && unknownSessions ? '—' : sessions < 10000 ? sessions.toLocaleString() : fmtNum(sessions) }}</b><span>会话</span></div>
-          <div class="count active-count" title="所选日期有 Token 记录的 Agent 数 / 已显示的来源数"><b>{{ activeCount }}<small> / {{ rows.length }}</small></b><span>活跃 Agent</span></div>
-          <div class="count read-ratio" :title="cacheHint"><b>{{ breakdown.readRatio === null ? '—' : shareText(breakdown.readRatio) }}</b><span>缓存读取率</span></div>
-        </div>
-        <button class="comparison" :aria-expanded="comparisonOpen" @click="comparisonOpen = !comparisonOpen"
-          :title="comparison.start + ' 至 ' + comparison.end + ' · 点击查看完整对比'">
-          <span>较上期 <b>{{ changeText }}</b></span>
-          <span>日均 <b>{{ fmtNum(Math.round(comparison.average)) }}</b></span>
-          <span>活跃 <b>{{ comparison.active }}/{{ comparison.days }}</b> 天</span>
-          <Icon name="chevron-down" :size="10" :class="{turned:comparisonOpen}"/>
-        </button>
-        <div v-if="comparisonOpen" class="comparison-info">
-          <div>上期 {{ comparison.start }}{{ comparison.days > 1 ? ' – ' + comparison.end : '' }} · {{ comparison.previous === null ? '未知' : comparison.previous.toLocaleString() + ' Token' }}</div>
-          <div>本期单日峰值 {{ comparison.peak.toLocaleString() }} Token。日均含无记录日，今日按已记录用量计算。上期为紧邻的等长时段。</div>
-          <button @click="selectDays(comparison.start, comparison.end)">查看上期 →</button>
+          <div class="hero">
+            <div class="total-usage"><strong :title="total.toLocaleString() + ' Token'">{{ fmtNum(total) }}</strong></div>
+            <button class="count sessions" :disabled="!total" :title="sessions.toLocaleString() + ' 个会话 · 查看会话与费用'"
+              @click="insights?.showSessions()">
+              <b>{{ !sessions && unknownSessions ? '—' : sessions < 10000 ? sessions.toLocaleString() : fmtNum(sessions) }}</b><span>会话</span>
+            </button>
+            <button class="count active-count" :title="'共 ' + rows.length + ' 个来源，' + activeCount + ' 个有用量记录 · 筛选 Agent'"
+              :aria-expanded="filtersOpen" @click="toggleFilters"><b>{{ activeCount }}</b><span>活跃 Agent</span></button>
+            <button class="count read-ratio" :title="cacheHint" :aria-expanded="cacheOpen" @click="toggleExplanation(true)">
+              <b><i v-if="breakdown.readRatio !== null" class="ratio-ring" :style="{'--ratio': (breakdown.readRatio * 100) + '%'}"></i>{{ breakdown.readRatio === null ? '—' : shareText(breakdown.readRatio) }}</b>
+              <span>缓存读取率</span>
+            </button>
+          </div>
+          <div v-if="cacheOpen" class="comparison-info">{{ cacheHint }}。</div>
+          <div v-if="comparisonOpen" class="comparison-info">
+            <div class="line"><span>上期 {{ comparison.start }}{{ comparison.days > 1 ? ' – ' + comparison.end : '' }}</span><b>{{ comparison.previous === null ? '未知' : comparison.previous.toLocaleString() }}</b></div>
+            <div class="line"><span>日均用量 · 活跃 {{ comparison.active }} / {{ comparison.days }} 天</span><b>{{ Math.round(comparison.average).toLocaleString() }}</b></div>
+            <div class="line"><span>本期单日峰值</span><b>{{ comparison.peak.toLocaleString() }}</b></div>
+            <p>按相邻等长时段比较，日均含无记录日。今日只统计已记录的用量。</p>
+            <button @click="selectDays(comparison.start, comparison.end)">查看上期 →</button>
+          </div>
         </div>
         <div v-if="total" class="composition">
-          <div class="split-bar" aria-hidden="true">
-            <i v-for="(metric,i) in metrics" :key="metric.label" :style="{width:breakdown.parts[i]/total*100+'%',background:metric.color}"></i>
-          </div>
           <div class="parts trend-mode" role="group" aria-label="趋势与排行指标">
-            <button :aria-pressed="metric === -1" @click="metric = -1" title="按总量显示趋势与排行">全部</button>
+            <button :aria-pressed="metric === -1" @click="metric = -1" title="按总用量显示趋势和排行">全部</button>
             <div v-for="(item,i) in metrics" :key="item.label">
               <button :aria-pressed="metric === i" :disabled="missing[i]" @click="metric = metric === i ? -1 : i"
                 :title="missing[i] ? '此来源未提供' : '按' + item.label + '查看趋势与排行'">
-                <span><i :style="{background:item.color}"></i>{{ item.label }}</span>
+                <span>{{ item.label }}</span>
                 <b v-if="missing[i]">—</b>
                 <b v-else :title="breakdown.parts[i].toLocaleString() + ' Token · ' + shareText(breakdown.parts[i]/total)">{{ fmtNum(breakdown.parts[i]) }}</b>
               </button>
@@ -387,54 +469,40 @@ onActivated(() => { void refresh(); });
           </div>
         </div>
         <p v-if="missingHours" class="warning">缺少小时分项，请刷新重建索引或选择多天查看每日趋势。</p>
-        <div v-else-if="total" class="chart">
-          <div class="line readout">
-            <div class="chart-title" :title="activeCount > 6 ? '前五来源单独着色，其余合并' : '用量趋势'">
-              <b>{{ axis.hourly ? '小时趋势' : axis.step === 1 ? '每日趋势' : '每 ' + axis.step + ' 天' }}</b>
-              <span v-if="activeCount > 6" class="group-note" title="图表前五来源单独颜色，其余 Agent 合并显示；列表仍按真实数量统计">前5+其他</span>
-            </div>
-            <div class="chart-value" aria-live="off">
-              <span :title="chartFocus >= 0 ? axis.labels[chartFocus] : '峰值'">{{ chartFocus >= 0 ? axis.labels[chartFocus] : '峰值' }}</span>
-              <b>{{ fmtNum(chartFocus >= 0 ? chartValue : peak) }}</b>
-            </div>
-            <button v-if="pinned >= 0" class="pin-label" @click="clearFocus" title="取消时段筛选">已固定 <Icon name="x" :size="11"/></button>
-            <span v-else class="chart-hint" title="点击柱形查看该时段的 Agent 或模型排行">点击固定</span>
-          </div>
-          <div class="plot">
-            <div class="y-axis" aria-hidden="true"><span v-for="tick in chartTicks" :key="tick">{{ fmtNum(tick) }}</span></div>
-            <div class="plot-inner">
-              <div class="bars" :key="axis.start + axis.end + filter" @mouseleave="cursor = -1">
-                <button v-for="(label, i) in axis.labels" :key="label" :aria-label="label + ' ' + sums[i] + ' Token'"
-                  :title="label + ' · ' + sums[i].toLocaleString() + ' Token'"
-                  :aria-pressed="pinned === i" :class="{dim:pinned >= 0 && pinned !== i,preview:chartFocus === i}"
-                  @keydown.left.prevent="move($event,-1)" @keydown.right.prevent="move($event,1)"
-                  :tabindex="i === Math.max(0, chartFocus) ? 0 : -1" @mouseenter="cursor = i" @focus="cursor = i" @blur="cursor = -1"
-                  @click="pinned === i ? clearFocus() : pinned = i">
-                  <span :style="{height: sums[i] ? sums[i] / chartMax * 100 + '%' : '0'}">
-                    <template v-for="a in chartRows" :key="a.kind"><i v-if="a.series[i] > 0" :style="{flex:a.series[i], backgroundColor:a.color}"></i></template>
-                  </span>
-                </button>
-              </div>
-              <div class="ticks"><span v-for="(tick, i) in ticks" :key="i" :style="{left:tick.left + '%'}">{{ tick.text }}</span></div>
-            </div>
-          </div>
-        </div>
+        <AgentTrend v-else-if="total" v-model="pinned" :rows="rows" :axis="axis" :sums="sums"
+          :metric="metric < 0 ? '' : metrics[metric].label"/>
         <div v-else class="empty">该时段暂无{{ filter ? '此模型的' : '' }}用量 <button @click="calendar = true">查看有记录的日期 →</button></div>
       </div>
-      <div v-if="eligible.length || byModel" ref="listHeading" class="line heading">
+      <div class="rankings">
+      <div ref="listHeading" class="line heading">
         <div class="rank-switch" role="group" aria-label="排行维度">
           <button :aria-pressed="!byModel" @click="selectRanking(false)"><b>Agent <small class="list-count">{{ eligible.length }}</small></b></button>
           <button :aria-pressed="byModel" @click="selectRanking(true)"><b>模型 <small class="list-count">{{ modelRows.length }}</small></b></button>
         </div>
         <div class="heading-actions"><span class="scope" :title="pinned >= 0 ? axis.labels[pinned] + ' · Token 占比' : '所选日期 · Token 占比'">{{ pinned >= 0 ? axis.labels[pinned] : metric < 0 ? 'Token 占比' : metrics[metric].label + '占比' }}</span>
+          <button v-if="searchOpen || (byModel ? modelRows.length : eligible.length) > LIST_LIMIT"
+            ref="searchButton" class="search-toggle" :aria-expanded="searchOpen" aria-label="搜索排行" title="搜索排行"
+            @click="toggleSearch(!searchOpen)"><Icon name="search" :size="14"/></button>
           <button v-if="listCount > LIST_LIMIT" class="list-toggle" @click="toggleList" :aria-expanded="showMore" :aria-label="(showMore ? '收起' : '展开全部') + listLabel">
             {{ showMore ? '收起' : '全部 ' + listCount }} <Icon name="chevron-down" :size="11" :class="{turned:showMore}"/>
           </button>
         </div>
       </div>
-      <template v-if="byModel">
-        <p v-if="!modelRows.length && total" class="empty">当前指标与时段暂无模型用量</p>
-        <button v-for="(m,index) in modelRows.slice(0,limit)" :key="m.model" class="agent-row model-rank"
+      <div v-if="searchOpen" class="rank-search">
+        <Icon name="search" :size="13"/>
+        <input ref="searchBox" v-model="query" type="search" :placeholder="byModel ? '搜索模型或来源' : '搜索 Agent'" aria-label="搜索排行内容" spellcheck="false">
+        <span>{{ listCount }} 项</span>
+        <button @click="toggleSearch(false)">取消</button>
+      </div>
+      <div v-if="!listCount" class="empty">
+        <template v-if="keyword">没有匹配的{{ listLabel }} <button @click="query = ''">清除搜索</button></template>
+        <template v-else>此时段暂无{{ metric < 0 ? '' : metrics[metric].label }}用量
+          <button v-if="pinned >= 0" @click="clearFocus">取消固定</button>
+          <button v-else-if="metric >= 0" @click="metric = -1">查看总量</button>
+        </template>
+      </div>
+      <template v-else-if="byModel">
+        <button v-for="(m,index) in matchedModels.slice(0,limit)" :key="m.model" class="agent-row model-rank"
           :title="filter ? '取消模型筛选' : '查看 ' + m.model + ' 的 Agent 分布'" @click="focusModel(m.model)">
           <span class="rank-number">{{ index + 1 }}</span>
           <div class="identity">
@@ -492,7 +560,10 @@ onActivated(() => { void refresh(); });
       <button v-if="listCount > LIST_LIMIT" class="more-agents" @click="toggleList">
         {{ showMore ? '收起' + listLabel + '列表' : '查看剩余 ' + hiddenCount + ' 个 ' + listLabel }} <Icon name="chevron-down" :size="12" :class="{turned:showMore}"/>
       </button>
-      <AgentInsights v-if="total" :sources="agents" :start="axis.start" :end="axis.end" :model="filter" :partial="partial"/>
+      </div>
+      <AgentInsights v-if="total" ref="insights" :sources="agents" :start="axis.start" :end="axis.end" :model="filter" :partial="partial"/>
+    </div>
+    <template v-if="rows.length">
       <p v-if="incomplete.length || unknownSessions" class="warning">
         {{ incomplete.length ? incomplete.length + ' 个来源缺少部分 Token 字段。' : '' }}{{ unknownSessions ? '部分用量无法归属到会话。' : '' }}仅汇总已知数据。
       </p>
@@ -510,109 +581,139 @@ onActivated(() => { void refresh(); });
 </template>
 
 <style scoped>
-.agents { color:var(--txt-2); font-size:var(--fs-label); font-variant-numeric:tabular-nums; }
-.line,.tools,.date { display:flex; align-items:center; justify-content:space-between; gap:6px; }
-button { color:inherit; cursor:pointer; }
-button:hover,.active,.reset,.empty button { color:var(--acc); }
+.agents {
+  --toolbar:44px;
+  color:var(--txt-2); font-size:11px; font-variant-numeric:tabular-nums;
+  --surface:color-mix(in srgb,var(--ink-1) 93%,var(--acc));
+}
+.line,.tools,.heading-actions,.periods,.trail,.rank-search,.source-filter,.overview-context,.comparison {
+  display:flex; align-items:center; gap:6px;
+}
+.line { justify-content:space-between; }
+button { color:inherit; cursor:pointer; font-size:inherit; }
+button:hover,.active,.reset,.empty button,.filters button { color:var(--acc); }
 button:focus-visible { outline:2px solid var(--acc); outline-offset:1px; }
-.tools { gap:5px; position:sticky; top:-12px; z-index:5; background:var(--ink-0); margin:-12px 0 0; padding:8px 0 4px; }
-.tools .period-select { flex:0 0 82px; min-width:0; }
-.tools .model-select { flex:1 1 100px; min-width:50px; }
-.tools :deep(.sb-btn) { min-height:29px; }
-.date,.reset { flex:none; height:29px; min-width:25px; border-radius:6px; justify-content:center; gap:4px; padding:0 3px; }
-.date.active,.date:hover,.reset:hover { background:var(--acc-2); }
-.settings { flex:none; white-space:nowrap; color:var(--acc); background:var(--acc-2); border-radius:var(--r-sm); padding:0 8px; height:29px; font-weight:600; }
-.settings:hover { box-shadow:inset 0 0 0 1px var(--acc); }
-.tools .icon-btn { flex:none; }
-.agents :deep(.cal-cell) { font-size:10px; color:var(--txt); }
-.agents :deep(.cal-grid),.agents :deep(.cal-dow) { grid-template-columns:repeat(7,21px); }
-.agents :deep(.cal-cell) { width:21px; height:21px; }
-.agents :deep(.cal-top),.agents :deep(.cal-body) { grid-template-columns:74px 1fr 84px; gap:4px; }
-.overview { margin-top:5px; border:1px solid var(--line); background:var(--ink-1); border-radius:12px; padding:7px 11px 4px; }
-.overview-context { display:flex; justify-content:space-between; align-items:center; gap:7px; }
-.overview-label { min-width:0; max-width:62%; overflow:hidden; text-overflow:ellipsis; color:var(--txt-3); font-size:11px; font-weight:600; white-space:nowrap; }
-.range-label { color:var(--txt-3); font-size:var(--fs-fine); text-align:right; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.comparison { display:flex; align-items:center; justify-content:space-between; width:100%; gap:3px; font-size:10.5px; line-height:1.5; color:var(--txt-3); margin:0 0 5px; }
-.comparison b { font-weight:600; }
-.comparison-info { padding:4px 0 7px; color:var(--txt-2); line-height:1.6; }
-.comparison-info button { padding:3px 0; color:var(--acc); font-weight:600; }
-.range-editor { display:grid; align-items:center; grid-template-columns:minmax(0,1fr) auto minmax(0,1fr) auto; gap:4px; margin:2px 0; }
-.range-editor input { background:var(--ink-1); color:var(--txt); border:1px solid var(--line-2); border-radius:6px; width:100%; min-width:0; padding:4px; font-size:var(--fs-label); }
-.range-editor small { grid-column:1/-1; color:var(--err); }
-.range-editor button { padding:6px; border-radius:5px; color:var(--acc); background:var(--acc-2); }
-.range-editor button:disabled,.trend-mode button:disabled { opacity:.65; cursor:default; }
-.hero { display:grid; grid-template-columns:1.45fr .75fr .94fr 1fr; align-items:center; gap:8px; margin:4px 0 8px; }
-.total-usage { display:flex; align-items:baseline; gap:4px; min-width:0; flex-wrap:wrap; }
-strong,b { color:var(--txt); }
-.total-usage strong { font-size:clamp(24px,7.2vw,34px); font-weight:720; letter-spacing:-1.1px; line-height:1; }
-.split-bar { display:flex; height:5px; border-radius:4px; overflow:hidden; }
-.composition .parts { grid-template-columns:auto repeat(4,minmax(0,1fr)); padding:3px 0; gap:2px; }
-.trend-mode button { width:100%; min-width:0; border-radius:5px; padding:2px 3px; text-align:left; }
-.trend-mode button:hover,.trend-mode button[aria-pressed=true] { background:var(--acc-2); color:var(--acc); }
-.trend-mode button[aria-pressed=true] b { color:var(--acc); }
-.trend-mode button:first-child { font-size:10px; }
-.trend-mode > button:first-child { padding:2px 5px; }
-.trend-mode button b { white-space:nowrap; }
-.composition .parts b { padding-top:1px; font-size:13px; }
-.source-filter,.focus-source { display:flex; align-items:center; max-width:100%; gap:5px; border-radius:6px; background:var(--acc-2); color:var(--acc); padding:4px 7px; font-weight:600; }
+.tools {
+  position:sticky; top:-12px; z-index:8; background:var(--ink-0); margin:-12px 0 0;
+  padding:7px 0; font-size:var(--fs-body); gap:4px; min-height:var(--toolbar);
+}
+.tools > button,.periods > button,.search-toggle,.list-toggle {
+  display:inline-flex; align-items:center; justify-content:center; height:29px;
+  padding:0 7px; border-radius:7px; white-space:nowrap; flex:none; font-weight:550;
+}
+.tools > button:not(:disabled):hover,.search-toggle:hover,.search-toggle[aria-expanded=true],
+.tools > button[aria-expanded=true],.tools > .active,.list-toggle:hover { background:var(--acc-2); color:var(--acc); }
+.periods { background:var(--ink-3); border-radius:9px; gap:1px; padding:3px; min-width:0; }
+.periods > button { min-width:41px; height:24px; border-radius:6px; }
+.periods button[aria-pressed=true],.period-select.chosen :deep(.sb-btn) {
+  background:var(--ink-1); box-shadow:var(--sh-soft); color:var(--acc); font-weight:650;
+}
+.period-select { min-width:0; max-width:76px; }
+.period-select :deep(.sb-btn) {
+  padding:0 4px; border:none; gap:2px; height:24px; min-height:0; color:var(--txt-2); background:none; border-radius:6px;
+}
+.period-select.compact :deep(.sb-label) { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+.period-select :deep(.sb-menu) { min-width:124px; max-width:calc(100vw - 36px); }
+.period-select.compact :deep(.sb-btn) { justify-content:center; width:24px; }
+.tools .date { min-width:28px; padding:0; }
+.filters-toggle { margin-left:auto; gap:4px; }
+.tools .settings { background:var(--acc-2); color:var(--acc); font-weight:600; }
+.tools .icon-btn { width:27px; padding:0; }
+.filters { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.25fr) auto; align-items:end; gap:7px; padding:0 1px 10px; }
+.filter-field { color:var(--txt-3); min-width:0; }
+.filter-field > div { margin-top:4px; }
+.filters > button { padding:7px 3px; font-weight:600; }
+.trail { margin-bottom:7px; }
+.source-filter,.focus-source { max-width:100%; min-width:0; border-radius:6px; background:var(--acc-2); color:var(--acc); padding:5px 8px; font-weight:600; }
 .source-filter span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.count { border-left:1px solid var(--line); text-align:right; padding-left:7px; min-width:0; }
-.count b { display:block; font-size:18px; font-weight:650; line-height:1.15; white-space:nowrap; }
-.count span { display:block; color:var(--txt-3); margin-top:3px; font-size:10px; white-space:nowrap; }
-.count small { color:var(--txt-3); font-size:11px; font-weight:400; }
-.chart { border-top:1px solid var(--line); padding-top:6px; }
-.readout { min-height:17px; }
-.chart-title { display:flex; align-items:center; gap:4px; flex:1; min-width:0; }
-.chart-title b { font-size:11px; font-weight:650; white-space:nowrap; }
-.group-note { color:var(--txt-3); font-size:9px; white-space:nowrap; }
-.chart-hint { color:var(--txt-3); white-space:nowrap; font-size:10px; }
-.pin-label { display:flex; align-items:center; gap:4px; color:var(--acc); background:var(--acc-2); padding:2px 5px; border-radius:5px; white-space:nowrap; font-weight:600; }
-.chart-value { display:flex; align-items:baseline; gap:4px; min-width:0; color:var(--txt-3); white-space:nowrap; font-size:10px; }
-.chart-value span { min-width:0; overflow:hidden; text-overflow:ellipsis; }
-.chart-value b { font-size:12px; color:var(--txt); }
-.plot { display:grid; grid-template-columns:32px minmax(0,1fr); gap:7px; align-items:start; margin-top:2px; }
-.y-axis { height:var(--chart-h); display:flex; flex-direction:column; justify-content:space-between; align-items:flex-end; margin-top:0; color:var(--txt-3); font-size:9px; line-height:1; }
-.plot-inner { min-width:0; }
-.overview { --chart-h:clamp(52px,calc(23vh - 111px),105px); }
-.bars { display:flex; align-items:stretch; position:relative; height:var(--chart-h); border-bottom:1px solid var(--line-2); background:linear-gradient(to bottom,var(--chart-grid) 1px,transparent 1px),linear-gradient(to bottom,transparent calc(50% - .5px),var(--chart-grid) calc(50% - .5px),var(--chart-grid) calc(50% + .5px),transparent calc(50% + .5px)); }
-.bars button { display:flex; flex:1; justify-content:center; align-items:end; min-width:0; border-radius:3px 3px 0 0; padding:0; transition:opacity .12s; }
-.bars button.preview,.bars button[aria-pressed=true] { background:var(--acc-2); }
-.bars button:focus-visible { outline-offset:-1px; }
-.bars span { width:76%; max-width:30px; display:flex; flex-direction:column-reverse; border-radius:3px 3px 0 0; overflow:hidden; }
-.bars i { min-height:0; }
-.dim { opacity:.42; }
-.ticks { position:relative; height:15px; margin-top:3px; color:var(--txt-3); font-size:9px; line-height:1.3; }
-.ticks span { position:absolute; transform:translateX(-50%); white-space:nowrap; }
-.heading { margin:5px 0 3px; scroll-margin-top:43px; min-height:24px; }
-.rank-switch { display:flex; gap:2px; padding:2px; border-radius:7px; background:var(--ink-3); }
-.rank-switch button { padding:3px 6px; border-radius:5px; color:var(--txt-3); }
-.rank-switch button[aria-pressed=true] { background:var(--ink-1); color:var(--acc); box-shadow:0 1px 3px #00113316; }
-.rank-switch b { color:inherit; font-size:12px; white-space:nowrap; display:flex; align-items:center; gap:4px; }
-.list-count { font-size:10px; font-weight:550; }
-.heading-actions { display:flex; align-items:center; justify-content:flex-end; gap:6px; min-width:0; }
-.scope { white-space:nowrap; min-width:0; overflow:hidden; text-overflow:ellipsis; color:var(--txt-3); }
-.list-toggle { display:flex; flex:none; align-items:center; gap:3px; white-space:nowrap; padding:4px 6px; border-radius:5px; background:var(--acc-2); color:var(--acc); font-weight:600; }
-article { border-top:1px solid var(--line); }
-.agent-row { display:grid; grid-template-columns:32px minmax(0,1fr) minmax(66px,91px) 12px; align-items:center; gap:8px; width:100%; padding:3px 2px 3px 0; text-align:left; line-height:1.25; min-height:38px; border-radius:5px; }
-.model-rank { --agent:var(--acc); border-top:1px solid var(--line); border-radius:0; }
+.source-filter svg { flex:none; }
+.range-editor { display:grid; align-items:center; grid-template-columns:minmax(0,1fr) auto minmax(0,1fr) auto; gap:5px; margin:2px 0; }
+.range-editor input,.rank-search { background:var(--ink-1); color:var(--txt); border:1px solid var(--line-2); border-radius:7px; width:100%; min-width:0; padding:6px; font-size:11px; }
+.range-editor small { grid-column:1/-1; color:var(--err); }
+.range-editor button { padding:6px; border-radius:6px; color:var(--acc); background:var(--acc-2); }
+.agents :deep(.cal-cell) { font-size:10px; color:var(--txt); width:21px; height:21px; }
+.agents :deep(.cal-grid),.agents :deep(.cal-dow) { grid-template-columns:repeat(7,21px); }
+.agents :deep(.cal-top),.agents :deep(.cal-body) { grid-template-columns:74px 1fr 84px; gap:4px; }
+
+.overview {
+  min-width:0; padding:9px 12px 7px; border:1px solid var(--line); border-radius:13px;
+  background:linear-gradient(146deg,var(--surface),var(--ink-1) 42%);
+}
+strong,b { color:var(--txt); }
+.overview-context { min-height:16px; color:var(--txt-3); gap:8px; }
+.overview-label { flex:none; font-weight:650; color:var(--txt-2); font-size:var(--fs-body); }
+.range-label { margin-left:auto; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-size:var(--fs-label); }
+.reset { flex:none; font-size:11px; padding-left:7px; border-left:1px solid var(--line-2); }
+.hero { display:grid; grid-template-columns:minmax(0,1.65fr) minmax(0,.76fr) minmax(0,1fr) minmax(0,1.24fr); align-items:center; margin:6px 0 4px; }
+.total-usage strong { font-size:clamp(23px,7.65vw,36px); font-weight:720; letter-spacing:-1.15px; line-height:1.12; }
+.count { text-align:right; white-space:nowrap; min-width:0; border-radius:6px; }
+.count:hover:not(:disabled) b,.count:hover:not(:disabled) span { color:var(--acc); }
+.count:disabled { opacity:1; cursor:default; }
+.ratio-ring { display:inline-block; width:13px; height:13px; margin-right:5px; vertical-align:-.5px;
+  background:conic-gradient(var(--c-hit) var(--ratio),var(--line) 0); border-radius:50%;
+  -webkit-mask:radial-gradient(farthest-side,transparent 56%,#000 60%); mask:radial-gradient(farthest-side,transparent 56%,#000 60%); }
+.count b { display:block; font-size:17px; font-weight:650; line-height:1.12; }
+.count span { display:block; color:var(--txt-3); margin-top:3px; font-size:10.5px; }
+.comparison { padding:2px 5px; gap:3px; color:var(--acc); background:var(--acc-2); font-size:10.5px; line-height:1.25; border-radius:5px; white-space:nowrap; }
+.comparison:hover { box-shadow:inset 0 0 0 1px var(--acc); }
+.comparison b { font-weight:650; color:var(--acc); }
+
+.comparison-info { margin:3px 0 8px; padding:8px 10px; border-radius:8px; background:var(--ink-0); line-height:1.7; }
+.comparison-info p { margin:4px 0; color:var(--txt-3); }
+.comparison-info button { color:var(--acc); font-weight:600; }
+.composition { margin:6px 0; }
+.composition .parts { grid-template-columns:auto repeat(4,minmax(0,1fr)); padding:3px; gap:2px; background:var(--ink-0); border-radius:8px; }
+.trend-mode button { width:100%; min-width:0; border-radius:6px; padding:3px; }
+.trend-mode button:hover { background:var(--hover-strong); }
+.trend-mode button[aria-pressed=true] { background:var(--ink-1); box-shadow:var(--sh-soft); color:var(--acc); }
+.trend-mode button[aria-pressed=true] b,.trend-mode button[aria-pressed=true] span { color:var(--acc); }
+.trend-mode > button:first-child { font-weight:600; padding:2px 6px; }
+.composition .parts span { justify-content:center; font-size:10.5px; }
+.composition .parts b { padding-top:1px; font-size:13px; line-height:1.15; font-weight:620; white-space:nowrap; }
+.rankings { min-width:0; }
+.heading { margin:3px 0 0; scroll-margin-top:var(--toolbar); min-height:32px; gap:4px; border-bottom:1px solid var(--line); }
+.rank-switch { display:flex; gap:12px; flex:none; }
+.rank-switch button { position:relative; padding:8px 1px; color:var(--txt-3); }
+.rank-switch button[aria-pressed=true] { color:var(--txt); }
+.rank-switch button[aria-pressed=true]::after {
+  content:""; position:absolute; bottom:-1px; left:0; right:0; height:2px; border-radius:2px; background:var(--acc);
+}
+.rank-switch b { color:inherit; font-size:var(--fs-title); font-weight:600; white-space:nowrap; display:flex; align-items:center; gap:4px; }
+.list-count { font-size:10px; padding:1px 4px; border-radius:5px; color:var(--txt-3); background:var(--ink-3); }
+[aria-pressed=true] .list-count { background:var(--acc-2); color:var(--acc); }
+.heading-actions { justify-content:flex-end; gap:4px; min-width:0; }
+.scope { white-space:nowrap; min-width:0; overflow:hidden; text-overflow:ellipsis; color:var(--txt-3); font-size:10.5px; }
+.list-toggle,.search-toggle { height:25px; gap:3px; padding:0 5px; color:var(--acc); }
+.search-toggle { color:var(--txt-2); width:25px; }
+.rank-search { padding:2px 8px; margin:5px 0; gap:8px; }
+.rank-search:focus-within { border-color:var(--acc); }
+.rank-search input { min-width:0; flex:1; border:none; padding:6px 0; outline:none; color:var(--txt); background:none; }
+.rank-search span { color:var(--txt-3); }
+.rank-search button { padding:5px 2px; color:var(--acc); }
+article,.model-rank { border-bottom:1px solid var(--line); }
+.agent-row {
+  display:grid; grid-template-columns:30px minmax(0,1fr) minmax(86px,28%) 12px; align-items:center; gap:9px;
+  width:100%; text-align:left; min-height:39px; padding:3px 2px 3px 0; line-height:1.25; --mark-size:30px;
+}
+.model-rank { --agent:var(--acc); }
 .rank-number { text-align:center; color:var(--txt-3); font-size:12px; }
 .model-arrow { transform:rotate(-90deg); color:var(--txt-3); }
-.agent-row:hover,.open { background:color-mix(in srgb,var(--agent) 5%,transparent); color:var(--txt-2); }
+.agent-row:hover,.open { background:color-mix(in srgb,var(--agent) 7%,transparent); color:var(--txt-2); }
 .row-arrow { color:var(--txt-3); transition:transform .15s; }
 .open .row-arrow,.turned { transform:rotate(180deg); }
 .identity { min-width:0; }
 .identity div,.identity b { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.identity b { font-size:var(--fs-title); font-weight:650; }
+.identity b { font-size:13px; font-weight:610; }
 .identity div { color:var(--txt-3); font-size:10.5px; margin-top:2px; }
 .amount { text-align:right; min-width:0; }
 .amount b { font-size:14px; font-weight:650; display:block; white-space:nowrap; }
-.share-line { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:5px; color:var(--txt-3); font-size:10px; margin-top:1px; }
-.share-line > span:last-child { min-width:32px; text-align:right; white-space:nowrap; }
-.share-track { display:block; margin:0; height:4px; border-radius:3px; background:var(--line); overflow:hidden; }
+.share-line { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:6px; color:var(--txt-3); font-size:10.5px; margin-top:1px; }
+.share-line > span:last-child { min-width:34px; text-align:right; white-space:nowrap; }
+.share-track { display:block; height:4px; border-radius:3px; background:var(--line); overflow:hidden; }
 .share-track i { display:block; height:100%; background:var(--agent); border-radius:3px; }
 .stale { color:var(--warn); font-size:10px; font-style:normal; font-weight:500; }
-.detail { margin:2px 3px 7px 40px; padding:9px 8px 8px; background:var(--ink-1); border:1px solid var(--line); border-radius:8px; }
-.detail-title { gap:6px; font-size:10px; color:var(--txt-3); flex-wrap:wrap; }
+.detail { margin:0 9px 5px 40px; padding:4px 0 8px; }
+.detail-title { gap:6px; font-size:11px; color:var(--txt-2); flex-wrap:wrap; }
 .detail-title b { font-weight:650; }
 .parts { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:6px; padding:7px 0; line-height:1.35; }
 .parts span { display:flex; align-items:center; gap:3px; color:var(--txt-3); white-space:nowrap; font-size:10px; }
@@ -628,6 +729,8 @@ select { appearance:auto; max-width:58%; min-width:90px; padding:4px; border-rad
 .more-agents { display:flex; align-items:center; justify-content:center; gap:5px; width:100%; padding:4px 5px; border-top:1px solid var(--line); color:var(--acc); font-weight:600; }
 .more-agents:hover { background:var(--acc-2); }
 .scan-state { display:flex; flex-wrap:wrap; gap:4px 8px; justify-content:space-between; color:var(--txt-2); padding-top:7px; font-size:var(--fs-fine); }
+.scan-state.warm { position:sticky; z-index:7; top:calc(var(--toolbar) - 12px); height:0; padding:0; pointer-events:none; }
+.scan-state.warm span { position:absolute; clip-path:inset(50%); }
 .scan-track { width:100%; height:3px; border-radius:3px; overflow:hidden; background:var(--line); }
 .scan-track i { display:block; height:100%; min-width:3px; background:var(--acc); border-radius:3px; transition:width .15s ease; }
 .data-notes { margin:4px 0; }
@@ -637,46 +740,61 @@ select { appearance:auto; max-width:58%; min-width:90px; padding:4px; border-rad
 .empty,.waiting { padding:17px 0; text-align:center; }
 .waiting i { display:block; height:42px; margin:10px 0; border-radius:7px; background:var(--line); animation:pulse 1s ease-in-out infinite alternate; }
 @keyframes pulse { to { opacity:.32; } }
-@media (max-width:400px) {
-  .tools .period-select { flex-basis:66px; }
-  .tools :deep(.sb-sm .sb-btn) { padding:3px 5px; gap:2px; }
-  .date span { display:none; }
-  .settings { padding:0 5px; }
-  .overview { padding:8px 9px 5px; }
-  .hero { gap:5px; }
-  .total-usage strong { font-size:27px; }
-  .count { padding-left:5px; }
+
+.start-empty { display:grid; justify-items:center; gap:9px; padding:14vh 0; }
+.start-empty b { font-size:var(--fs-title); }
+.start-empty button { padding:6px 12px; background:var(--acc-2); border-radius:7px; }
+@media (min-width:670px) {
+  .tools { gap:8px; padding:10px 0 12px; }
+  .periods > button { min-width:59px; }
+  .report { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:13px 20px; align-items:start; margin-bottom:10px; }
+  .overview { grid-column:1/-1; display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.06fr); grid-template-rows:auto auto;
+    padding:16px; column-gap:20px; align-items:center; }
+  .overview .chart,.overview > .empty,.overview > .warning { grid-column:2; grid-row:1/3; }
+  .hero { margin:14px 0 8px; }
+  .composition { margin:8px 0 0; }
+  .overview .parts button { padding-block:7px; }
   .count b { font-size:16px; }
-  .agent-row { grid-template-columns:30px minmax(0,1fr) minmax(58px,78px) 12px; gap:6px; }
-  .agent-row :deep(.mark) { --mark-size:30px; }
-  .detail { margin-left:29px; }
+  .rankings:only-child { grid-column:1/-1; }
+  .heading { margin-top:0; }
+  .agent-row { min-height:51px; }
+  .detail { margin-left:8px; }
+  .total-usage strong { font-size:clamp(25px,4vw,34px); }
+  .tools .settings { padding-inline:11px; }
 }
-@media (max-height:690px) {
-  .overview { --chart-h:clamp(48px,calc(17vh - 52px),64px); padding-top:8px; padding-bottom:5px; }
-  .hero { margin:3px 0 7px; }
-  .chart { padding-top:5px; }
-  .heading { margin:7px 0 3px; }
-  .agent-row { min-height:37px; padding-top:4px; padding-bottom:4px; }
-  .usage-foot { padding:4px 0; }
+@media (max-width:410px), (min-width:670px) and (max-width:800px) {
+  .range-label.long .year { display:none; }
+  .ratio-ring { display:none; }
 }
-@media (max-width:335px) {
+@media (max-width:410px) {
+  .tools .settings span { display:none; }
   .tools { gap:3px; }
-  .tools .period-select { flex-basis:62px; }
-  .tools .period-select :deep(.sb-btn) { font-size:10px; }
-  .settings { font-size:9px; padding:0 4px; }
-  .total-usage strong { font-size:22px; }
-  .rank-switch button { padding:3px 4px; }
-  .count { padding-left:3px; }
-  .composition .parts b { font-size:11px; }
-  .comparison { font-size:10px; }
-  .trend-mode button { padding:2px 1px; }
-  .range-editor input { font-size:10px; padding:4px 1px; }
+  .periods > button { min-width:34px; padding-inline:5px; }
+  .filters-toggle span { display:none; }
+  .overview { padding-inline:9px; }
+  .composition .parts b { font-size:12px; }
+  .trend-mode button { padding-inline:1px; }
   .count b { font-size:15px; }
-  .count small { font-size:10px; }
-  .chart-hint { font-size:9px; }
-  .agent-row { grid-template-columns:27px minmax(0,1fr) minmax(56px,68px) 10px; gap:5px; }
-  .agent-row :deep(.mark) { --mark-size:27px; }
-  .detail { margin-left:0; }
+  .count span,.composition .parts span { font-size:10px; }
+  .detail { margin-left:8px; }
+  .agent-row { grid-template-columns:28px minmax(0,1fr) 81px 10px; gap:6px; --mark-size:28px; }
+  .period-select.chosen { max-width:60px; }
+  .list-toggle { padding-inline:2px; }
+  .range-editor input { font-size:10px; padding-inline:2px; }
+}
+@media (max-width:350px) {
+  .tools > button { padding-inline:4px; }
+  .periods > button { min-width:30px; padding-inline:4px; font-size:11px; }
+  .period-select.chosen { max-width:53px; }
+  .rank-switch { gap:7px; }
+  .heading-actions { gap:1px; }
+  .composition .parts b,.parts b { font-size:11px; }
+  .total-usage strong { font-size:22px; }
+  .count span { font-size:9.5px; }
+  .range-label { font-size:10px; }
+  .comparison span { display:none; }
+  .identity b { font-size:12px; }
+  .agent-row { grid-template-columns:26px minmax(0,1fr) 73px 10px; gap:5px; }
 }
 @media (prefers-reduced-motion:reduce) { .agents * { animation:none !important; transition:none !important; } }
 </style>

@@ -121,6 +121,30 @@ pub struct AccountDefaults {
     pub pricing_raw: Option<Value>,
 }
 
+/// 聚合勾选先在完整名单里解析为稳定 id，再筛选账号与服务。旧配置可用显示名，
+/// 但某个账号的显示名与另一账号 id 相同时，不能因为一次勾选同时访问两个账号。
+/// 空名单表示全部参与，有勾选却无法解析时返回空集。
+pub fn entry_member_ids<'a>(
+    accounts: impl IntoIterator<Item = (&'a str, &'a str)>,
+    selected: &[String],
+) -> std::collections::HashSet<String> {
+    let accounts: Vec<_> = accounts.into_iter().collect();
+    if selected.is_empty() {
+        return accounts.into_iter().map(|(id, _)| id.to_owned()).collect();
+    }
+    selected
+        .iter()
+        .filter_map(|key| {
+            let key = key.trim();
+            accounts
+                .iter()
+                .find(|(id, _)| *id == key)
+                .or_else(|| accounts.iter().find(|(_, name)| *name == key))
+                .map(|(id, _)| (*id).to_owned())
+        })
+        .collect()
+}
+
 /// 账号：凭证 + 端点。
 #[derive(Debug, Clone)]
 pub struct Account {

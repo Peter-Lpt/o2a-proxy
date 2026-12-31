@@ -140,6 +140,63 @@ try {
   assert.equal(firstScreen.fullVisibleRows, 6);
   assert(firstScreen.moreVisible, JSON.stringify(firstScreen));
   await screenshot("agents-430-light");
+
+  const searchText = (selector, text) => evaluate(`(() => {
+    const el = ${select(selector)};
+    el.value = ${JSON.stringify(text)};
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  const pressEscape = selector => evaluate(`!${select(selector)}.dispatchEvent(
+    new KeyboardEvent("keydown", {key:"Escape", bubbles:true, cancelable:true}))`);
+  await click(select(".agents .search-toggle"));
+  await until('document.activeElement === document.querySelector(".rank-search input")');
+  await searchText(".rank-search input", "cOdEx");
+  await until('document.querySelectorAll(".agents article").length === 1');
+  assert.equal(await totalText(), total);
+  await searchText(".rank-search input", "no-such-name");
+  await until(select(".rankings .empty"));
+  assert(await pressEscape(".rank-search input"));
+  await until('document.querySelectorAll(".agents article").length === 6');
+  await click(select(".agents .sessions"));
+  await until(select(".usage-details[open] .stat"));
+  await click(select('.usage-details button[aria-label="显示更多会话"]'));
+  await until('document.querySelectorAll(".usage-details ol li").length > 4');
+  await click(select(".usage-details summary"));
+  await until("!" + select(".usage-details[open]"));
+  await evaluate('document.querySelector("main").scrollTop = 0');
+  await click(select(".agents .periods > button:nth-child(2)"));
+  await until('document.querySelectorAll(".agents .bars button").length === 7');
+  await click(select(".agents .filters-toggle"));
+  await click(select(".agents .agent-select .sb-btn"));
+  await click(select('.agents .agent-select .sb-opt[title="Codex"]'));
+  await until(select(".agents .agent-select .sb-label") + '.textContent.trim() === "Codex"');
+  await click(select(".agents .model-select .sb-btn"));
+  await click(select('.agents .model-select .sb-opt[title="gpt-5"]'));
+  await screenshot("agents-filters-430-light");
+  await click(select(".agents .filters > button"));
+  await until('document.querySelectorAll(".agents .trail button").length === 2');
+  assert.equal(await rows(), 1);
+  await click(select(".agents .reset"));
+  assert.equal(await totalText(), total);
+  await click(select(".agents .settings"));
+  await until(select(".preferences .source-search input"));
+  await searchText(".source-search input", "codex");
+  assert.equal(await evaluate('document.querySelectorAll(".preferences article").length'), 1);
+  assert(await pressEscape(".source-search input"));
+  await until(select(".preferences .missing-toggle"));
+  await click(select(".preferences .missing-toggle"));
+  assert.equal(await evaluate('document.querySelectorAll(".preferences article").length'), 46);
+  await click(select(".preferences .preference-tabs button:last-child"));
+  const enableQuery = '.preferences input[aria-label="启用 Codex 额度查询"]';
+  await click(select(enableQuery));
+  assert.equal(await evaluate('document.querySelectorAll(".preferences .limit").length'), 0);
+  await click(select(".preferences .query"));
+  await until(select(".preferences .limit"));
+  await screenshot("agents-quota-430-light");
+  await click(select(enableQuery));
+  await click(select(".preferences .done"));
+  await until(select(".agents .hero strong"));
+  assert.equal(await totalText(), total);
   // Switching trend metrics keeps the selected period and all-token headline.
   const barsTotal = () => evaluate(`[...document.querySelectorAll(".agents .bars button")]
     .reduce((sum,b) => sum + Number(b.getAttribute("aria-label").split(" ").at(-2)), 0)`);
@@ -194,7 +251,15 @@ try {
   await call("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: downloads });
   await click(select(".export-csv"));
   const csvPath = path.join(downloads, "agent-usage.csv");
-  for (let i = 0; i < 100 && !fs.existsSync(csvPath); i++) await sleep(50);
+  // Chrome can create an empty destination before committing the download.
+  async function waitForDownload(file) {
+    for (let i = 0; i < 100; i++) {
+      if (fs.statSync(file, { throwIfNoEntry: false })?.size) return;
+      await sleep(50);
+    }
+    throw new Error("Download did not finish: " + path.basename(file));
+  }
+  await waitForDownload(csvPath);
   const csv = fs.readFileSync(csvPath, "utf8").trim().split(/\r?\n/);
   assert.equal(csv.length, 2, "One day, one source, one model");
   assert.match(csv[1], /"Codex","codex","gpt-5"/);
@@ -210,6 +275,13 @@ try {
   await evaluate(`(${usedBar}).dispatchEvent(new MouseEvent("mouseenter"))`);
   await until(select(".agents .chart-value") + '.textContent.includes(":")');
   assert.equal(await rowSignature(), signature);
+  assert.match(await evaluate(select(".agents .chart-tip") + ".innerText"), /Codex/);
+  assert(await evaluate(`(() => {
+    const tip = document.querySelector(".agents .chart-tip").getBoundingClientRect();
+    return tip.top >= document.querySelector(".agents .tools").getBoundingClientRect().bottom
+      && tip.bottom <= document.querySelector("main").getBoundingClientRect().bottom;
+  })()`), "chart tooltip must fit below the sticky toolbar");
+  await screenshot("agents-hover-430-light");
   await click(usedBar);
   await until(select(".agents .pin-label") + " && " + select(".agents .scope") + '.textContent.includes(":")');
   assert.notEqual(await rowSignature(), signature);
@@ -348,6 +420,126 @@ try {
     await call("Page.navigate", { url: url + "/" + search });
     await until("location.search === " + JSON.stringify(search) + ' && document.querySelector("nav.tabs")');
   }
+  // The page buttons must stay under the pointer even when the service selector
+  // changes height. A short viewport makes both scroll restoration checks real.
+  await resize(430, 500);
+  await configFixture("navigation");
+  await until('document.querySelector("#headSub .sub-rest")?.textContent.includes("11011")');
+  const tabPositions = () => evaluate(`[...document.querySelectorAll("nav.tabs .tab")].map(el => {
+    const r = el.getBoundingClientRect();
+    return [r.x + r.width / 2, r.y + r.height / 2];
+  })`);
+  let positions = await tabPositions();
+  assert.equal(positions.length, 4);
+  const checkNavigation = async name => {
+    await until(select("nav.tabs .tab.active") + '?.textContent.trim() === ' + JSON.stringify(name));
+    const current = await tabPositions();
+    assert.equal(current.length, positions.length);
+    current.forEach(([x, y], i) => assert(
+      Math.abs(x - positions[i][0]) <= 1 && Math.abs(y - positions[i][1]) <= 1,
+      name + " moved navigation: " + JSON.stringify({ positions, current }),
+    ));
+  };
+  const mainTop = () => evaluate('document.querySelector("main").getBoundingClientRect().top');
+  const mainScroll = 'document.querySelector("main").scrollTop';
+  const scrollTo = async offset => {
+    await evaluate(mainScroll + " = " + offset);
+    const actual = await evaluate(mainScroll);
+    assert(actual > 30, "The fixture must have scrollable content");
+    return actual;
+  };
+  await checkNavigation("统计");
+  await click(select(".svc-entry-tab"));
+  await tab("配置");
+  await checkNavigation("配置");
+  await until(select(".panel.active .acct-row"));
+  await screenshot("navigation-entry-430");
+  await evaluate('document.querySelector("nav .tab.active").dispatchEvent(new KeyboardEvent("keydown", {key:"ArrowRight",bubbles:true,cancelable:true}))');
+  await checkNavigation("账号");
+  await tab("配置");
+  const configScroll = await scrollTo(240);
+  await tab("Agent");
+  await checkNavigation("Agent");
+  await until(select(".agents article .agent-row") + " && !" + select(".agents .scan-state"));
+  const agentTop = await mainTop();
+  await screenshot("navigation-agents-430");
+  await click(select(".agents article .agent-row"));
+  await until(select(".agents article.open .detail"));
+  const openName = select(".agents article.open .identity b") + ".textContent";
+  const opened = await evaluate(openName);
+  const agentScroll = await scrollTo(115);
+  await tab("配置");
+  await checkNavigation("配置");
+  assert(await evaluate("!!" + select(".svc-entry-tab.active")));
+  assert(Math.abs(await evaluate(mainScroll) - configScroll) <= 2, "Entry scroll position lost");
+  await tab("账号");
+  await checkNavigation("账号");
+  await tab("Agent");
+  await checkNavigation("Agent");
+  assert.equal(await evaluate(openName), opened);
+  assert(Math.abs(await evaluate(mainScroll) - agentScroll) <= 2, "Agent scroll position lost");
+  await tab("统计");
+  await click(select(".svc-toggle"));
+  await until(select(".slv-row") + "?.offsetHeight > 0");
+  await checkNavigation("统计");
+  await tab("Agent");
+  await checkNavigation("Agent");
+  assert(await evaluate('!document.querySelector(".slv-row")?.getClientRects().length'));
+  assert(Math.abs(await mainTop() - agentTop) <= 1, "Hidden service list occupied Agent space");
+  await tab("统计");
+  await checkNavigation("统计");
+  await until(select(".slv-row") + "?.offsetHeight > 0");
+  assert(await evaluate(`(() => {
+    const input = document.querySelector(".slv-search-input");
+    input.focus();
+    return document.activeElement === input;
+  })()`), "The service list should remain open and usable");
+  await click(select(".svc-toggle"));
+  await resize(430, 740);
+
+  await configFixture("entry");
+  await until('document.querySelector("#headSub .sub-rest")?.textContent.includes("11011")');
+  positions = await tabPositions(); // The taller fixture uses standard header spacing.
+  const probes = () => evaluate('performance.getEntriesByType("mark").map(m => m.name).filter(n => n.startsWith("entry:"))');
+  const entryForm = ".panel.active .settings";
+  const member = name => select('.acct-row input[aria-label="' + name + '参与聚合"]');
+  await click(select(".svc-entry-tab"));
+  await tab("配置");
+  await until(member("oc-go") + "?.checked");
+  assert.equal(await evaluate(member("oc-go") + ".disabled"), true);
+  assert.equal(await evaluate("!!" + button(".section-nav", "重名")), false);
+  await tab("统计");
+  await tab("配置");
+  assert.deepEqual(await probes(), [], "opening the panel and switching tabs must not probe accounts");
+  await choose(entryForm, "刷新路由");
+  await until(button(entryForm, "刷新路由") + "?.disabled === false");
+  assert.deepEqual(await probes(), ["entry:routes"]);
+  await click(member("ds"));
+  await until(button(".section-nav", "重名"));
+  await tab("Agent");
+  await checkNavigation("Agent");
+  await tab("配置");
+  await checkNavigation("配置");
+  assert.equal(await evaluate(member("ds") + ".checked"), true);
+  assert(await evaluate("!!" + select(".tab-dirty")));
+  assert.deepEqual(await probes(), ["entry:routes"], "visiting Agent does not save, reload or probe the draft");
+  await choose(entryForm, "拉取候选");
+  await until(select(".dup-list .dup-row"));
+  assert.deepEqual(await probes(), ["entry:routes", "entry:models:acc-3", "entry:models:acc-4"]);
+  await click(member("oc-go"));
+  await until("!" + button(".section-nav", "重名"));
+  assert.equal(await evaluate(button(entryForm, "刷新路由") + ".disabled"), true);
+  assert.equal(await evaluate(member("ds") + ".disabled"), true);
+  await choose(entryForm, "拉取候选");
+  await until(button(entryForm, "拉取候选") + "?.disabled === false");
+  assert.deepEqual(await probes(), ["entry:routes", "entry:models:acc-3", "entry:models:acc-4", "entry:models:acc-3"]);
+  await choose(".section-nav", "账号");
+  await resize(360, 760);
+  await sleep(400);
+  assert(await evaluate('document.querySelector("main").scrollWidth <= document.querySelector("main").clientWidth + 1'));
+  await screenshot("entry-selected-360");
+  await resize(430, 740);
+
   await configFixture("invalid");
   await until(select(".load-error") + '?.textContent.includes("已阻止写入")');
   assert.equal(await evaluate("!!" + select(".guide")), false);
@@ -409,7 +601,7 @@ try {
   await screenshot("diagnostics-430-light");
   await click(select(".export-diagnostics"));
   const report = path.join(downloads, "o2a-diagnostics.txt");
-  for (let i = 0; i < 100 && !fs.existsSync(report); i++) await sleep(50);
+  await waitForDownload(report);
   assert.equal(fs.readFileSync(report, "utf8"), preview);
 
   // Exercise the actual three-state theme switch and live OS changes.
@@ -432,7 +624,7 @@ try {
     firstScreen, narrow, smallest, wide, systemThemeVerified: true, total, hoverStable: true, pinVerified: true,
     breakdownVerified: true, modelRankingVerified: true, sourceFilterVerified: true, billionScaleVerified: true,
     modelFilterVerified: true, expansionVerified: true, refreshRetainsSnapshot: true, calendarAndSourcesVerified: true,
-    collectionControlsVerified: true, configRecoveryVerified: true, secretMaskingVerified: true,
+    quickFiltersVerified: true, searchVerified: true, navigationVerified: true, entrySelectionVerified: true, collectionControlsVerified: true, configRecoveryVerified: true, secretMaskingVerified: true,
     metricChartVerified: true, rangeComparisonVerified: true, csvDownloadVerified: true,
     restartVerified: true, firstRunVerified: true, diagnosticDownloadVerified: true };
   fs.writeFileSync(path.join(output, "visual-validation.json"), JSON.stringify(result, null, 2));

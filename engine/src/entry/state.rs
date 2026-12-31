@@ -134,7 +134,6 @@ impl EntryState {
         upstream: HashMap<String, Vec<String>>,
         cfg: &EntrySettings,
     ) -> Self {
-        let providers = &cfg.providers;
         let token_override = &cfg.auth_token;
         if cfg.override_model && cfg.model.is_empty() {
             tracing::warn!(
@@ -271,6 +270,12 @@ impl EntryState {
         // 真正的发布服务（别名链 models_map 随之生效），而不是退化到它的第一个非钉选服务。
         // 值匹配优先级：账号 id → 账号显示名 → 服务 id/显示名（折算所属账号）。
         let mut narrowed: HashMap<String, AcctName> = HashMap::new();
+        // 单账号没有跨账号重名。保留配置中的指定，恢复多账号时再应用。
+        let providers = if accounts.len() > 1 {
+            cfg.providers.as_slice()
+        } else {
+            &[]
+        };
         for (model, prov) in providers {
             let Some(slots) = acct_bare.get(model) else {
                 tracing::warn!(
@@ -278,18 +283,15 @@ impl EntryState {
                 );
                 continue;
             };
-            let owner = slots
-                .iter()
-                .copied()
-                .find(|&s| accounts[s.acct].key == *prov || accounts[s.acct].display == *prov)
+            let owner = Self::account_index(&accounts, prov)
                 .or_else(|| {
                     // 兼容旧的服务值：服务 id/显示名 → 折算所属账号，再在该账号的槽里定位
                     service_names
                         .get(prov)
                         .and_then(|idxs| idxs.first())
                         .map(|&i| svc_acct[i])
-                        .and_then(|a| slots.iter().copied().find(|s| s.acct == a))
-                });
+                })
+                .and_then(|a| slots.iter().copied().find(|s| s.acct == a));
             match owner {
                 Some(o) if slots.len() > 1 => {
                     narrowed.insert(model.clone(), o);
@@ -369,13 +371,14 @@ impl EntryState {
     }
 
     /// 账号前缀 → 账号下标（账号 id 或显示名均可；空串不匹配）。
-    fn account_index(&self, label: &str) -> Option<usize> {
+    fn account_index(accounts: &[AccountUnit], label: &str) -> Option<usize> {
         if label.is_empty() {
             return None;
         }
-        self.accounts
+        accounts
             .iter()
-            .position(|a| a.key == label || a.display == label)
+            .position(|a| a.key == label)
+            .or_else(|| accounts.iter().position(|a| a.display == label))
     }
 
     /// 服务是否钉选式（忽略客户端模型名）。
@@ -417,7 +420,7 @@ impl EntryState {
                 }
                 // 前缀优先按**账号**认：`账号名/模型名` 是 entry.models 的主用法，而同一个
                 // 字符串也可能正好是别账号的服务名 —— 按账号归一才不会把目标算到别账号头上。
-                if let Some(a) = self.account_index(prefix) {
+                if let Some(a) = Self::account_index(&self.accounts, prefix) {
                     wl.targets.insert((a, rest.to_string()));
                     continue;
                 }
@@ -645,6 +648,9 @@ impl EntryState {
 
     /// 歧义裸名清单（跨账号重名且未经 providers 收窄）：(模型名, 提供账号显示名列表)。
     pub fn ambiguous_names(&self) -> Vec<(String, Vec<String>)> {
+        if self.accounts.len() < 2 {
+            return Vec::new();
+        }
         let mut out: Vec<(String, Vec<String>)> = self
             .acct_bare
             .keys()
@@ -675,7 +681,7 @@ impl EntryState {
     /// 失败账号自己就是这个唯一裸名的提供方时不提示：它的发布名本来就在表里，
     /// 不存在「名单少了一个提供方」的静默变化。
     pub fn warn_degraded_bare_routes(&self) {
-        if self.upstream_failed.is_empty() {
+        if self.accounts.len() < 2 || self.upstream_failed.is_empty() {
             return;
         }
         let mut names: Vec<&String> = self

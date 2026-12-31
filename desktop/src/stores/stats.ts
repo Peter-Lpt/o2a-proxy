@@ -5,7 +5,7 @@
  */
 import { computed, reactive, ref } from "vue";
 import { api } from "../api";
-import { ALL, cfg, selected } from "./config";
+import { ALL, cfg, page, selected } from "./config";
 import { activeSvc, entryParticipantAccounts, entryRunning, entryServiceId, runningMap } from "./services";
 import { isNonTokenPricing, statsQuotaAccountIds } from "./quotaScope";
 import { errText } from "./ui";
@@ -133,7 +133,8 @@ export async function loadStats() {
       statsLoading.value = false;
     }
   }
-  if (quotaVisible.value) loadQuota();
+  // 面板隐藏的统计标签不主动查询额度，尤其不能在编辑参与账号时探测临时勾选项。
+  if (page.value === "stats" && quotaVisible.value) loadQuota();
   return !statsError.value;
 }
 
