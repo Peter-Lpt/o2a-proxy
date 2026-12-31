@@ -14,6 +14,9 @@ use o2a_convert::sse_event;
 /// 客户端 SSE 通道（接收端被 drop = 客户端断连，send 失败 → 泵退出）。
 pub(crate) type SseTx = mpsc::Sender<Result<Bytes, std::io::Error>>;
 
+// Bound backpressure when a client leaves the socket open without reading.
+const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// 泵结束语义。
 pub(crate) enum PumpOutcome {
     /// 正常收尾（[DONE]/EOF/总超时）
@@ -26,7 +29,9 @@ pub(crate) enum PumpOutcome {
 
 /// 发送一个 SSE 事件帧；false = 客户端断连。
 pub(crate) async fn sse_send(tx: &SseTx, ev: &Value) -> bool {
-    tx.send(Ok(Bytes::from(sse_event(ev)))).await.is_ok()
+    tx.send_timeout(Ok(Bytes::from(sse_event(ev))), SEND_TIMEOUT)
+        .await
+        .is_ok()
 }
 
 /// 流内错误事件（Anthropic 形状：`event: error` + `type=error`）。
@@ -50,14 +55,18 @@ pub(crate) async fn send_openai_stream_error(tx: &SseTx, msg: &str) -> bool {
         "data: {}\n\n",
         serde_json::json!({"type": "error", "error": {"message": msg, "type": "api_error"}})
     );
-    tx.send(Ok(Bytes::from(frame))).await.is_ok()
+    tx.send_timeout(Ok(Bytes::from(frame)), SEND_TIMEOUT)
+        .await
+        .is_ok()
 }
 
 /// 原样转发一行（补回换行符）。
 pub(crate) async fn raw_line(tx: &SseTx, line: &[u8]) -> bool {
     let mut out = line.to_vec();
     out.push(b'\n');
-    tx.send(Ok(Bytes::from(out))).await.is_ok()
+    tx.send_timeout(Ok(Bytes::from(out)), SEND_TIMEOUT)
+        .await
+        .is_ok()
 }
 
 /// 从行缓冲切出一个完整行（去除行尾 \n / \r\n）。无完整行返回 None，

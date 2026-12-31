@@ -1,5 +1,8 @@
 <template>
   <div class="acc-view">
+    <div v-if="saveErrors.length" class="band err" role="alert">
+      <div class="body"><b>请修正后再保存</b><div class="u"><div v-for="error in saveErrors" :key="error">{{ error }}</div></div></div>
+    </div>
     <div class="account-tools">
       <label class="lookup">
         <Icon name="search" :size="14" />
@@ -41,17 +44,12 @@
             <input v-model="acc.name" type="text" spellcheck="false" placeholder="如：阿里云 DashScope" />
           </label>
           <label>API Key
-            <div class="field-row">
-              <input v-model="acc.api_key" :type="showKey ? 'text' : 'password'" autocomplete="off" spellcheck="false" placeholder="sk-…" @input="debounceTestAccount" />
-              <button type="button" class="icon-btn" @click="showKey = !showKey" :title="showKey ? '隐藏 API Key' : '显示 API Key'">
-                <Icon :name="showKey ? 'eye-off' : 'eye'" :size="13" />
-              </button>
-            </div>
+            <SecretField v-model="acc.api_key" placeholder="sk-…" @input="resetTest" />
           </label>
           <div class="ep-grid">
             <label class="ep-field">
               <span class="ep-tag oa">OpenAI</span>
-              <input v-model="acc.openai_url" type="text" spellcheck="false" autocomplete="off" placeholder="https://…/v1 或 chat/completions 完整地址" @input="debounceTestAccount" />
+              <input v-model="acc.openai_url" type="text" spellcheck="false" autocomplete="off" placeholder="https://…/v1 或 chat/completions 完整地址" @input="resetTest" />
             </label>
             <label class="ep-field">
               <span class="ep-tag an">Anthropic</span>
@@ -74,7 +72,10 @@
             <span class="ep-tag" style="background: var(--acc-2); color: var(--acc)">ASR</span>
             <input v-model="acc.transcription_url" type="text" spellcheck="false" autocomplete="off" placeholder="语音识别端点（可选）：/v1/audio/transcriptions 或 DashScope multimodal-generation 完整 URL；留空由 openai_url 推导" />
           </label>
-          <div class="model-hint" :class="{ err: accHint.err }">{{ accHint.text }}</div>
+          <div class="field-row">
+            <button class="btn btn-sm" type="button" @click="testAccount">测试连接</button>
+            <span class="model-hint" :class="{ err: accHint.err }">{{ accHint.text || '使用当前密钥查询 OpenAI 端点的模型列表' }}</span>
+          </div>
           <div class="grid2">
             <label>max_tokens <span class="fc-sub">留空 = 未声明</span>
               <input v-model="acc.max_tokens" type="number" min="1" step="1" placeholder="输出上限" />
@@ -124,27 +125,27 @@
         <div class="acc-endpoints">
           <div>
             <span class="ep-lbl"><span class="ep-dot" :class="acc.openai_url ? 'oa' : 'off'"></span>OpenAI</span>
-            <span class="ep-val" :class="{ empty: !acc.openai_url }" :title="acc.openai_url || '未配置'">{{ acc.openai_url || "未配置" }}</span>
+            <span class="ep-val" :class="{ empty: !acc.openai_url }" :title="maskedEndpoint(acc.openai_url) || '未配置'">{{ maskedEndpoint(acc.openai_url) || "未配置" }}</span>
           </div>
           <div>
             <span class="ep-lbl"><span class="ep-dot" :class="acc.anthropic_url ? 'an' : 'off'"></span>Anthropic</span>
-            <span class="ep-val" :class="{ empty: !acc.anthropic_url }" :title="acc.anthropic_url || '未配置'">{{ acc.anthropic_url || "未配置" }}</span>
+            <span class="ep-val" :class="{ empty: !acc.anthropic_url }" :title="maskedEndpoint(acc.anthropic_url) || '未配置'">{{ maskedEndpoint(acc.anthropic_url) || "未配置" }}</span>
           </div>
           <div>
             <span class="ep-lbl"><span class="ep-dot" :class="acc.image_url ? 'oa' : 'off'"></span>Images</span>
-            <span class="ep-val" :class="{ empty: !acc.image_url }" :title="acc.image_url || '未配置（可由 openai_url 推导）'">{{ acc.image_url || "未配置（可推导）" }}</span>
+            <span class="ep-val" :class="{ empty: !acc.image_url }" :title="maskedEndpoint(acc.image_url) || '未配置（可由 openai_url 推导）'">{{ maskedEndpoint(acc.image_url) || "未配置（可推导）" }}</span>
           </div>
           <div>
             <span class="ep-lbl"><span class="ep-dot" :class="acc.video_url ? 'oa' : 'off'"></span>Videos</span>
-            <span class="ep-val" :class="{ empty: !acc.video_url }" :title="acc.video_url || '未配置（可由 openai_url 推导）'">{{ acc.video_url || "未配置（可推导）" }}</span>
+            <span class="ep-val" :class="{ empty: !acc.video_url }" :title="maskedEndpoint(acc.video_url) || '未配置（可由 openai_url 推导）'">{{ maskedEndpoint(acc.video_url) || "未配置（可推导）" }}</span>
           </div>
           <div>
             <span class="ep-lbl"><span class="ep-dot" :class="acc.speech_url ? 'oa' : 'off'"></span>TTS</span>
-            <span class="ep-val" :class="{ empty: !acc.speech_url }" :title="acc.speech_url || '未配置（可由 openai_url 推导）'">{{ acc.speech_url || "未配置（可推导）" }}</span>
+            <span class="ep-val" :class="{ empty: !acc.speech_url }" :title="maskedEndpoint(acc.speech_url) || '未配置（可由 openai_url 推导）'">{{ maskedEndpoint(acc.speech_url) || "未配置（可推导）" }}</span>
           </div>
           <div>
             <span class="ep-lbl"><span class="ep-dot" :class="acc.transcription_url ? 'oa' : 'off'"></span>ASR</span>
-            <span class="ep-val" :class="{ empty: !acc.transcription_url }" :title="acc.transcription_url || '未配置（可由 openai_url 推导）'">{{ acc.transcription_url || "未配置（可推导）" }}</span>
+            <span class="ep-val" :class="{ empty: !acc.transcription_url }" :title="maskedEndpoint(acc.transcription_url) || '未配置（可由 openai_url 推导）'">{{ maskedEndpoint(acc.transcription_url) || "未配置（可推导）" }}</span>
           </div>
         </div>
         <div v-if="accDefaultsText(acc)" class="acc-defaults">已声明：{{ accDefaultsText(acc) }}</div>
@@ -166,10 +167,12 @@
 </template>
 
 <script setup lang="ts">
+import SecretField from "../components/SecretField.vue";
 //  账号页视图：从 PanelApp 零行为变更迁出。
 // 共享状态（cfg / toast / confirm）来自 stores；账号统计（accStats）由父组件
 // 心跳轮询后经 props 下发，本组件只读展示。
 import { computed, nextTick, ref, watch } from "vue";
+import { isEndpointValid, maskedEndpoint } from "../stores/diagnostics";
 import { api, fmtCost, fmtNum } from "../api";
 import { cfg, dirty } from "../stores/config";
 import { accKindClass, accKindLabel } from "../stores/services";
@@ -184,13 +187,14 @@ import {
   setAccPricingPlan,
   setAccThinkingMode,
 } from "../stores/accountDefaults";
-import { askConfirm, errText, showToast } from "../stores/ui";
+import { askConfirm, showToast } from "../stores/ui";
 import { isNonTokenPricing } from "../stores/quotaScope";
 import { cacheKey, putModelCache } from "../composables/useModels";
 import Icon from "../components/Icon.vue";
 import SelectBox from "../components/SelectBox.vue";
 
 const props = defineProps<{
+  saveErrors: string[];
   accStats: Record<string, any>;
   accStatsState: Record<string, "loading" | "ok" | "err">;
 }>();
@@ -198,10 +202,8 @@ const props = defineProps<{
 defineEmits<{ (e: "save"): void }>();
 
 const editingAcc = ref<string | null>(null);
-const showKey = ref(false);
 const accHint = ref<{ text: string; err: boolean }>({ text: "", err: false });
 let testSeq = 0;
-let accTimer: ReturnType<typeof setTimeout> | null = null;
 
 const accountList = computed(() => cfg.accounts || []);
 
@@ -227,9 +229,7 @@ function toggle(id: string) {
   opened.value = opened.value === id ? null : id;
 }
 watch(editingAcc, () => {
-  showKey.value = false;
   testSeq++;
-  if (accTimer) clearTimeout(accTimer);
   setAccHint("");
 }, {flush:"sync"});
 watch([opened, editingAcc], async () => {
@@ -291,6 +291,10 @@ async function testAccount() {
     setAccHint("填写 OpenAI 端点后可连通性测试", false);
     return;
   }
+  if (!isEndpointValid(baseUrl)) {
+    setAccHint("请先填写完整的 HTTP 或 HTTPS 地址", true);
+    return;
+  }
   const seq = ++testSeq;
   setAccHint("正在测试连接…", false);
   try {
@@ -300,17 +304,17 @@ async function testAccount() {
       putModelCache(cacheKey(baseUrl, apiKey), res.models);
       setAccHint(`连接成功：${res.models.length} 个模型可用`, false);
     } else {
-      setAccHint("连接失败：" + (res.error || ""), true);
+      setAccHint("未获取到模型，请检查端点和密钥", true);
     }
-  } catch (e) {
+  } catch {
     if (seq !== testSeq) return;
     // 只落输入框下方的行内提示（不是 toast）
-    setAccHint("连接失败：" + errText(e), true);
+    setAccHint("连接失败，请检查端点、密钥和网络", true);
   }
 }
-function debounceTestAccount() {
-  if (accTimer) clearTimeout(accTimer);
-  accTimer = setTimeout(() => testAccount(), 900);
+function resetTest() {
+  testSeq++;
+  setAccHint("");
 }
 
 function addAccount() {
@@ -365,6 +369,7 @@ function removeAccount(acc: any) {
 </script>
 
 <style scoped>
+.acc-view .band.err { margin-bottom:16px; scroll-margin-top:10px; }
 .account-tools, .lookup, .account-detail, .acc-row { font-variant-numeric:tabular-nums; }
 .account-tools, .lookup { display:flex; align-items:center; gap:8px; }
 .account-tools { position:sticky; top:-12px; z-index:4; background:var(--ink-0); margin:-12px 0 0; padding:12px 0 6px; }

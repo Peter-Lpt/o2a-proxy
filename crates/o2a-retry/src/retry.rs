@@ -27,15 +27,22 @@ pub const BODY_TIMEOUT: Duration = Duration::from_secs(300);
 ///
 /// 调用方据此按现有语义处理：`from_response` 记空 body 且不算致命，`retry_upstream`
 /// 走既有的「读不到 body」分支返回空体的 `RetryExhausted`。二者都不新增 panic/unwrap。
-async fn read_body_bounded<T, Fut>(limit: Duration, read: Fut) -> Option<T>
-where
-    Fut: std::future::Future<Output = Result<T, reqwest::Error>>,
-{
-    match tokio::time::timeout(limit, read).await {
-        Ok(Ok(v)) => Some(v),
-        // 超时（上游不再吐 body）与读取错误（连接中断、压缩流损坏等）都算「读不到 body」。
-        _ => None,
-    }
+async fn read_body_bounded(limit: Duration, mut resp: reqwest::Response) -> Option<String> {
+    // Only error responses reach this path. Do not buffer unbounded error pages
+    // or classify a truncated error as retryable.
+    const MAX_ERROR_BYTES: usize = 1024 * 1024;
+    let read = async {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await.ok()? {
+            if chunk.len() > MAX_ERROR_BYTES - bytes.len() {
+                tracing::warn!("[retry] oversized upstream error body discarded");
+                return None;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    tokio::time::timeout(limit, read).await.ok().flatten()
 }
 
 // ---------------------------------------------------------------------------
@@ -337,7 +344,7 @@ impl RetryExhausted {
         body_timeout: Duration,
     ) -> RetryExhausted {
         let status = resp.status();
-        let body = read_body_bounded(body_timeout, resp.text())
+        let body = read_body_bounded(body_timeout, resp)
             .await
             .unwrap_or_default();
         RetryExhausted { status, body }
@@ -387,7 +394,7 @@ where
             return Ok(cur);
         }
         let headers = cur.headers().clone();
-        let bytes = match read_body_bounded(body_timeout, cur.bytes()).await {
+        let body = match read_body_bounded(body_timeout, cur).await {
             Some(b) => b,
             // 读不到 body（读写超时、连接中断等）：视为无法判定/恢复，交调用方透传（空体）
             None => {
@@ -397,18 +404,12 @@ where
                 })
             }
         };
-        let body = String::from_utf8_lossy(&bytes).into_owned();
         let retry_after = parse_retry_after(&headers);
         let decision = ErrorInfo::parse(status, &body).classify_with(classify);
 
         if !decision.retryable() {
             tracing::debug!(
                 status = status.as_u16(),
-                code = ErrorInfo::parse(status, &body)
-                    .code
-                    .as_deref()
-                    .unwrap_or(""),
-                msg = body.as_str(),
                 reason = decision.reason(),
                 "[retry] upstream error NOT retryable; no more attempts, passthrough",
             );
@@ -422,7 +423,6 @@ where
                 status = status.as_u16(),
                 retries,
                 max = settings.max_attempts,
-                msg = body.as_str(),
                 "[retry] budget exhausted; passthrough final upstream error",
             );
             return Err(RetryExhausted { status, body });
@@ -430,7 +430,6 @@ where
 
         tracing::warn!(
             status = status.as_u16(),
-            code = ErrorInfo::parse(status, &body).code.as_deref().unwrap_or(""),
             category = decision.reason(),
             attempt = next_attempt,
             max = settings.max_attempts,
@@ -448,11 +447,11 @@ where
                     cur = resp;
                     break;
                 }
-                Err(e) => {
+                Err(_) => {
                     tracing::warn!(
                         retries,
                         max = settings.max_attempts,
-                        error = %e,
+                        "[retry] transport failure",
                     );
                     if backoff.exhausted(retries + 1) {
                         tracing::warn!(
@@ -484,8 +483,6 @@ pub fn record_retry_decision(
             tracing::warn!(
                 status = status.as_u16(),
                 category = format!("{cat:?}"),
-                code = info.code.as_deref().unwrap_or(""),
-                msg = info.message.as_str(),
                 suggested_backoff = format!("{:?}", Backoff::default().delay(1, None)),
                 "[retry] upstream error is retryable; passed through with Retry-After if absent, downstream CLI may retry",
             );
@@ -493,8 +490,6 @@ pub fn record_retry_decision(
         Retry::Permanent(reason) => {
             tracing::debug!(
                 status = status.as_u16(),
-                code = info.code.as_deref().unwrap_or(""),
-                msg = info.message.as_str(),
                 reason,
                 "[retry] upstream error is NOT retryable; passed through as-is",
             );
@@ -740,6 +735,17 @@ mod tests {
             classify,
         );
         assert!(!h.contains_key(header::RETRY_AFTER));
+    }
+
+    #[tokio::test]
+    async fn oversized_error_body_is_not_classified_or_retained() {
+        let response = axum::http::Response::builder()
+            .status(429)
+            .body(vec![b'x'; 1024 * 1024 + 1])
+            .unwrap();
+        let result = RetryExhausted::from_response(response.into()).await;
+        assert_eq!(result.status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(result.body.is_empty());
     }
 
     #[test]

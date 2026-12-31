@@ -908,3 +908,77 @@ fn quota_cache_isolated_after_account_changes() {
     cfg["accounts"][0]["openai_url"] = "https://two.invalid".into();
     assert!(quota_cache_get(&quota_cache_key(&cfg, "a")).is_none());
 }
+
+#[test]
+fn stale_form_cannot_replace_credentials_or_advance_service_ids() {
+    let root = tempfile::tempdir().unwrap();
+    let state = app_state_at(root.path());
+    let cfg = serde_json::json!({"accounts":[{"name":"legacy", "api_key":"fixture"}],
+        "services":[{"id":"svc-1","comment":"old"}]});
+    let first = config_revision(None, None);
+    let next = persist_config(&state, cfg.clone(), &first).unwrap();
+    assert_eq!(
+        read_json(&root.path().join("auth.json"))["legacy"]["key"],
+        "fixture"
+    );
+    assert!(read_json(&root.path().join("config.json"))["accounts"][0]
+        .get("api_key")
+        .is_none());
+    assert_eq!(
+        merged_config(&config_store(&state).unwrap(), true).unwrap()["_o2aRevision"],
+        next
+    );
+    let mut changed = cfg.clone();
+    changed["services"][0]["comment"] = "stale".into();
+    changed["accounts"][0]["api_key"] = "outdated".into();
+    assert!(persist_config(&state, changed.clone(), &first)
+        .unwrap_err()
+        .contains("CONFIG_CONFLICT"));
+    assert!(read_json(&root.path().join("service_ids.json"))
+        .get("stale")
+        .is_none());
+    std::fs::write(root.path().join("auth.json"), r#"{"legacy":"new"}"#).unwrap();
+    assert!(persist_config(&state, changed, &next)
+        .unwrap_err()
+        .contains("CONFIG_CONFLICT"));
+    assert_eq!(
+        read_config_value(&state).unwrap()["accounts"][0]["api_key"],
+        "new"
+    );
+}
+
+#[test]
+fn missing_key_field_is_distinct_from_explicit_clear() {
+    let mut cfg = serde_json::json!({"accounts":[{"id":"a"},{"id":"b","api_key":"next"}]});
+    let mut auth = serde_json::json!({"a":"unchanged","b":{"key":"old","metadata":42}});
+    split_account_keys(&mut cfg, auth.as_object_mut().unwrap());
+    assert_eq!(auth["a"], "unchanged");
+    assert_eq!(auth["b"]["metadata"], 42);
+    assert_eq!(auth["b"]["key"], "next");
+}
+
+#[test]
+fn log_view_excludes_links_non_logs_and_partial_credentials() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let name = "proxy_demo.log";
+    std::fs::write(
+        dir.join(name),
+        format!(
+            "Bearer {}\nAuthorization: fixture\nready\n",
+            "x".repeat(5000)
+        ),
+    )
+    .unwrap();
+    std::fs::write(dir.join("auth.json"), "private").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.join("auth.json"), dir.join("proxy_link.log")).unwrap();
+    let out = log_snapshot(dir, Some(name.into()), Some(4096)).unwrap();
+    assert_eq!(out["files"].as_array().unwrap().len(), 1);
+    let text = out["text"].as_str().unwrap();
+    assert!(text.contains("ready") && !text.contains("fixture") && !text.contains("xxx"));
+    assert_eq!(out["truncated"], true);
+    for invalid in ["../auth.json", "auth.json", "proxy_link.log"] {
+        assert!(log_snapshot(dir, Some(invalid.into()), None).is_err());
+    }
+}

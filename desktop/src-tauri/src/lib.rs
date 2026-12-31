@@ -3,6 +3,7 @@ pub mod logsetup;
 mod proxy;
 mod stats;
 
+use o2a_config::storage::ConfigStore;
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::{TcpStream, ToSocketAddrs};
@@ -390,6 +391,7 @@ fn logs_dir(state: &AppState) -> PathBuf {
     base_dir(state).join("logs")
 }
 
+#[cfg(test)]
 fn read_auth(state: &AppState) -> serde_json::Value {
     let p = auth_path(state);
     std::fs::read_to_string(p)
@@ -423,14 +425,11 @@ fn auth_key_for(auth: &serde_json::Value, id: &str, name: &str) -> Option<String
 
 /// 统计目录解析：配置里显式指定（相对路径基于统一位置）则用之，否则用缺省目录。
 fn stats_dir(state: &AppState) -> PathBuf {
-    match read_json_opt(&config_path(state))
-        .ok()
-        .flatten()
-        .and_then(|c| {
-            c.get("cache_stats_dir")
-                .and_then(|v| v.as_str())
-                .map(String::from)
-        }) {
+    match read_config_value(state).ok().and_then(|c| {
+        c.get("cache_stats_dir")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+    }) {
         Some(dir) if !dir.trim().is_empty() => {
             let p = PathBuf::from(dir.trim());
             if p.is_absolute() {
@@ -494,16 +493,30 @@ fn resolve_service_name(state: &AppState, service: &str) -> String {
         .unwrap_or_else(|| service.to_string())
 }
 
+fn config_store(state: &AppState) -> Result<ConfigStore, String> {
+    ConfigStore::open(&config_path(state), &auth_path(state))
+}
+
+fn config_revision(cfg: Option<&serde_json::Value>, auth: Option<&serde_json::Value>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    // Hash the unmerged pair so even edits to an unused auth entry invalidate old forms.
+    serde_json::to_writer(&mut hash, &(cfg, auth)).expect("JSON values serialize");
+    format!("{:x}", hash.finalize())
+}
+
 fn read_config_value(state: &AppState) -> Result<serde_json::Value, String> {
-    let p = config_path(state);
-    let mut cfg = if !p.exists() {
-        serde_json::json!({})
-    } else {
-        let s = std::fs::read_to_string(&p).map_err(|e| e.to_string())?;
-        serde_json::from_str(&s).map_err(|e| e.to_string())?
-    };
-    // 合并 auth.json 的 Key（供界面显示）；config.json 本身不含 Key
-    let auth = read_auth(state);
+    merged_config(&config_store(state)?, false)
+}
+
+fn merged_config(store: &ConfigStore, editing: bool) -> Result<serde_json::Value, String> {
+    let (cfg, auth) = store.read()?;
+    let revision = editing.then(|| config_revision(cfg.as_ref(), auth.as_ref()));
+    let mut cfg = cfg.unwrap_or_else(|| serde_json::json!({}));
+    if let Some(revision) = revision {
+        cfg["_o2aRevision"] = revision.into();
+    }
+    let auth = auth.unwrap_or_default();
     if let Some(accounts) = cfg.get_mut("accounts").and_then(|a| a.as_array_mut()) {
         for acc in accounts {
             let id = acc
@@ -692,13 +705,31 @@ fn position_panel(app: &tauri::AppHandle, win: &tauri::WebviewWindow) -> Result<
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-fn read_config(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    // auth.json 存在但读不出来时必须显式报错：静默降级会让面板显示"Key 全空"，
-    // 用户以为是自己的配置丢了（保存侧虽已拒绝覆盖，但展示不能骗人）。
-    read_auth_checked(&state)?;
-    let mut cfg = read_config_value(&state)?;
-    ensure_service_ids_with_registry(&state, &mut cfg);
-    Ok(cfg)
+async fn read_config(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let store = config_store(&state)?;
+        let mut cfg = merged_config(&store, true)?;
+        ensure_id_map_parsable(&state)?;
+        ensure_service_ids_with_registry(&state, &mut cfg);
+        Ok(cfg)
+    })
+    .await
+    .map_err(|_| "读取配置任务中断")?
+}
+
+#[tauri::command]
+async fn restore_config_backup(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = config_store(&app.state::<AppState>())?;
+        match store.read() {
+            Err(e) if e.starts_with("[CONFIG_INVALID]") => store.restore_backup(),
+            Err(e) => Err(e),
+            Ok(_) => Err("当前配置可读，已取消恢复以免覆盖新版本".into()),
+        }
+    })
+    .await
+    .map_err(|_| "恢复配置任务中断")?
 }
 
 /// 读一个 JSON 文件：不存在 → `Ok(None)`（首次使用，由调用方按自己的语义放行），
@@ -719,6 +750,7 @@ fn read_json_opt(path: &Path) -> Result<Option<serde_json::Value>, String> {
 }
 
 /// 读取 auth.json：文件不存在 = 空（首次使用）；存在但读/解析失败 = Err。
+#[cfg(test)]
 fn read_auth_checked(state: &AppState) -> Result<serde_json::Value, String> {
     let p = auth_path(state);
     read_json_opt(&p)
@@ -775,13 +807,23 @@ fn write_service_id_map(state: &AppState, map: &serde_json::Map<String, serde_js
 /// 换一批 id，历史统计再也对不上。文件不存在 = 首次使用，放行。
 fn ensure_id_map_parsable(state: &AppState) -> Result<(), String> {
     let p = service_id_map_path(state);
-    read_json_opt(&p).map(|_| ()).map_err(|e| {
-        format!(
-            "{e}；为避免服务 id 被重新生成、历史统计失联，已拒绝保存。请先修复该文件，\
+    read_json_opt(&p)
+        .and_then(|value| {
+            if value.is_some_and(|v| {
+                !v.as_object()
+                    .is_some_and(|m| m.values().all(|id| id.is_string()))
+            }) {
+                return Err("service_ids.json 登记表格式错误".into());
+            }
+            Ok(())
+        })
+        .map_err(|e| {
+            format!(
+                "{e}；为避免服务 id 被重新生成、历史统计失联，已拒绝保存。请先修复该文件，\
              或删除它重新生成（代价是历史统计的 id 归属丢失），也可以从 {}.bak 恢复",
-            p.display()
-        )
-    })
+                p.display()
+            )
+        })
 }
 
 fn new_random_service_id() -> String {
@@ -804,9 +846,16 @@ fn new_random_service_id() -> String {
 /// 缺失/重复 id 的补齐：优先按显示名从登记表找回，找不到才生成新 id；
 /// 最终 (comment, id) 对齐回登记表（有变化才写盘）。与引擎侧共用同一份登记表。
 fn ensure_service_ids_with_registry(state: &AppState, cfg: &mut serde_json::Value) {
-    let Some(services) = cfg.get_mut("services").and_then(|v| v.as_array_mut()) else {
-        return;
-    };
+    if let Some(map) = prepare_service_ids(state, cfg) {
+        write_service_id_map(state, &map);
+    }
+}
+
+fn prepare_service_ids(
+    state: &AppState,
+    cfg: &mut serde_json::Value,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let services = cfg.get_mut("services")?.as_array_mut()?;
     let mut registry = read_service_id_map(state);
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut changed = false;
@@ -860,9 +909,7 @@ fn ensure_service_ids_with_registry(state: &AppState, cfg: &mut serde_json::Valu
             changed = true;
         }
     }
-    if changed {
-        write_service_id_map(state, &registry);
-    }
+    changed.then_some(registry)
 }
 
 /// 将 cfg 中 accounts[].api_key 抽取到 auth 映射（按账号 id），并从 cfg 移除。
@@ -878,17 +925,28 @@ fn split_account_keys(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let key = acc
+            let id = if id.is_empty() {
+                acc.get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned()
+            } else {
+                id
+            };
+            // Old forms may omit the field. Only an explicit blank clears it.
+            let Some(key) = acc
                 .get("api_key")
                 .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            if id.is_empty() {
+                continue;
+            }
             // 从 config 移除 api_key（新配置不存 Key）
             if let Some(o) = acc.as_object_mut() {
                 o.remove("api_key");
-            }
-            if id.is_empty() {
-                continue;
             }
             if key.trim().is_empty() {
                 // 清空 Key：同步移除 auth.json 对应条目（按 id 与 name）
@@ -899,10 +957,13 @@ fn split_account_keys(
                     }
                 }
             } else {
-                auth.insert(
-                    id.clone(),
-                    serde_json::json!({ "type": "api_key", "key": key }),
-                );
+                let mut entry = auth
+                    .get(&id)
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                entry.entry("type").or_insert_with(|| "api_key".into());
+                entry.insert("key".into(), key.into());
+                auth.insert(id, entry.into());
             }
         }
     }
@@ -949,17 +1010,13 @@ fn stage_atomic(path: &Path, content: &str) -> Result<PathBuf, String> {
         .unwrap_or_else(|| "data".to_string());
     // 临时文件与目标同目录：rename 在同一文件系统内才是原子的
     let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", temp_file_suffix()));
-    let write = || -> std::io::Result<()> {
-        // create_new：临时文件已存在（几乎不可能）就直接报错，不覆盖别人
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        f.write_all(content.as_bytes())?;
-        // sync_all：让内容先真正落盘，避免只落了随后的 rename 而内容丢失
-        f.sync_all()
-    };
-    if let Err(e) = write() {
+    let mut file = o2a_config::storage::create_private(&tmp)
+        .map_err(|e| format!("{} 创建临时文件失败: {e}", path.display()))?;
+    if let Err(e) = file
+        .write_all(content.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("{} 写入临时文件失败: {e}", path.display()));
     }
@@ -975,9 +1032,15 @@ fn commit_atomic(path: &Path, tmp: &Path) -> Result<(), String> {
         let bak = backup_path(path);
         let backup = || -> std::io::Result<()> {
             let mut src = std::fs::File::open(path)?;
-            let mut dst = std::fs::File::create(&bak)?;
-            std::io::copy(&mut src, &mut dst)?;
-            dst.sync_all()
+            let temp = path.with_file_name(format!(".backup.{}.tmp", temp_file_suffix()));
+            let mut dst = o2a_config::storage::create_private(&temp)?;
+            let copied = std::io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all());
+            drop(dst);
+            let result = copied.and_then(|()| std::fs::rename(&temp, &bak));
+            if result.is_err() {
+                let _ = std::fs::remove_file(&temp);
+            }
+            result
         };
         if let Err(e) = backup() {
             let _ = std::fs::remove_file(tmp);
@@ -1000,91 +1063,122 @@ fn commit_atomic(path: &Path, tmp: &Path) -> Result<(), String> {
 /// 为什么不沿用截断式 `fs::write`：这份文件决定「所有配置文件在哪」，
 /// 一旦写到一半失败或序列化失败被写成空文件，位置设置会静默丢失、回落到默认目录。
 fn save_settings_file(path: &Path, v: &serde_json::Value) -> Result<(), String> {
+    ensure_parsable(path)?;
     let text = serde_json::to_string_pretty(v)
         .map_err(|e| format!("{} 序列化失败: {e}", path.display()))?;
     let tmp = stage_atomic(path, &text)?;
     commit_atomic(path, &tmp)
 }
 
-/// 保存前的磁盘现状校验：目标文件不存在（首次保存）视为通过；
-/// 存在但读失败或内容不是合法 JSON 时返回可直接照着处理的错误。
-/// 必要性：读取端把「读失败/解析失败」静默降级为空对象，若不先校验就覆盖写，
-/// 一次手工编辑留下的语法错误（如尾逗号）会让全部配置/密钥被空对象覆盖掉。
 fn ensure_parsable(path: &Path) -> Result<(), String> {
-    // 文件不存在 = 首次保存，按现有行为正常继续
-    read_json_opt(path).map(|_| ()).map_err(|e| {
-        format!(
-            "{e}；为避免覆盖已拒绝保存，请先修复该文件或从 {} 恢复",
-            backup_path(path).display()
-        )
-    })
+    read_json_opt(path).map(|_| ())
 }
 
-/// `save_config` 的落盘阶段（不依赖 tauri，便于单测）。
-/// 顺序：先校验两份文件的磁盘现状（任一不可解析即拒绝、一个文件都不写），
-/// 再把两份内容各自写进临时文件；都成功后逐个提交（备份 + rename），
-/// 因此第二个文件准备失败时，两个目标文件都保持原样、不会被半途写坏。
+#[tauri::command]
+async fn export_report(
+    app: tauri::AppHandle,
+    kind: String,
+    content: String,
+) -> Result<bool, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let (name, ext) = match kind.as_str() {
+        "usage" => ("agent-usage", "csv"),
+        "diagnostics" => ("o2a-diagnostics", "txt"),
+        _ => return Err("不支持的导出格式".into()),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let selection = app
+            .dialog()
+            .file()
+            .add_filter(name, &[ext])
+            .set_file_name(format!("{name}.{ext}"))
+            .blocking_save_file();
+        let Some(file) = selection else {
+            return Ok(false);
+        };
+        let path = file.into_path().map_err(|_| "请保存到本地目录")?;
+        if path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_none_or(|v| !v.eq_ignore_ascii_case(ext))
+        {
+            return Err(format!("请选择 .{ext} 文件"));
+        }
+        let tmp =
+            stage_atomic(&path, &content).map_err(|_| "无法写入导出文件，请检查权限和可用空间")?;
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(tmp);
+            return Err("无法保存导出文件，请关闭占用文件的程序后重试".into());
+        }
+        Ok(true)
+    })
+    .await
+    .map_err(|_| "导出任务中断")?
+}
+
+#[cfg(test)]
 fn save_config_files(
     cfg_path: &Path,
     auth_path: &Path,
     cfg: &serde_json::Value,
     auth: &serde_json::Value,
 ) -> Result<(), String> {
-    // 校验先于任何写入：非法内容原样留在磁盘上，供用户修复或从 .bak 恢复
-    ensure_parsable(cfg_path)?;
-    ensure_parsable(auth_path)?;
-    let cfg_text = serde_json::to_string_pretty(cfg)
-        .map_err(|e| format!("{} 序列化失败: {e}", cfg_path.display()))?;
-    let auth_text = serde_json::to_string_pretty(auth)
-        .map_err(|e| format!("{} 序列化失败: {e}", auth_path.display()))?;
-    let cfg_tmp = stage_atomic(cfg_path, &cfg_text)?;
-    let auth_tmp = match stage_atomic(auth_path, &auth_text) {
-        Ok(p) => p,
-        Err(e) => {
-            // 第二个文件没准备好：删掉第一个的临时文件，两个目标文件都未改动
-            let _ = std::fs::remove_file(&cfg_tmp);
-            return Err(e);
-        }
-    };
-    if let Err(e) = commit_atomic(cfg_path, &cfg_tmp) {
-        // config 提交失败：删掉 auth 的临时文件，两个目标文件都保持原样
-        let _ = std::fs::remove_file(&auth_tmp);
-        return Err(e);
-    }
-    commit_atomic(auth_path, &auth_tmp)
+    ConfigStore::open(cfg_path, auth_path)?.save(cfg, auth)
 }
 
-#[tauri::command]
-fn save_config(state: State<'_, AppState>, mut cfg: serde_json::Value) -> Result<(), String> {
-    // 磁盘现状校验放在最前面：后面的 ensure_service_ids_with_registry 会写
-    // service_ids.json，先校验才能保证「拒绝保存时一个文件都不写」。
-    ensure_parsable(&config_path(&state))?;
-    ensure_parsable(&auth_path(&state))?;
-    ensure_id_map_parsable(&state)?;
+fn persist_config(
+    state: &AppState,
+    mut cfg: serde_json::Value,
+    expected_revision: &str,
+) -> Result<String, String> {
+    let store = config_store(state)?;
+    let (current, auth) = store.read()?;
+    if config_revision(current.as_ref(), auth.as_ref()) != expected_revision {
+        return Err("[CONFIG_CONFLICT] 配置或凭据已被其他窗口修改，请重新加载后再保存".into());
+    }
+    ensure_id_map_parsable(state)?;
     // 汇总形状收口：聚合在磁盘上就是 services[] 里的一条服务（顶层 entry 块折进去并删除）。
     // 放在 id 稳定化之前：折出来的入口服务要参与 id 登记，否则下次加载会换身份、历史统计失联。
     crate::proxy::canonicalize_entry_shape(&mut cfg);
     // 服务 id 稳定化：保存前补齐缺失/重复 id，并把 (comment, id) 对齐到
     // service_ids.json 登记表。避免面板内存/旧快照保存时把“临时生成的 id”写入
     // config 却不同步登记表，导致下次 id 丢失后引擎又随机生成新 id、历史统计失联。
-    ensure_service_ids_with_registry(&state, &mut cfg);
-    // Key 分流：accounts[].api_key → auth.json；config.json 保持不含 Key（新版本默认）
-    let mut auth_obj = read_auth(&state).as_object().cloned().unwrap_or_default();
+    let registry = prepare_service_ids(state, &mut cfg);
+    let mut auth_obj = auth
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
     split_account_keys(&mut cfg, &mut auth_obj);
     let auth_json = serde_json::Value::Object(auth_obj);
-    // 落盘走 save_config_files：先校验磁盘现状（存在但不可解析即拒绝保存），
-    // 再各自「临时文件 + sync + 备份 + rename」原子写，避免截断式覆盖。
-    save_config_files(&config_path(&state), &auth_path(&state), &cfg, &auth_json)?;
-    // 保存后的一致性：配置里已关闭聚合但进程还在跑 —— 关掉就得真的停，
-    // 否则端口继续被占、之后所有保存又都不会再热重载它（热重载门看 enabled）。
-    let was_running = crate::proxy::entry_running(&state);
-    if should_stop_entry_on_save(was_running, crate::proxy::entry_enabled(&state)) {
-        match crate::proxy::stop_entry(&state) {
-            Ok(()) => eprintln!("聚合已在保存后停止监听（配置里已关闭）"),
-            Err(e) => eprintln!("聚合关闭后停止监听失败: {e}"),
-        }
+    store.save(&cfg, &auth_json)?;
+    // The registry is derived from the committed service IDs. Never advance it on a failed save.
+    if let Some(map) = registry {
+        write_service_id_map(state, &map);
     }
-    Ok(())
+    Ok(config_revision(Some(&cfg), Some(&auth_json)))
+}
+
+#[tauri::command]
+async fn save_config(
+    app: tauri::AppHandle,
+    cfg: serde_json::Value,
+    expected_revision: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let revision = persist_config(&state, cfg, &expected_revision)?;
+        // 保存后的一致性：配置里已关闭聚合但进程还在跑 —— 关掉就得真的停，
+        // 否则端口继续被占、之后所有保存又都不会再热重载它（热重载门看 enabled）。
+        let was_running = crate::proxy::entry_running(&state);
+        if should_stop_entry_on_save(was_running, crate::proxy::entry_enabled(&state)) {
+            match crate::proxy::stop_entry(&state) {
+                Ok(()) => eprintln!("聚合已在保存后停止监听（配置里已关闭）"),
+                Err(e) => eprintln!("聚合关闭后停止监听失败: {e}"),
+            }
+        }
+        Ok(revision)
+    })
+    .await
+    .map_err(|_| "保存配置任务中断")?
 }
 
 /// 保存后是否需要停掉运行中的入口：配置里已关闭、但进程还在跑。
@@ -2179,8 +2273,18 @@ fn fetch_models_impl(base_url: &str, api_key: &str) -> Result<serde_json::Value,
     }
     match req.call() {
         Ok(resp) => {
-            let s = resp.into_string().map_err(|e| e.to_string())?;
-            let j: serde_json::Value = serde_json::from_str(&s).map_err(|e| e.to_string())?;
+            use std::io::Read;
+            let mut body = Vec::new();
+            const MAX_MODELS_RESPONSE: u64 = 4 * 1024 * 1024;
+            resp.into_reader()
+                .take(MAX_MODELS_RESPONSE + 1)
+                .read_to_end(&mut body)
+                .map_err(|_| "无法读取模型列表")?;
+            if body.len() as u64 > MAX_MODELS_RESPONSE {
+                return Err("模型列表响应过大".into());
+            }
+            let j: serde_json::Value =
+                serde_json::from_slice(&body).map_err(|_| "模型列表格式无效")?;
             let arr = if j.is_array() {
                 j.as_array().cloned().unwrap_or_default()
             } else if let Some(d) = j.get("data").and_then(|v| v.as_array()) {
@@ -2212,16 +2316,17 @@ fn fetch_models_impl(base_url: &str, api_key: &str) -> Result<serde_json::Value,
             if ids.is_empty() {
                 return Ok(serde_json::json!({
                     "ok": false,
-                    "error": "接口返回了空模型列表",
-                    "url": url
+                    "error": "接口返回了空模型列表"
                 }));
             }
-            Ok(serde_json::json!({"ok": true, "models": ids, "url": url}))
+            Ok(serde_json::json!({"ok": true, "models": ids}))
         }
         Err(ureq::Error::Status(code, _)) => {
-            Ok(serde_json::json!({"ok": false, "error": format!("HTTP {code}"), "url": url}))
+            Ok(serde_json::json!({"ok": false, "error": format!("HTTP {code}")}))
         }
-        Err(e) => Ok(serde_json::json!({"ok": false, "error": e.to_string(), "url": url})),
+        Err(_) => {
+            Ok(serde_json::json!({"ok": false, "error": "模型接口不可达，请检查网络和端点设置"}))
+        }
     }
 }
 
@@ -2247,15 +2352,48 @@ fn read_proxy_log(
     name: Option<String>,
     max_bytes: Option<usize>,
 ) -> Result<serde_json::Value, String> {
-    let dir = logs_dir(&state);
-    let mut files: Vec<serde_json::Value> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if !p.is_file() {
+    log_snapshot(&logs_dir(&state), name, max_bytes)
+}
+
+fn log_snapshot(
+    dir: &Path,
+    name: Option<String>,
+    max_bytes: Option<usize>,
+) -> Result<serde_json::Value, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut files = Vec::new();
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if !meta.is_dir() => return Err("日志目录无效".into()),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err("无法检查日志目录权限".into())
+        }
+        _ => {}
+    }
+    if dir.exists() {
+        for e in std::fs::read_dir(dir).map_err(|_| "无法列出日志")? {
+            let e = e.map_err(|_| "无法读取日志信息")?;
+            let Ok(filename) = e.file_name().into_string() else {
+                continue;
+            };
+            let base = filename.strip_suffix(".1").unwrap_or(&filename);
+            if !base.starts_with("proxy_")
+                || !base.ends_with(".log")
+                || base.contains(['/', '\\', ':'])
+                || base.contains("..")
+            {
                 continue;
             }
             let Ok(md) = e.metadata() else { continue };
+            if !md.is_file() {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if md.nlink() != 1 {
+                    continue;
+                }
+            }
             let modified = md
                 .modified()
                 .ok()
@@ -2280,26 +2418,41 @@ fn read_proxy_log(
         "files": files,
     });
     if let Some(n) = name.filter(|n| !n.trim().is_empty()) {
-        // 只允许读 logs/ 下的普通文件名：任何路径分隔符都拒绝，避免目录穿越。
-        if n.contains('/') || n.contains('\\') || n.contains("..") {
-            return Err("非法的日志文件名".into());
+        if !out["files"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|f| f["name"] == n))
+        {
+            return Err("日志不存在或文件类型不受支持".into());
         }
-        let p = dir.join(&n);
-        let bytes = std::fs::read(&p).map_err(|e| format!("读取失败：{e}"))?;
-        let cap = max_bytes
-            .unwrap_or(256 * 1024)
-            .clamp(4 * 1024, 4 * 1024 * 1024);
-        let truncated = bytes.len() > cap;
-        let slice = if truncated {
-            &bytes[bytes.len() - cap..]
-        } else {
-            &bytes[..]
-        };
-        let mut start = 0usize;
-        while start < slice.len() && (slice[start] & 0xC0) == 0x80 {
-            start += 1;
+        let path = dir.join(&n);
+        let mut file = std::fs::File::open(&path).map_err(|_| "无法打开日志")?;
+        let meta = file.metadata().map_err(|_| "无法读取日志信息")?;
+        let current = std::fs::symlink_metadata(&path).map_err(|_| "日志已轮转，请刷新")?;
+        if !current.is_file() || !meta.is_file() {
+            return Err("日志文件无效".into());
         }
-        let text = String::from_utf8_lossy(&slice[start..]).to_string();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if current.ino() != meta.ino() || current.dev() != meta.dev() || meta.nlink() != 1 {
+                return Err("日志已轮转，请刷新".into());
+            }
+        }
+        let cap = max_bytes.unwrap_or(256 * 1024).clamp(4096, 256 * 1024) as u64;
+        let offset = meta.len().saturating_sub(cap);
+        let truncated = offset > 0;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|_| "日志定位失败")?;
+        let mut bytes = Vec::new();
+        file.take(cap)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "日志读取失败")?;
+        // Never show a partial line whose credential marker might have been cut off.
+        let text: String = String::from_utf8_lossy(&bytes)
+            .split_inclusive('\n')
+            .skip(usize::from(truncated))
+            .map(logsetup::safe_line)
+            .collect();
         out["name"] = serde_json::json!(n);
         out["text"] = serde_json::json!(text);
         out["truncated"] = serde_json::json!(truncated);
@@ -2310,7 +2463,8 @@ fn read_proxy_log(
 #[tauri::command]
 fn open_config_file(state: State<'_, AppState>) -> Result<(), String> {
     let p = config_path(&state);
-    if !p.exists() {
+    let _store = config_store(&state)?;
+    if !p.try_exists().map_err(|e| e.to_string())? {
         // 首次创建也走原子替换：用户可能正好同时点开外部编辑器，
         // 截断写会让它读到半截内容（内容虽小，口径统一更重要）。
         let tmp = stage_atomic(&p, "{}\n")?;
@@ -2784,9 +2938,13 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             agents::local::local_agent_usage,
+            agents::local::set_agent_paused,
+            agents::local::clear_agent_index,
             agents::local_agent_quota,
             read_config,
             save_config,
+            restore_config_backup,
+            export_report,
             get_status,
             is_port_open,
             get_quota,

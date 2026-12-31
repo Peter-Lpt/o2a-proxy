@@ -1,6 +1,8 @@
 //! Local usage indexing and manual CLI quota queries.
+mod analytics;
 mod collect;
 pub mod local;
+mod preferences;
 mod quota;
 
 use crate::{base_dir, AppState};
@@ -182,6 +184,9 @@ static QUOTAS: LazyLock<Mutex<QuotaCache>> = LazyLock::new(Default::default);
 pub async fn local_agent_quota(app: AppHandle, kind: String) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let root = base_dir(&app.state::<AppState>());
+        if preferences::paused(&root.join("data/agents/local"), &kind)? {
+            return Err("采集已暂停".into());
+        }
         query_quota(root, &kind)
     })
     .await

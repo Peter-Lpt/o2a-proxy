@@ -88,15 +88,18 @@ fn hermes(db: &Connection) -> rusqlite::Result<Vec<Event>> {
     let rows = stmt.query_map([MAX_EVENTS as i64 + 1], |r| {
         let raw: String = r.get(0)?;
         let model: String = r.get(1)?;
+        let parts = [r.get::<_, Option<i64>>(3)?, r.get(4)?, r.get(5)?, r.get(6)?];
+        let [input, output, read, write] = parts.map(Option::unwrap_or_default);
         Ok(Event {
+            missing: parts.map(|n| n.is_none()),
             id: digest(format!("hermes|{raw}|{model}")),
             model: label(&model),
             session: digest(raw),
             timestamp: r.get::<_, Option<f64>>(2)?.unwrap_or_default() as i64,
-            input: r.get(3)?,
-            output: r.get(4)?,
-            read: r.get(5)?,
-            write: r.get(6)?,
+            input,
+            output,
+            read,
+            write,
         })
     })?;
     let mut events = Vec::new();
@@ -133,7 +136,7 @@ fn other(db: &Connection, kind: &str, path: &Path) -> rusqlite::Result<Vec<Event
  if out.len()>MAX_EVENTS{return Err(rusqlite::Error::InvalidQuery)}
  return Ok(out)
  }
- "doubaowork"=>queries.push("SELECT id,session,ts_ms,model,input,0,0,0 FROM usage".to_owned()),
+ "doubaowork"=>queries.push("SELECT id,session,ts_ms,model,input,NULL,NULL,NULL FROM usage".to_owned()),
  "zcode"=>queries.push("SELECT id,session_id,started_at,model_id,input_tokens,output_tokens,cache_read_input_tokens,cache_creation_input_tokens FROM model_usage".to_owned()),
  "opencode"=>for table in ["session_message","message"] {
  if db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",[table],|r|r.get::<_,bool>(0))? {
@@ -159,15 +162,22 @@ fn other(db: &Connection, kind: &str, path: &Path) -> rusqlite::Result<Vec<Event
                 return Err(rusqlite::Error::InvalidQuery);
             }
             let n = |i: usize| r.get::<_, Option<i64>>(i).map(Option::unwrap_or_default);
+            let parts = [r.get::<_, Option<i64>>(4)?, r.get(5)?, r.get(6)?, r.get(7)?];
+            let [input, output, read, write] = parts.map(Option::unwrap_or_default);
             let e = Event {
+                missing: parts.map(|n| n.is_none()),
                 id,
-                session: digest(r.get::<_, String>(1)?),
+                session: r
+                    .get::<_, Option<String>>(1)?
+                    .filter(|s| !s.is_empty())
+                    .map(digest)
+                    .unwrap_or_default(),
                 timestamp: n(2)? / 1000,
-                model: label(&r.get::<_, String>(3)?),
-                input: n(4)?,
-                output: n(5)?,
-                read: n(6)?,
-                write: n(7)?,
+                model: label(&r.get::<_, Option<String>>(3)?.unwrap_or_default()),
+                input,
+                output,
+                read,
+                write,
             };
             if e.valid() {
                 out.push(e)
@@ -243,6 +253,12 @@ fn step(blob: &[u8], session: &str) -> Option<Event> {
     Some(Event {
         session: digest(session),
         timestamp: number(time[1]?)?,
+        missing: [
+            usage[2].is_none(),
+            usage[3].is_none() && usage[10].is_none(),
+            usage[5].is_none(),
+            usage[4].is_none(),
+        ],
         input: n(2),
         output,
         read: n(5),

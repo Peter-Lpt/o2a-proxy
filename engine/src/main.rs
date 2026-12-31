@@ -94,6 +94,32 @@ fn parse_args(argv: Vec<String>) -> Args {
     args
 }
 
+// Last guard for messages emitted by dependencies and user-provided labels.
+// Call sites still avoid logging URLs, request/response bodies and credentials.
+fn safe_log_line(fields: &str) -> String {
+    use std::sync::LazyLock;
+    static SECRETS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?ix)
+            [a-z][a-z0-9+.-]{1,15}://[^\s"'<>]+
+            | \bsk-[a-z0-9_.-]+
+            | \bbearer\s+\S+
+            | \b(?:authorization|cookie|x-api-key|api[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|password|secret)["']?\s*[:=]\s*[^\r\n]*
+        "#).expect("static log filter")
+    });
+    let compact = fields.replace(['\r', '\n'], " ");
+    SECRETS.replace_all(&compact, "[已隐藏]").into_owned()
+}
+
+#[test]
+fn log_filter_covers_signed_urls_and_credentials() {
+    let line =
+        safe_log_line("GET https://example.org/token?key=x sk-secret\nAuthorization: Bearer tok");
+    for value in ["example.org", "sk-secret", "tok", "\n"] {
+        assert!(!line.contains(value));
+    }
+    assert_eq!(safe_log_line("[retry] status=429"), "[retry] status=429");
+}
+
 fn init_logging() {
     use tracing_subscriber::fmt::format::Writer as FmtWriter;
     use tracing_subscriber::fmt::FormatFields;
@@ -122,8 +148,9 @@ fn init_logging() {
                 chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
                 level
             )?;
-            ctx.format_fields(w.by_ref(), event)?;
-            writeln!(w)
+            let mut fields = String::new();
+            ctx.format_fields(FmtWriter::new(&mut fields), event)?;
+            writeln!(w, "{}", safe_log_line(&fields))
         }
     }
     tracing_subscriber::fmt()
@@ -256,8 +283,7 @@ async fn serve_entry(
         entry_svc.id
     );
     tracing::info!(
-        "统一入口启动: http://{}:{} （{} 个服务装载中）",
-        entry_svc.host,
+        "统一入口启动: 端口 {} （{} 个服务装载中）",
         entry_svc.port,
         entry_svc.members.len()
     );
@@ -300,20 +326,12 @@ async fn serve_all(
             Ok(handle) => {
                 if svc.is_entry() {
                     tracing::info!(
-                        "统一入口启动: http://{}:{} 参与账号 {:?}",
-                        svc.host,
+                        "统一入口启动: 端口 {} 参与账号数 {}",
                         svc.port,
-                        svc.members
+                        svc.members.len()
                     );
                 } else {
-                    tracing::info!(
-                        "代理启动: http://{}:{} mode={} target={} model={}",
-                        svc.host,
-                        svc.port,
-                        svc.mode().as_str(),
-                        svc.target_url(),
-                        svc.model
-                    );
+                    tracing::info!("代理启动: 端口 {} mode={}", svc.port, svc.mode().as_str());
                 }
                 if svc.auth_token.is_empty() {
                     tracing::warn!(

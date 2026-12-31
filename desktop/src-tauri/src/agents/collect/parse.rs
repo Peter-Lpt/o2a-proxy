@@ -17,35 +17,40 @@ pub(super) struct State {
 #[serde(default)]
 struct Usage {
     #[serde(alias = "input", alias = "inputTokens")]
-    input_tokens: i64,
+    input_tokens: Option<i64>,
     #[serde(alias = "output", alias = "outputTokens")]
-    output_tokens: i64,
+    output_tokens: Option<i64>,
     #[serde(
         alias = "cacheRead",
         alias = "cacheReadTokens",
         alias = "cached_input_tokens"
     )]
-    cache_read_input_tokens: i64,
+    cache_read_input_tokens: Option<i64>,
     #[serde(
         alias = "cacheWrite",
         alias = "cacheWriteTokens",
         alias = "cache_write_input_tokens"
     )]
-    cache_creation_input_tokens: i64,
+    cache_creation_input_tokens: Option<i64>,
     #[serde(alias = "totalTokens")]
     total_tokens: i64,
 }
 impl Usage {
     fn delta(self, previous: Self) -> Self {
+        let delta = |now: Option<i64>, prev: Option<i64>| {
+            now.map(|v| v.saturating_sub(prev.unwrap_or_default()))
+        };
         Self {
-            input_tokens: self.input_tokens.saturating_sub(previous.input_tokens),
-            output_tokens: self.output_tokens.saturating_sub(previous.output_tokens),
-            cache_read_input_tokens: self
-                .cache_read_input_tokens
-                .saturating_sub(previous.cache_read_input_tokens),
-            cache_creation_input_tokens: self
-                .cache_creation_input_tokens
-                .saturating_sub(previous.cache_creation_input_tokens),
+            input_tokens: delta(self.input_tokens, previous.input_tokens),
+            output_tokens: delta(self.output_tokens, previous.output_tokens),
+            cache_read_input_tokens: delta(
+                self.cache_read_input_tokens,
+                previous.cache_read_input_tokens,
+            ),
+            cache_creation_input_tokens: delta(
+                self.cache_creation_input_tokens,
+                previous.cache_creation_input_tokens,
+            ),
             total_tokens: self.total_tokens.saturating_sub(previous.total_tokens),
         }
     }
@@ -202,16 +207,22 @@ impl State {
             model: label(if model.is_empty() { &self.model } else { model }),
             session: self.session.clone(),
             timestamp: time,
-            input: u.input_tokens,
-            output: u.output_tokens,
-            read: u.cache_read_input_tokens,
-            write: u.cache_creation_input_tokens,
+            missing: [
+                u.input_tokens,
+                u.output_tokens,
+                u.cache_read_input_tokens,
+                u.cache_creation_input_tokens,
+            ]
+            .map(|n| n.is_none()),
+            input: u.input_tokens.unwrap_or_default(),
+            output: u.output_tokens.unwrap_or_default(),
+            read: u.cache_read_input_tokens.unwrap_or_default(),
+            write: u.cache_creation_input_tokens.unwrap_or_default(),
         };
         if kind == "codex" {
+            let combined = ev.input.saturating_add(ev.output);
             ev.input = ev.input.saturating_sub(ev.read);
-            if u.total_tokens == 0
-                || u.total_tokens <= u.input_tokens.saturating_add(u.output_tokens)
-            {
+            if u.total_tokens == 0 || u.total_tokens <= combined {
                 ev.input = ev.input.saturating_sub(ev.write)
             }
         }
@@ -381,10 +392,10 @@ impl State {
                 if let Some(m) = d.model {
                     self.model = label(&m)
                 }
-                self.codex_pair = Some(usage);
                 if d.thread_id.is_some_and(|t| digest(t) != self.session) {
                     return true;
                 }
+                self.codex_pair = Some(usage);
                 let response = d.response_id.unwrap_or_default();
                 let key = if response.is_empty() {
                     format!("{}|{}", self.session, row.timestamp)
@@ -426,9 +437,13 @@ impl State {
                     return true;
                 }
                 let key = format!(
-                    "{}|{}|{}",
+                    "{}|{}|{:?}|{:?}|{:?}|{:?}|{}",
+                    self.session,
                     row.timestamp,
                     usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cache_read_input_tokens,
+                    usage.cache_creation_input_tokens,
                     info.total_token_usage.unwrap_or_default().total_tokens
                 );
                 (usage, key)

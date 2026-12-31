@@ -269,3 +269,26 @@ fn read_only_client_databases() {
  let e=&v.events[0];assert_eq!(e.input+e.output+e.read,total,"{kind}");
  }
 }
+
+#[test]
+fn codex_equal_counters_across_sessions_and_replayed_files() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("sessions");
+    let cache = root.path().join("index");
+    fs::create_dir(&source).unwrap();
+    for (file, id) in [("a", "1"), ("b", "2"), ("c", "1")] {
+        let meta = serde_json::json!({"timestamp":"2026-01-01T00:00:00Z","type":"session_meta","payload":{"id":id}});
+        let count = serde_json::json!({"timestamp":"2026-01-01T00:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10,"cached_input_tokens":2,"output_tokens":4}}}});
+        fs::write(
+            source.join(format!("{file}.jsonl")),
+            format!("{meta}\n{count}\n"),
+        )
+        .unwrap();
+    }
+    let cold = scan("codex", &source, &cache).unwrap();
+    let warm = scan("codex", &source, &cache).unwrap();
+    assert_eq!(cold.events.len(), 2);
+    assert_eq!(cold.events, warm.events);
+    assert_eq!(warm.bytes, 0);
+    assert_eq!(warm.events[0].missing, [false, false, false, true]);
+}

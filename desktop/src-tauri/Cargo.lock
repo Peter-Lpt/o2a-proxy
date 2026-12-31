@@ -1936,8 +1936,11 @@ name = "o2a-config"
 version = "0.5.0"
 dependencies = [
  "rand",
+ "serde",
  "serde_json",
+ "sha2",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1947,6 +1950,7 @@ dependencies = [
  "chrono",
  "log",
  "o2a-config",
+ "o2a-pricing",
  "o2a-stats",
  "rusqlite",
  "serde",

@@ -2,9 +2,9 @@
 
 use std::sync::{Arc, RwLock};
 
-use serde_json::{json, Value};
+use serde_json::Value;
 
-use o2a_config::{EntrySettings, Service, DEFAULT_ENTRY_PORT};
+use o2a_config::{ConfigSnapshot, EntrySettings, Service, DEFAULT_ENTRY_PORT};
 
 use crate::state::{EngineState, ServiceState};
 
@@ -22,11 +22,9 @@ use super::upstream::{
 pub(super) async fn assemble_entry_state(
     engine: &Arc<EngineState>,
     cfg: &EntrySettings,
+    snapshot: ConfigSnapshot,
 ) -> anyhow::Result<Arc<EntryState>> {
-    let cfg_raw: Value = std::fs::read_to_string(&engine.config_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| json!({}));
+    let cfg_raw = snapshot.raw;
     let top_token = cfg_raw
         .get("auth_token")
         .and_then(Value::as_str)
@@ -37,15 +35,14 @@ pub(super) async fn assemble_entry_state(
     // 热重载与启动共用本函数，所以配置改动随热重载自动生效。
     let timeout = upstream_timeout(&cfg_raw);
 
-    let loaded_accounts = o2a_config::load_accounts_at(&engine.config_path);
+    let loaded_accounts = snapshot.accounts;
     let configured_total = loaded_accounts.len();
     let accounts = crate::pick_accounts(loaded_accounts, &cfg.accounts);
     // 普通服务（入口自身不参与转发单元的装载），再按参与账号收窄。
-    let services: Vec<Service> =
-        crate::select_services(o2a_config::load_config_at(&engine.config_path), None)
-            .into_iter()
-            .filter(|s| !s.is_entry())
-            .collect();
+    let services: Vec<Service> = crate::select_services(snapshot.services, None)
+        .into_iter()
+        .filter(|s| !s.is_entry())
+        .collect();
     let members = crate::pick_by_accounts(services, &cfg.accounts);
     // 拉名字表：成功即落盘，失败的账号用缓存顶上。
     let cache_path = models_cache_path(Some(engine.config_path.as_path()));
@@ -150,9 +147,10 @@ pub async fn build_entry_app(
     engine: &Arc<EngineState>,
     entry_svc: &Service,
 ) -> anyhow::Result<Arc<EntryApp>> {
-    let cfg = entry_settings_for(engine, Some(entry_svc), &engine.entry_cli_members);
+    let snapshot = load_snapshot(engine)?;
+    let cfg = entry_settings_for(&snapshot.raw, Some(entry_svc), &engine.entry_cli_members);
     let port = cfg.port;
-    let es = assemble_entry_state(engine, &cfg).await?;
+    let es = assemble_entry_state(engine, &cfg, snapshot).await?;
     // 热重载兜底只保留启动参数：配置里的参与账号留空 = 全部账号的动态全集，
     // 不能把构建时那份配置快照固化下来（否则新增/改名账号永远进不来）。
     Ok(EntryApp::new(
@@ -164,6 +162,10 @@ pub async fn build_entry_app(
     ))
 }
 
+fn load_snapshot(engine: &EngineState) -> anyhow::Result<ConfigSnapshot> {
+    o2a_config::load_snapshot_at(&engine.config_path).map_err(anyhow::Error::msg)
+}
+
 /// 解析本次生效的入口设置（启动与热重载共用，避免两条路径各写一遍而走样）。
 ///
 /// 顺序即契约：入口服务的字段优先；拿不到入口服务（配置里既没有 `kind = entry`
@@ -171,19 +173,13 @@ pub async fn build_entry_app(
 /// `accounts_fallback` 只在配置未指定参与账号时兜底（启动传 `--entry-accounts`，
 /// 热重载传构建时那份，二者同源）。
 fn entry_settings_for(
-    engine: &Arc<EngineState>,
+    raw: &Value,
     entry_svc: Option<&Service>,
     accounts_fallback: &[String],
 ) -> EntrySettings {
     let mut cfg = match entry_svc {
         Some(svc) => EntrySettings::from_service(svc),
-        None => {
-            let raw: Value = std::fs::read_to_string(&engine.config_path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_else(|| json!({}));
-            o2a_config::resolve_entry_settings(&raw)
-        }
+        None => o2a_config::resolve_entry_settings(raw),
     };
     if cfg.accounts.is_empty() && !accounts_fallback.is_empty() {
         cfg.accounts = accounts_fallback.to_vec();
@@ -280,10 +276,9 @@ impl EntryApp {
             anyhow::bail!("该入口实例不支持热重载");
         };
         // 重载基准 = 磁盘上那条入口服务（顶层 `entry` 块已在加载期编译成服务）。
-        let entry_svc = o2a_config::load_config_at(&ctx.engine.config_path)
-            .into_iter()
-            .find(|s| s.is_entry());
-        let entry_cfg = entry_settings_for(&ctx.engine, entry_svc.as_ref(), &ctx.accounts);
+        let snapshot = load_snapshot(&ctx.engine)?;
+        let entry_svc = snapshot.services.iter().find(|s| s.is_entry());
+        let entry_cfg = entry_settings_for(&snapshot.raw, entry_svc, &ctx.accounts);
         if entry_cfg.port != self.port {
             tracing::warn!(
                 "[entry] 端口 {} → {}：端口变更需换端口重启（本次仍监听 {}）",
@@ -292,14 +287,14 @@ impl EntryApp {
                 self.port
             );
         }
-        let es = assemble_entry_state(&ctx.engine, &entry_cfg).await?;
+        let identity = entry_svc.map(|s| (s.id.clone(), s.name.clone()));
+        let es = assemble_entry_state(&ctx.engine, &entry_cfg, snapshot).await?;
         let n = es.states.len();
         let names = es.candidates.len();
         // 提交：装配成功之后才写名字表与身份。此前先写 identity 再装配，装配失败会留下
         // 「名字表是旧的、身份已是新的」半提交态（/status、/health 与记账身份都会短暂混合）。
-        if let Some(svc) = &entry_svc {
-            *self.identity.write().unwrap_or_else(|e| e.into_inner()) =
-                (svc.id.clone(), svc.name.clone());
+        if let Some(identity) = identity {
+            *self.identity.write().unwrap_or_else(|e| e.into_inner()) = identity;
         }
         *self.inner.write().unwrap_or_else(|e| e.into_inner()) = es;
         tracing::info!("[entry] 热重载完成：{n} 个转发单元 / {names} 个对外名");
@@ -316,12 +311,11 @@ impl EntryApp {
         };
         // 沿用已装载的转发单元，只换名字表。
         let current = self.state();
-        let accounts = o2a_config::load_accounts_at(&ctx.engine.config_path);
-        let accounts = crate::pick_accounts(accounts, &ctx.accounts);
-        let cfg_raw: Value = std::fs::read_to_string(&ctx.engine.config_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| json!({}));
+        let snapshot = load_snapshot(&ctx.engine)?;
+        let entry_svc = snapshot.services.iter().find(|s| s.is_entry());
+        let entry_cfg = entry_settings_for(&snapshot.raw, entry_svc, &ctx.accounts);
+        let accounts = crate::pick_accounts(snapshot.accounts, &entry_cfg.accounts);
+        let cfg_raw = snapshot.raw;
         let timeout = upstream_timeout(&cfg_raw);
         let cache_path = models_cache_path(Some(ctx.engine.config_path.as_path()));
         let upstream = fetch_upstream_names_with_cache(
@@ -339,7 +333,6 @@ impl EntryApp {
             failed_keys,
             cached,
         } = upstream;
-        let entry_cfg = self.entry_cfg(ctx);
         let mut next = EntryState::build_with(current.states.clone(), accounts, names, &entry_cfg);
         if next.candidates.is_empty() {
             anyhow::bail!(
@@ -356,13 +349,5 @@ impl EntryApp {
         *self.inner.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
         tracing::info!("[entry] 模型列表刷新完成：{n} 个对外名");
         Ok(n)
-    }
-
-    /// 本次刷新使用的入口设置（白名单/主模型字段）。
-    fn entry_cfg(&self, ctx: &ReloadCtx) -> EntrySettings {
-        let entry_svc = o2a_config::load_config_at(&ctx.engine.config_path)
-            .into_iter()
-            .find(|s| s.is_entry());
-        entry_settings_for(&ctx.engine, entry_svc.as_ref(), &ctx.accounts)
     }
 }

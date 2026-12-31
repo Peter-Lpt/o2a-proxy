@@ -41,11 +41,12 @@ pub fn one_shot_client(cfg: &ProxySettings, timeout: Duration) -> Option<reqwest
         .ok()
 }
 
-/// 把生效代理挂到 builder 上；关闭或地址非法时原样返回（直连）。
+/// 关闭时保留原生环境代理，显式地址非法时按启动日志承诺回退直连。
 pub fn apply_proxy(builder: reqwest::ClientBuilder, cfg: &ProxySettings) -> reqwest::ClientBuilder {
     match effective(cfg) {
         Ok(Some(proxy)) => builder.proxy(proxy),
-        Ok(None) | Err(_) => builder,
+        Ok(None) => builder,
+        Err(_) => builder.no_proxy(),
     }
 }
 
@@ -53,15 +54,11 @@ pub fn apply_proxy(builder: reqwest::ClientBuilder, cfg: &ProxySettings) -> reqw
 /// 避免「以为走了代理」这种静默——它会让排障无从下手。
 pub fn log_effective_proxy(cfg: &ProxySettings) {
     LOGGED.call_once(|| match effective(cfg) {
-        Ok(Some(_)) => tracing::info!(
-            "[proxy] 上游出网代理: {}（no_proxy: {}）",
-            cfg.url,
-            cfg.no_proxy.join(",")
-        ),
+        Ok(Some(_)) => tracing::info!("[proxy] 已启用上游出网代理，{} 项例外", cfg.no_proxy.len()),
         Ok(None) => tracing::info!(
             "[proxy] 未配置上游出网代理：直连（reqwest 只认 *_PROXY 环境变量，不读 Windows 系统代理设置）"
         ),
-        Err(e) => tracing::warn!("[proxy] 代理地址 {:?} 不可用（{e}），按直连处理", cfg.url),
+        Err(_) => tracing::warn!("[proxy] 代理地址不可用，按直连处理"),
     });
 }
 

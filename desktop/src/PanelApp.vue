@@ -1,19 +1,37 @@
 <template>
   <div class="popover">
-    <!-- 配置/密钥读取失败时给常驻提示：面板此时显示的是空配置，不能让人误以为配置丢了 -->
-    <div v-if="configLoadError" class="load-error" :title="configLoadError">
-      <Icon name="alert" :size="11" />
-      <span>配置读取失败：{{ configLoadError }}（此时不会写入；请修复 config.json / auth.json 或从 .bak 恢复）</span>
-      <button type="button" class="btn btn-sm" @click="reloadConfigFromDisk">重试</button>
+    <div v-if="configLoadError || configSaveError" class="load-error" role="alert">
+      <span>{{ configLoadError || configSaveError }}</span>
+      <div>
+        <button type="button" class="btn btn-sm" @click="showConfigLocation">文件位置</button>
+        <button v-if="canRestore" type="button" class="btn btn-sm" :disabled="recovering" @click="requestRecovery(true)">恢复备份</button>
+        <button v-if="configLoadError" type="button" class="btn btn-sm" :disabled="recovering" @click="requestRecovery(false)">{{ recovering ? "处理中…" : "重新读取" }}</button>
+        <button v-else type="button" class="btn btn-sm" :disabled="saving" @click="saveConfig()">重试保存</button>
+      </div>
     </div>
-    <header class="head">
+    <div v-else-if="statusFailed" class="load-error" role="alert">
+      <span>无法读取代理状态，当前显示的信息可能已过期。</span>
+      <div><button class="btn btn-sm" @click="loadStatus()">重试</button></div>
+    </div>
+    <div v-else-if="failedProxy" class="load-error proxy-failure" role="alert">
+      <span>{{ failedProxy.label }} · {{ failedProxy.reason }}。请检查端口和配置。</span>
+      <div>
+        <button class="btn btn-sm" @click="dismissProxy(failedProxy.id)">关闭</button>
+        <button class="btn btn-sm" @click="openHelp">诊断</button>
+        <button class="btn btn-sm" :disabled="retryingProxy || saving" @click="retryProxy">{{ retryingProxy ? "正在启动…" : "重新启动" }}</button>
+      </div>
+    </div>
+    <header class="head" :inert="saving || recovering">
       <div class="brand">
         <span class="logo"><Icon name="swap" :size="15" /></span>
         <div class="brand-txt">
           <div class="title">o2a-proxy</div>
           <!-- 状态行：胶囊点 + 状态字 · 竖线 · 端口串。运行态才上色，停止时整行转灰，
                比原来「一行文字 + 右侧一颗孤立信号灯」更好读，也少一个悬浮元素。 -->
-          <div class="sub" id="headSub" :title="headSubTitle">
+          <div v-if="unavailable || statusFailed" class="sub" id="headSub">
+            <span>{{ unavailable ? "等待恢复配置" : "服务状态未知" }}</span>
+          </div>
+          <div v-else class="sub" id="headSub" :title="headSubTitle">
             <span class="state" :class="headOrbCls" :title="headOrbTitle">
               <span class="d"></span>{{ headStateText }}
             </span>
@@ -28,7 +46,7 @@
         <button class="icon-btn" :title="themeTitle" @click="onToggleTheme">
           <Icon :name="themeIcon" :size="14" />
         </button>
-        <button class="icon-btn" title="添加服务" @click="addService"><Icon name="plus" :size="14" /></button>
+        <button class="icon-btn" title="添加服务" :disabled="unavailable" @click="addService"><Icon name="plus" :size="14" /></button>
         <button
           class="icon-btn"
           :title="floatService ? '为「' + floatService + '」开启悬浮看板' : '开启全部悬浮看板'"
@@ -47,10 +65,10 @@
           </button>
           <Transition name="morefade">
             <div v-if="moreOpen" class="more-menu" role="menu" @keydown.esc.stop="closeMore">
-              <button class="more-item" role="menuitem" @click="openIO('import')">
+              <button class="more-item" role="menuitem" :disabled="unavailable" @click="openIO('import')">
                 <Icon name="upload" :size="12" /><span>导入配置…</span>
               </button>
-              <button class="more-item" role="menuitem" @click="openIO('export')">
+              <button class="more-item" role="menuitem" :disabled="unavailable" @click="openIO('export')">
                 <Icon name="download" :size="12" /><span>导出配置…</span>
               </button>
               <div class="more-sep" role="separator"></div>
@@ -66,7 +84,7 @@
       </div>
     </header>
 
-    <div v-show="page !== 'agents' && page !== 'accounts'" class="svc-bar">
+    <div v-show="!unavailable && page !== 'agents' && page !== 'accounts'" class="svc-bar" :inert="saving || recovering">
       <div class="svc-tabs-zone">
         <Transition name="swapfade">
           <div v-if="!useListView" class="svc-tabs" ref="svcTabs" @mousedown="onTabsDown" @wheel.prevent="onTabsWheel" @scroll="onTabsScroll">
@@ -130,20 +148,25 @@
     </Transition>
 
 
-    <nav class="tabs">
+    <nav class="tabs" :inert="saving || recovering">
       <button class="tab" :class="{ active: page === 'stats' }" @click="goPage('stats')">统计</button>
       <button class="tab" :class="{ active: page === 'config' }" @click="goPage('config')">
         配置
-        <span v-if="dirty" class="tab-dirty" role="status" :title="dirtyCount + ' 处改动未保存'"></span>
+        <span v-if="dirty && !unavailable" class="tab-dirty" role="status" :title="dirtyCount + ' 处改动未保存'"></span>
       </button>
       <button class="tab" :class="{ active: page === 'accounts' }" @click="goPage('accounts')">账号</button>
       <button class="tab" :class="{ active: page === 'agents' }" @click="goPage('agents')">Agent</button>
     </nav>
 
-    <main ref="panelMain">
+    <main ref="panelMain" :inert="saving || recovering">
       <KeepAlive>
         <AgentsView v-if="page === 'agents'" />
       </KeepAlive>
+      <section v-if="unavailable && page !== 'agents'" class="panel active">
+        <h3>等待恢复配置</h3>
+        <p>配置尚未读取，暂时无法管理服务、账号和代理统计。请按顶部提示修复文件。仍可在 Agent 页查看本机会话用量。</p>
+      </section>
+      <template v-if="!unavailable">
       <!-- 统计（拆分为 views/StatsView.vue） -->
       <section v-show="page === 'stats'" class="panel stats-panel" :class="{ active: page === 'stats' }">
         <StatsView :theme="theme" @add-service="addService" @go-accounts="goAccounts" />
@@ -178,12 +201,13 @@
       </section>
       <!-- 账号（拆分为 views/AccountsView.vue） -->
       <section v-show="page === 'accounts'" class="panel" :class="{ active: page === 'accounts' }">
-        <AccountsView :acc-stats="accStats" :acc-stats-state="accStatsState" @save="saveConfig()" />
+        <AccountsView :save-errors="saveErrors" :acc-stats="accStats" :acc-stats-state="accStatsState" @save="saveConfig()" />
       </section>
+      </template>
     </main>
 
     <footer class="foot">
-      <span>o2a-proxy · v0.5.0</span>
+      <span>o2a-proxy · v{{ version }}</span>
       <button class="link-btn" @click="quitApp">退出应用</button>
     </footer>
     <div
@@ -198,7 +222,8 @@
       <button v-if="toastAction" class="toast-act" @click="onToastAction">{{ toastAction.label }}</button>
       <button v-if="toast && toastAction" class="toast-x" @click="dismissToast">×</button>
     </div>
-    <HelpDialog :open="helpOpen" @close="helpOpen = false" />
+    <HelpDialog :open="helpOpen" :config-ready="!!revision && !configLoadError" :save-failed="!!configSaveError"
+      :status-ready="statusReady" :has-proxy-failure="!!failedProxy" @close="helpOpen = false" />
     <ConfigIODialog :open="ioOpen" :mode="ioMode" @close="ioOpen = false" />
     <LogView :open="logOpen" @close="logOpen = false" />
     <ConfirmDialog
@@ -295,6 +320,8 @@ import {
   isEntryService,
   isReservedServiceKey,
 } from "./stores/entryShape";
+import { version } from "../package.json";
+import { isEndpointValid } from "./stores/diagnostics";
 import { normalizeAccountDefaults } from "./stores/accountDefaults";
 import EntryView from "./views/EntryView.vue";
 import {
@@ -364,6 +391,43 @@ function onTabsWheel(e: WheelEvent) {
 const offError = ref("");
 /** 配置/密钥读取失败的原因（非空时面板顶部常驻横幅，避免"看起来配置是空的"）。 */
 const configLoadError = ref("");
+const configSaveError = ref("");
+const recovering = ref(false);
+const canRestore = ref(false);
+const revision = ref<string>();
+const unavailable = computed(() => revision.value === undefined && !!configLoadError.value);
+watch(dirty, changed => { if (!changed) configSaveError.value = ""; });
+
+function configFailure(error: unknown, operation: "read" | "write" | "restore") {
+  // File/parser errors can contain paths or excerpts of private values.
+  const code = errText(error).match(/^\[([A-Z_]+)\]/)?.[1];
+  configSaveError.value = "";
+  canRestore.value = code === "CONFIG_INVALID";
+  if (code === "CONFIG_INVALID") {
+    configLoadError.value = "配置或凭据损坏，已阻止写入。请修复 config.json 和 auth.json，或恢复成对备份。";
+  } else if (code === "RECOVERY_FAILED") {
+    configLoadError.value = "上次保存中断，自动恢复失败。已阻止写入。保留目录内的临时文件与备份，检查权限和磁盘空间后重新读取。";
+  } else if (code === "BACKUP_INVALID" || operation === "restore") {
+    configLoadError.value = "备份不可用或恢复失败。已阻止写入，请检查目录权限，或手动恢复同一版本的配置和凭据后重新读取。";
+  } else if (code === "CONFIG_CONFLICT") {
+    configLoadError.value = "其他实例已修改配置。当前编辑仍保留，请先导出要保留的修改，再重新读取磁盘版本。";
+  } else {
+    const hint = code === "CONFIG_BUSY" ? "其他实例正在操作配置，请稍后重试。" : "请检查配置目录权限和磁盘空间。";
+    if (operation === "write") configSaveError.value = "保存失败，当前编辑仍保留。" + hint;
+    else configLoadError.value = "读取失败，已阻止写入。" + hint;
+  }
+}
+
+async function showConfigLocation() {
+  try {
+    const location = await api.getConfigLocation();
+    askConfirm("配置文件位置", location.base || location.config, () => {
+      api.openConfigFile().catch(() => showToast("无法打开配置文件，请检查文件权限", "error"));
+    }, "打开配置", "primary");
+  } catch {
+    showToast("无法获取配置路径，请检查应用数据目录", "error");
+  }
+}
 /** 保存/校验失败时逐条列出的问题（配置页顶部渲染，改一条少一条）。 */
 const saveErrors = ref<string[]>([]);
 
@@ -399,7 +463,7 @@ const themeTitle = computed(() =>
     ? "跟随系统（点击切为深色）"
     : theme.value === "dark"
       ? "切换到浅色"
-      : "切换到深色"
+      : "切换为跟随系统"
 );
 function emitTheme() {
   emit("o2a-theme", theme.value).catch(() => {});
@@ -630,7 +694,7 @@ function selectAll() {
 }
 function goPage(p: "stats" | "config" | "accounts" | "agents") {
   if (p === page.value) return;
-  if (dirty.value) {
+  if (dirty.value && !unavailable.value) {
     askUnsaved(
       // 保留：先落盘（失败就停在原页，不带着未保存状态跳走）
       async () => {
@@ -1001,15 +1065,19 @@ const runningList = computed(() =>
 );
 // ---------- 服务身份 id（id 化；生成/补齐移至 stores/config.ts） ----------
 
-async function loadConfig() {
+async function loadConfig(expectedRevision?: string) {
   try {
     const prev = selectedSvc.value;
-    configLoadError.value = "";
     const prevEntry = selected.value === "__entry__"; // 聚合选中：重载后保持，不走服务重新关联
     const prevId = prev?.id || null;
     const prevName = prev?.comment || (prevEntry || selected.value === ALL ? null : selected.value);
     const prevPort = prev?.listen_address;
-    const c = await api.getConfig();
+    const { _o2aRevision, ...c } = await api.getConfig();
+    if (typeof _o2aRevision !== "string") throw new Error("[CONFIG_IO]");
+    if (expectedRevision !== undefined && expectedRevision !== _o2aRevision) {
+      throw new Error("[CONFIG_CONFLICT]");
+    }
+    revision.value = _o2aRevision;
     invalidateQuota();
     Object.keys(cfg).forEach((k) => delete (cfg as any)[k]);
     Object.assign(cfg, c || {});
@@ -1049,17 +1117,38 @@ async function loadConfig() {
       selectedSvc.value = null;
     }
   } catch (e) {
-    // 同一条错误只进常驻横幅（读取成功即自动消失），不再叠一条 toast
-    configLoadError.value = errText(e);
+    configFailure(e, "read");
+    if (expectedRevision !== undefined) configLoadError.value = "已保存，重新读取未完成。" + configLoadError.value;
+    return false;
   }
+  configLoadError.value = configSaveError.value = "";
+  canRestore.value = false;
   snapCfg();
   restartOnlySnapshot = restartOnlySignature();
+  return true;
 }
 
-/** 修复磁盘文件后手动重试读取（loadConfig 成功即自动清除横幅）。 */
-async function reloadConfigFromDisk() {
-  await loadConfig();
-  await loadStatus();
+function requestRecovery(restore: boolean) {
+  async function run() {
+    if (recovering.value || saving.value) return;
+    recovering.value = true;
+    try {
+      if (restore) await api.restoreConfigBackup();
+      if (await loadConfig()) {
+        await loadStatus();
+        showToast(restore ? "已从备份恢复配置和凭据" : "已重新读取配置和凭据", "success");
+      }
+    } catch (e) {
+      configFailure(e, "restore");
+    } finally {
+      recovering.value = false;
+    }
+  }
+  if (restore || (!unavailable.value && dirty.value)) {
+    askConfirm(restore ? "恢复配置和凭据？" : "重新读取磁盘版本？",
+      (restore ? "将使用同一版本的备份替换磁盘上的配置与凭据。" : "") +
+      "重新读取后，未保存的修改将丢失。", run, restore ? "恢复备份" : "重新读取");
+  } else void run();
 }
 
 // 配置位置应用/恢复后（ServicesView）重新加载配置与状态
@@ -1141,14 +1230,62 @@ function syncServiceIdsFromStatus() {
   }
 }
 
+type FailedProxy = { id: string; label: string; reason: string; entry: boolean };
+const proxyFailures = ref<FailedProxy[]>([]);
+const failedProxy = computed(() => proxyFailures.value[0]);
+const retryingProxy = ref(false);
+const statusReady = ref(false);
+const statusFailed = ref(false);
+let statusRequest = 0, settledStatus = 0;
+function dismissProxy(id: string) {
+  proxyFailures.value = proxyFailures.value.filter(row => row.id !== id);
+}
+function reportProxy(id: string, reason: string) {
+  const entry = isEntryRow(id) || id === entryServiceIdOf(cfg.services, entryCfg.value);
+  const label = entry ? "聚合入口" : serviceList.value.find(s => s.id === id)?.comment || "代理";
+  dismissProxy(id);
+  proxyFailures.value.push({ id, label, entry, reason });
+  void loadStatus();
+}
+async function retryProxy() {
+  const failure = failedProxy.value;
+  if (!failure || retryingProxy.value) return;
+  if (dirty.value) {
+    showToast("请先保存或丢弃修改，再重新启动代理", "error");
+    return;
+  }
+  retryingProxy.value = true;
+  try {
+    if (failure.entry) await api.startEntry();
+    else await api.startService(failure.id);
+    proxyFailures.value = proxyFailures.value.filter(row => row !== failure);
+    showToast("已请求启动，正在检查状态", "info");
+    await loadStatus();
+  } catch {
+    showToast("启动失败，请检查端口冲突和账号配置", "error");
+  } finally {
+    retryingProxy.value = false;
+  }
+}
 async function loadStatus() {
+  const request = ++statusRequest;
   try {
     const s = await api.getStatus();
+    if (request < settledStatus) return;
+    settledStatus = request;
+    statusFailed.value = false;
+    statusReady.value = true;
     Object.keys(status).forEach((k) => delete (status as any)[k]);
     Object.assign(status, s);
     syncServiceIdsFromStatus();
-  } catch (e) {
-    toastError("读取状态失败", e);
+    if (proxyFailures.value.length) {
+      proxyFailures.value = proxyFailures.value.filter(row => !(row.entry ? entryRunning.value : runningMap.value[row.id]));
+    }
+  } catch {
+    if (request < settledStatus) return;
+    settledStatus = request;
+    statusFailed.value = true;
+    statusReady.value = false;
   }
 }
 
@@ -1163,6 +1300,11 @@ async function onToggleFloat() {
 }
 
 function addService() {
+  if (!cfg.accounts?.length) {
+    goAccounts();
+    showToast("请先新建并保存上游账号，再添加服务", "info");
+    return;
+  }
   cfg.services = cfg.services || [];
   const used = new Set(
     (cfg.services || [])
@@ -1298,7 +1440,15 @@ function validateConfigList(): string[] {
       if (!Number.isInteger(mt) || mt < 1) errs.push(`服务「${comment}」的 max_tokens 无效`);
     }
   }
+  const endpointNames = {
+    openai_url: "OpenAI", anthropic_url: "Anthropic", image_url: "图片",
+    video_url: "视频", speech_url: "语音合成", transcription_url: "语音识别",
+  };
   for (const a of cfg.accounts || []) {
+    for (const [field, label] of Object.entries(endpointNames)) {
+      const url = String(a[field] || "").trim();
+      if (url && !isEndpointValid(url)) errs.push(`账号「${a.name || a.id}」的 ${label} 端点需为完整 HTTP 或 HTTPS 地址，不能内嵌用户名或密码`);
+    }
     if (!String(a.name || "").trim()) errs.push("账号名称不能为空");
     if (
       !String(a.openai_url || "").trim() &&
@@ -1590,16 +1740,20 @@ let restartOnlySnapshot = "";
  * 3. 热重载失败必须显式报 error —— 「配置已写入」不等于「已生效」，说半句真话最坑人。
  */
 async function saveConfig(): Promise<boolean> {
-  if (saving.value) return false;
+  if (saving.value || recovering.value) return false;
+  if (revision.value === undefined || configLoadError.value) {
+    showToast("请先成功读取配置，再保存修改", "error");
+    return false;
+  }
   saving.value = true;
   try {
-    return await saveConfigInner();
+    return await saveConfigInner(revision.value);
   } finally {
     saving.value = false;
   }
 }
 
-async function saveConfigInner(): Promise<boolean> {
+async function saveConfigInner(expectedRevision: string): Promise<boolean> {
   // 保存前先提交 comment draft 与 models_map 草稿
   if (!commitComment() || !commitModelsMap()) {
     setSaveErrors([commentErr.value || "别名映射 models_map 格式有误，请检查后再保存"]);
@@ -1609,10 +1763,7 @@ async function saveConfigInner(): Promise<boolean> {
   const errList = validateConfigList();
   if (errList.length) {
     setSaveErrors(errList);
-    showToast(
-      errList.length === 1 ? errList[0] : `配置有 ${errList.length} 处问题，见配置页顶部列表`,
-      "error"
-    );
+    if (page.value === "stats" || page.value === "agents") showToast(errList[0], "error");
     return false;
   }
   saveErrors.value = [];
@@ -1629,8 +1780,8 @@ async function saveConfigInner(): Promise<boolean> {
   const entryWasEnabled = !!entryCfg.value.enabled;
   try {
     const removed = computeRemovedServices(status.services || [], cfg.services || []);
-    await api.saveConfig(cfg);
-    await loadConfig();
+    const savedRevision = await api.saveConfig(cfg, expectedRevision);
+    if (!await loadConfig(savedRevision)) return false;
     await loadStatus();
     loadAccountStats();
     for (const n of removed) {
@@ -1687,7 +1838,7 @@ async function saveConfigInner(): Promise<boolean> {
     snapCfg();
     return true;
   } catch (e) {
-    toastError("保存失败", e);
+    configFailure(e, "write");
     return false;
   }
 }
@@ -1784,6 +1935,7 @@ function startHeartbeat() {
 // document.hidden（WebView2 窗口隐藏时可见性置位）双保险；
 // 变为可见时立即刷新一轮，不等下一个轮询周期。
 const panelVisible = ref(!document.hidden);
+const proxyListeners: Array<() => void> = [];
 let unlistenPanel: (() => void) | null = null;
 // 模型列表只在面板首次可见时预热一次：避免启动即发 /models 请求
 // （端点不可达时白白占用 8s 阻塞线程），面板隐藏期间不预热。
@@ -1869,16 +2021,13 @@ onMounted(async () => {
     (f) => (unlistenPanel = f)
   );
   // 引擎子进程启动失败（异步回报：start_service 即返回，失败由监视线程推送）
-  listen<{ id: string; message: string }>("proxy-start-failed", (e) => {
-    const msg = e.payload.message || `服务 ${e.payload.id} 启动失败`;
-    showToast(msg, "error");
-    offError.value = msg;
-    loadStatus();
-  }).catch(() => {});
-  // 运行中的引擎退出（含用户停止）：刷新状态即可
-  listen<{ id: string }>("proxy-stopped", () => {
-    loadStatus();
-  }).catch(() => {});
+  listen<{ id: string }>("proxy-start-failed", ({ payload }) => {
+    reportProxy(payload.id, "启动失败");
+  }).then(stop => proxyListeners.push(stop)).catch(() => showToast("无法监听代理启动状态", "error"));
+  listen<{ id: string; message?: string }>("proxy-stopped", ({ payload }) => {
+    if (payload.message) reportProxy(payload.id, "代理意外退出");
+    else void loadStatus();
+  }).then(stop => proxyListeners.push(stop)).catch(() => showToast("无法监听代理退出状态", "error"));
   document.addEventListener("visibilitychange", onVisibilityChange);
   document.addEventListener("keydown", onGlobalKeydown);
   document.addEventListener("pointerdown", onDocPointerDown, true);
@@ -1896,6 +2045,7 @@ onMounted(async () => {
 });
 onUnmounted(() => {
   unlistenPanel?.();
+  proxyListeners.forEach(stop => stop());
   document.removeEventListener("visibilitychange", onVisibilityChange);
   document.removeEventListener("keydown", onGlobalKeydown);
   document.removeEventListener("pointerdown", onDocPointerDown, true);

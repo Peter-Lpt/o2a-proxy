@@ -272,7 +272,7 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, mut req: Request) -> Res
     // Images 只接入 `/images/generations`（JSON）；edits / variations 是 multipart 端点，
     // 不支持也不按请求体形状猜。需要编辑时用 generations 的 `image` 字段。
     if crate::image::is_image_family_path(&path) && !crate::image::is_images_path(&path) {
-        tracing::warn!("[entry] 不支持的图片端点 POST '{path}'：仅支持 /v1/images/generations");
+        tracing::warn!("[entry] 不支持的图片端点 POST：仅支持 /v1/images/generations");
         return entry_error(err(
             StatusCode::NOT_FOUND,
             format!(
@@ -282,9 +282,7 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, mut req: Request) -> Res
         ));
     }
     if crate::video::is_video_path(&path) && !crate::video::is_video_create_path(&path) {
-        tracing::warn!(
-            "[entry] 不支持的视频端点 POST '{path}'：仅支持 POST /v1/videos 与 GET 查询"
-        );
+        tracing::warn!("[entry] 不支持的视频端点 POST：仅支持 POST /v1/videos 与 GET 查询");
         return entry_error(err(
             StatusCode::NOT_FOUND,
             format!(
@@ -297,7 +295,7 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, mut req: Request) -> Res
         && !crate::audio::is_audio_speech_path(&path)
         && !crate::audio::is_audio_multipart_path(&path)
     {
-        tracing::warn!("[entry] 不支持的音频端点 POST '{path}'");
+        tracing::warn!("[entry] 不支持的音频端点 POST");
         return entry_error(err(
             StatusCode::NOT_FOUND,
             format!(
@@ -310,9 +308,7 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, mut req: Request) -> Res
     // 入口没有这些协议，若继续走「未知路径 → 按请求体形状」会把非对话请求静默当成
     // chat/responses 打到上游（客户端只会拿到上游的怪异报错，统计里还多一条无意义记录）。
     if let Some(marker) = unsupported_endpoint(&path) {
-        tracing::warn!(
-            "[entry] 不支持的上游端点 POST '{path}'（命中 '{marker}'）：直接 404，不转发"
-        );
+        tracing::warn!("[entry] 不支持的上游端点 POST（命中 '{marker}'）：直接 404，不转发");
         return entry_error(err(
             StatusCode::NOT_FOUND,
             format!(
@@ -365,7 +361,7 @@ async fn handle_entry(State(app): State<Arc<EntryApp>>, mut req: Request) -> Res
         && payload.get("messages").is_none()
     {
         tracing::warn!(
-            "[entry] 遗留文本补全请求 POST '{path}'（body 带 prompt、无 messages）：不支持，返回 404"
+            "[entry] 遗留文本补全请求 POST（body 带 prompt、无 messages）：不支持，返回 404"
         );
         return entry_error(err(
             StatusCode::NOT_FOUND,
@@ -391,7 +387,7 @@ use /v1/chat/completions (or /v1/messages)"
     // 其它未知路径保持「按请求体形状判定」的兼容行为，但不再静默：记路径与判定结果。
     if !entry_known_path(&path) {
         tracing::warn!(
-            "[entry] 未知 POST 路径 '{path}'：按请求体形状判定为入站协议 {}，按兼容行为转发",
+            "[entry] 未知 POST 路径：按请求体形状判定为入站协议 {}，按兼容行为转发",
             proto.as_str()
         );
     }

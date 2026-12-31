@@ -65,6 +65,7 @@
 import { nextTick, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import { api } from "../api";
+import { redactLog } from "../stores/diagnostics";
 import { showToast } from "../stores/ui";
 
 const props = defineProps<{ open: boolean }>();
@@ -91,15 +92,18 @@ function fmtSize(n: number) {
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
+let requestId = 0;
 async function load(name?: string) {
+  const id = ++requestId;
   loading.value = true;
   err.value = "";
   try {
     const r: any = await api.readProxyLog(name);
+    if (id !== requestId) return;
     dir.value = r?.dir || "";
     files.value = (r?.files || []) as LogFile[];
     if (name) {
-      text.value = String(r?.text || "");
+      text.value = redactLog(String(r?.text || ""));
       truncated.value = !!r?.truncated;
       active.value = name;
       await nextTick();
@@ -109,10 +113,10 @@ async function load(name?: string) {
       truncated.value = false;
       active.value = "";
     }
-  } catch (e: any) {
-    err.value = `读取日志失败：${String(e?.message || e)}`;
+  } catch {
+    if (id === requestId) err.value = "读取日志失败，请确认文件存在且可读";
   } finally {
-    loading.value = false;
+    if (id === requestId) loading.value = false;
   }
 }
 
@@ -128,7 +132,7 @@ function reload() {
 async function copyText() {
   try {
     await navigator.clipboard.writeText(text.value);
-    showToast("日志已复制", "success");
+    showToast("已复制显示内容，分享前请再次检查隐私", "success");
   } catch {
     showToast("复制失败：剪贴板权限被拒绝", "error");
     preEl.value?.focus();
@@ -155,7 +159,11 @@ function onTab(e: KeyboardEvent) {
 watch(
   () => props.open,
   (v) => {
-    if (!v) return;
+    if (!v) {
+      requestId++;
+      text.value = "";
+      return;
+    }
     nextTick(() => boxEl.value?.focus());
     load();
   }

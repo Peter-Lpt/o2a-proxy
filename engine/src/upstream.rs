@@ -31,6 +31,7 @@ const ERROR_CHAIN_DEPTH: usize = 8;
 pub enum UpstreamFailure {
     /// 响应头等待超时（上游接受连接但不回响应）。
     Headers,
+    InvalidRequest,
     /// 非流式响应体读取超时（上游开始回但不再推进）。
     Body,
     /// 流式首字节超时（连接建立但流不启动）。
@@ -43,13 +44,17 @@ pub enum UpstreamFailure {
     /// `chain` 是 `.source()` 递归链（只进日志）。只留顶层文案时，
     /// 「error sending request for url (…)」看不出是 DNS、TLS 还是连接被拒，
     /// 这类失败只能靠外部抓包才能定位。
-    Send { msg: String, chain: String },
+    Send {
+        msg: String,
+        chain: String,
+    },
 }
 
 impl UpstreamFailure {
     /// 客户端可见文案；同一字符串进统计 `error` 字段，便于日志与账单对齐。
     pub fn message(&self) -> String {
         match self {
+            Self::InvalidRequest => "invalid upstream request".to_string(),
             Self::Headers => "upstream response header timeout (120s)".to_string(),
             Self::Body => "upstream body read timeout (300s)".to_string(),
             Self::FirstByte => "upstream stream first byte timeout (120s)".to_string(),
@@ -75,10 +80,15 @@ impl UpstreamFailure {
     }
 
     /// 从 reqwest 错误构造：顶层文案进 `msg`，递归 source 链进 `chain`。
-    pub fn from_send(e: &reqwest::Error) -> Self {
+    pub fn from_send(e: reqwest::Error) -> Self {
+        if e.is_builder() || e.is_redirect() {
+            return Self::InvalidRequest;
+        }
+        // Do not log query strings, signed media URLs or proxy userinfo.
+        let e = e.without_url();
         Self::Send {
             msg: e.to_string(),
-            chain: error_chain(e),
+            chain: clip(&error_chain(&e), 512).to_owned(),
         }
     }
 
@@ -116,7 +126,7 @@ pub fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
 pub async fn send_timed(rb: reqwest::RequestBuilder) -> Result<reqwest::Response, UpstreamFailure> {
     match tokio::time::timeout(HEADERS_TIMEOUT, rb.send()).await {
         Ok(Ok(resp)) => Ok(resp),
-        Ok(Err(e)) => Err(UpstreamFailure::from_send(&e)),
+        Ok(Err(e)) => Err(UpstreamFailure::from_send(e)),
         Err(_) => Err(UpstreamFailure::Headers),
     }
 }
@@ -125,7 +135,7 @@ pub async fn send_timed(rb: reqwest::RequestBuilder) -> Result<reqwest::Response
 pub async fn read_body_timed(up: reqwest::Response) -> Result<Bytes, UpstreamFailure> {
     match tokio::time::timeout(BODY_TIMEOUT, up.bytes()).await {
         Ok(Ok(b)) => Ok(b),
-        Ok(Err(e)) => Err(UpstreamFailure::Read(e.to_string())),
+        Ok(Err(e)) => Err(UpstreamFailure::Read(e.without_url().to_string())),
         Err(_) => Err(UpstreamFailure::Body),
     }
 }
@@ -147,6 +157,7 @@ pub async fn next_chunk_bounded(
     up: &mut reqwest::Response,
     first_chunk_seen: bool,
     interval: Duration,
+    pending: usize,
 ) -> Result<Option<Bytes>, UpstreamFailure> {
     let timeout = if first_chunk_seen {
         interval
@@ -155,8 +166,20 @@ pub async fn next_chunk_bounded(
     };
     match tokio::time::timeout(timeout, up.chunk()).await {
         Ok(Ok(None)) => Ok(None),
-        Ok(Ok(Some(b))) => Ok(Some(b)),
-        Ok(Err(e)) => Err(UpstreamFailure::Read(e.to_string())),
+        Ok(Ok(Some(b))) => {
+            // Avoid unbounded allocation on a peer that never sends a newline.
+            const MAX_LINE: usize = 16 * 1024 * 1024;
+            if pending.saturating_add(b.len()) > MAX_LINE {
+                let mut lines = b.split(|&byte| byte == b'\n');
+                if pending + lines.next().unwrap_or_default().len() > MAX_LINE
+                    || lines.any(|line| line.len() > MAX_LINE)
+                {
+                    return Err(UpstreamFailure::Read("SSE line exceeds 16 MiB".into()));
+                }
+            }
+            Ok(Some(b))
+        }
+        Ok(Err(e)) => Err(UpstreamFailure::Read(e.without_url().to_string())),
         Err(_) => Err(if first_chunk_seen {
             UpstreamFailure::Read("upstream read timeout".to_string())
         } else {
@@ -168,6 +191,39 @@ pub async fn next_chunk_bounded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_requests_exclude_signed_urls_and_invalid_headers_are_permanent() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/sensitive-path?token=sk-test-secret",
+            listener.local_addr().unwrap()
+        );
+        drop(listener);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let failure = send_timed(client.get(&url)).await.unwrap_err();
+        for text in [failure.message(), failure.detail()] {
+            assert!(!text.contains("sensitive-path"));
+            assert!(!text.contains("sk-test-secret"));
+        }
+        let invalid = send_timed(client.get(&url).header("bad", "illegal\nheader"))
+            .await
+            .unwrap_err();
+        assert!(!invalid.transient());
+    }
+
+    #[tokio::test]
+    async fn unfinished_oversized_sse_line_is_rejected() {
+        let mut response = reqwest::Response::from(axum::http::Response::new("x"));
+        let result = next_chunk_bounded(
+            &mut response,
+            true,
+            Duration::from_secs(1),
+            16 * 1024 * 1024,
+        )
+        .await;
+        assert!(matches!(result, Err(UpstreamFailure::Read(_))));
+    }
 
     #[test]
     fn clip_respects_char_boundaries() {

@@ -29,6 +29,7 @@ pub struct Event {
     pub read: i64,
     pub write: i64,
     pub session: String,
+    pub missing: [bool; 4],
 }
 
 impl Event {
@@ -59,7 +60,8 @@ fn digest(data: impl AsRef<[u8]>) -> String {
 
 fn label(raw: &str) -> String {
     if raw.len() > 192
-        || raw.starts_with("sk-")
+        || raw.trim().to_ascii_lowercase().starts_with("sk-")
+        || raw.to_ascii_lowercase().contains("bearer ")
         || !raw
             .chars()
             .all(|c| c.is_alphanumeric() || "-_.:@/+()[]# ".contains(c))
@@ -369,6 +371,7 @@ pub fn scan(kind: &str, path: &Path, cache_dir: &Path) -> Result<Scan, String> {
     let failed = AtomicUsize::new(0);
     let skipped = AtomicUsize::new(0);
     let limited = AtomicBool::new(false);
+    let cache_failed = AtomicBool::new(false);
     let bytes = AtomicU64::new(0);
     let cache_size = Mutex::new(cache_size);
     let next = AtomicUsize::new(0);
@@ -391,47 +394,51 @@ pub fn scan(kind: &str, path: &Path, cache_dir: &Path) -> Result<Scan, String> {
                     let path = &paths[i];
                     let cp = cache_dir.join(&keys[i]);
                     let mut idx = cached(&cp).unwrap_or_default();
-                    let Ok(s) = stamp(path, db) else {
-                        failed.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    };
-                    if idx.stamp.as_ref() != Some(&s) {
-                        let update = if db {
-                            database::read(kind, path, &mut idx, &mut bytes_read)
-                        } else if kind == "gemini" && path.extension().is_some_and(|s| s == "json")
-                        {
-                            extra::gemini(path, &mut idx, &mut bytes_read)
-                        } else {
-                            update_log(kind, path, &mut idx, &s, &mut bytes_read, deadline)
-                        };
-                        if update.is_err() {
+                    match stamp(path, db) {
+                        Err(_) => {
                             failed.fetch_add(1, Ordering::Relaxed);
-                            idx = cached(&cp).unwrap_or_default();
-                        } else {
-                            idx.stamp = Some(s);
-                            let old = cp.metadata().map_or(0, |m| m.len());
-                            let buf = serde_json::to_vec(&idx).unwrap_or_default();
-                            let mut size = cache_size.lock().unwrap_or_else(|e| e.into_inner());
-                            let new = size.saturating_sub(old) + buf.len() as u64;
-                            let saved = !buf.is_empty()
-                                && new <= MAX_CACHE
-                                && (|| -> io::Result<()> {
-                                    let mut file = tempfile::NamedTempFile::new_in(cache_dir)?;
-                                    std::io::Write::write_all(&mut file, &buf)?;
-                                    file.persist(&cp)?;
-                                    Ok(())
-                                })()
-                                .is_ok();
-                            if saved {
-                                *size = new;
+                        }
+                        Ok(s) if idx.stamp.as_ref() == Some(&s) => {}
+                        Ok(s) => {
+                            let update = if db {
+                                database::read(kind, path, &mut idx, &mut bytes_read)
+                            } else if kind == "gemini"
+                                && path.extension().is_some_and(|s| s == "json")
+                            {
+                                extra::gemini(path, &mut idx, &mut bytes_read)
                             } else {
-                                limited.store(true, Ordering::Relaxed);
+                                update_log(kind, path, &mut idx, &s, &mut bytes_read, deadline)
+                            };
+                            if update.is_err() {
+                                failed.fetch_add(1, Ordering::Relaxed);
+                                idx = cached(&cp).unwrap_or_default();
+                            } else {
+                                idx.stamp = Some(s);
+                                let old = cp.metadata().map_or(0, |m| m.len());
+                                let buf = serde_json::to_vec(&idx).unwrap_or_default();
+                                let mut size = cache_size.lock().unwrap_or_else(|e| e.into_inner());
+                                let new = size.saturating_sub(old) + buf.len() as u64;
+                                let saved = !buf.is_empty()
+                                    && new <= MAX_CACHE
+                                    && (|| -> io::Result<()> {
+                                        let mut file = tempfile::NamedTempFile::new_in(cache_dir)?;
+                                        std::io::Write::write_all(&mut file, &buf)?;
+                                        file.persist(&cp)?;
+                                        Ok(())
+                                    })()
+                                    .is_ok();
+                                if saved {
+                                    *size = new;
+                                } else {
+                                    // An unwritable/full cache must not abort other sources.
+                                    cache_failed.store(true, Ordering::Relaxed);
+                                }
                             }
                         }
                     }
                     skipped.fetch_add(idx.skipped, Ordering::Relaxed);
                     let mut merged = events.lock().unwrap_or_else(|e| e.into_inner());
-                    for ev in idx.events {
+                    for mut ev in idx.events {
                         if !ev.valid() {
                             continue;
                         }
@@ -439,9 +446,23 @@ pub fn scan(kind: &str, path: &Path, cache_dir: &Path) -> Result<Scan, String> {
                             limited.store(true, Ordering::Relaxed);
                             break;
                         }
-                        let entry = merged.entry(ev.id.clone()).or_insert_with(|| ev.clone());
-                        if (ev.output, ev.timestamp) > (entry.output, entry.timestamp) {
-                            *entry = ev
+                        // Keep a single copy of each hashed ID even during the merge.
+                        // Concurrent duplicate chunks must produce the same result
+                        // regardless of which reader finishes first.
+                        use std::collections::btree_map::Entry;
+                        let rank = |e: &Event| (e.output, e.timestamp, e.input, e.read, e.write);
+                        match merged.entry(std::mem::take(&mut ev.id)) {
+                            Entry::Vacant(slot) => {
+                                slot.insert(ev);
+                            }
+                            Entry::Occupied(mut slot) => {
+                                let old = slot.get();
+                                if (rank(&ev), &ev.model, &ev.session)
+                                    > (rank(old), &old.model, &old.session)
+                                {
+                                    slot.insert(ev);
+                                }
+                            }
                         }
                     }
                 }
@@ -452,8 +473,11 @@ pub fn scan(kind: &str, path: &Path, cache_dir: &Path) -> Result<Scan, String> {
     let events = events.into_inner().unwrap_or_else(|e| e.into_inner());
     let failed = failed.load(Ordering::Relaxed);
     let skipped = skipped.load(Ordering::Relaxed);
+    if cache_failed.load(Ordering::Relaxed) {
+        warnings.push("索引空间不足或写入失败，本次仍展示已读取数据".into())
+    }
     if limited.load(Ordering::Relaxed) {
-        warnings.push("索引达到资源上限或写入失败，统计可能不完整".into())
+        warnings.push("索引达到资源上限，统计可能不完整".into())
     }
     if skipped > 0 {
         warnings.push(format!("跳过 {skipped} 条无效或过长记录"))
@@ -468,7 +492,13 @@ pub fn scan(kind: &str, path: &Path, cache_dir: &Path) -> Result<Scan, String> {
         warnings.push("会话模型汇总按末次使用日期归属，无法逐请求匹配".into())
     }
     out.bytes = bytes.load(Ordering::Relaxed);
-    out.events = events.into_values().collect();
+    out.events = events
+        .into_iter()
+        .map(|(id, mut e)| {
+            e.id = id;
+            e
+        })
+        .collect();
     out.events.sort_by_key(|e| e.timestamp);
     out.warning = warnings.join("；");
     Ok(out)

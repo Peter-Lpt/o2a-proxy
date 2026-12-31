@@ -4,6 +4,11 @@ auth.json
 
 # 本地运行时映射/备份（不入库）
 *.bak
+.*.lock
+.*.txn
+.*.pair
+.*.tmp
+*.damaged-*
 service_ids.json
 
 # IDE / tool settings
@@ -20,6 +25,7 @@ cache_stats/
 data/
 logs/
 *.log
+*.log.1
 vite-dev.*.log
 /pid
 
@@ -56,6 +62,8 @@ WORKFLOWS.md
 !/docs/agent-routing.md
 !/docs/agent-collection.md
 !/docs/agent-quota.md
+!/docs/release-readiness.md
+!/docs/desktop-guide.md
 
 # 上游名字表落盘缓存（引擎生成，随上游刷新重建）
 models-cache.json

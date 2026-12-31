@@ -18,6 +18,10 @@ pub fn load_auth_from(path: &Path) -> HashMap<String, String> {
         Ok(v) => v,
         Err(_) => return HashMap::new(),
     };
+    parse_auth(data)
+}
+
+pub(super) fn parse_auth(data: Value) -> HashMap<String, String> {
     let mut out = HashMap::new();
     if let Value::Object(obj) = data {
         for (k, v) in obj {

@@ -20,7 +20,7 @@ use crate::attribution::RequestState;
 use crate::forward::{forward_with_retry, ErrorShape, Forward, Forwarded};
 use crate::handlers::{json_response, openai_error_response};
 use crate::proxy::{stats_meta, upstream_headers};
-use crate::upstream::{clip, read_body_timed};
+use crate::upstream::read_body_timed;
 
 /// 入口给 video.id 加的服务归属前缀分隔符。
 pub const ENTRY_ID_SEP: &str = "__o2a__";
@@ -541,17 +541,16 @@ pub async fn handle_create(
         let parsed = serde_json::from_slice::<Value>(&raw).ok();
         match parsed {
             Some(v) => {
-                if let Some(id) = v.get("id").and_then(Value::as_str) {
-                    tracing::info!("[videos][openai] created id={id}");
+                if v.get("id").is_some_and(Value::is_string) {
+                    tracing::info!("[videos][openai] created");
                 }
                 st.task_finish(true);
             }
             None => {
-                let snippet = String::from_utf8_lossy(&raw);
                 tracing::error!(
                     "[videos][openai] upstream returned 200 but response body is not JSON: \
-                     model={model} body={}",
-                    clip(&snippet, 500)
+                     model={model} body_bytes={}",
+                    raw.len()
                 );
                 st.record(
                     svc,
@@ -576,11 +575,10 @@ pub async fn handle_create(
     let data: Value = match serde_json::from_slice(&raw) {
         Ok(v) => v,
         Err(_) => {
-            let snippet = String::from_utf8_lossy(&raw);
             tracing::error!(
                 "[videos][dashscope] upstream returned 200 but response body is not JSON: \
-                 model={model} body={}",
-                clip(&snippet, 500)
+                 model={model} body_bytes={}",
+                raw.len()
             );
             st.record(
                 svc,
@@ -611,15 +609,12 @@ pub async fn handle_create(
             .and_then(Value::as_str)
             .unwrap_or("DashScope video generation failed");
         let request_id = data.get("request_id").and_then(Value::as_str).unwrap_or("");
-        tracing::error!(
-            "[videos][dashscope] upstream error code={code} message={} request_id={request_id}",
-            clip(msg, 500)
-        );
+        tracing::error!("[videos][dashscope] upstream reported an error");
         st.record(
             svc,
             &model,
             &json!({}),
-            Some(&format!("upstream code {code}: {msg}")),
+            Some("upstream reported an error"),
             stats_meta(req_start, None, 0),
         );
         return json_response(
@@ -642,18 +637,17 @@ pub async fn handle_create(
         None,
     ) {
         Ok(converted) => {
-            let id = converted.get("id").and_then(Value::as_str).unwrap_or("");
-            tracing::info!("[videos][dashscope] task id={id} converted");
+            tracing::info!("[videos][dashscope] task converted");
             st.task_finish(true);
             json_response(&converted, StatusCode::OK)
         }
         Err(msg) => {
-            tracing::error!("[videos][dashscope] invalid response: {msg}");
+            tracing::error!("[videos][dashscope] invalid response");
             st.record(
                 svc,
                 &model,
                 &json!({}),
-                Some(&msg),
+                Some("invalid video response"),
                 stats_meta(req_start, None, 0),
             );
             json_response(
@@ -672,9 +666,9 @@ async fn openai_get(
     model: &str,
     tag: &str,
     req_start: Instant,
-) -> Result<reqwest::Response, Response> {
+) -> Forwarded {
     let rebuild = || st.client.get(url).headers(upstream_headers(svc));
-    match forward_with_retry(
+    forward_with_retry(
         st,
         svc,
         Forward {
@@ -688,10 +682,6 @@ async fn openai_get(
         },
     )
     .await
-    {
-        Forwarded::Upstream(up) => Ok(up),
-        Forwarded::Failed(resp) => Err(resp),
-    }
 }
 
 async fn dashscope_task_json(
@@ -701,10 +691,10 @@ async fn dashscope_task_json(
     model: &str,
     tag: &str,
     req_start: Instant,
-) -> Result<Value, Response> {
+) -> Result<Value, Box<Response>> {
     let up = match openai_get(st, svc, url, model, tag, req_start).await {
-        Ok(u) => u,
-        Err(r) => return Err(r),
+        Forwarded::Upstream(u) => u,
+        Forwarded::Failed(r) => return Err(Box::new(r)),
     };
     let raw = match read_body_timed(up).await {
         Ok(b) => b,
@@ -718,19 +708,18 @@ async fn dashscope_task_json(
                 Some(&msg),
                 stats_meta(req_start, None, 0),
             );
-            return Err(openai_error_response(
+            return Err(Box::new(openai_error_response(
                 fail.status(),
                 &format!("upstream error: {msg}"),
-            ));
+            )));
         }
     };
     let data: Value = match serde_json::from_slice(&raw) {
         Ok(v) => v,
         Err(_) => {
-            let snippet = String::from_utf8_lossy(&raw);
             tracing::error!(
-                "{tag} upstream returned 200 but response body is not JSON: body={}",
-                clip(&snippet, 500)
+                "{tag} upstream returned 200 but response body is not JSON: body_bytes={}",
+                raw.len()
             );
             st.record(
                 svc,
@@ -739,10 +728,10 @@ async fn dashscope_task_json(
                 Some("upstream returned 200 with non-JSON body"),
                 stats_meta(req_start, None, 0),
             );
-            return Err(json_response(
+            return Err(Box::new(json_response(
                 &json!({"error": {"message": "upstream returned 200 with non-JSON body", "type": "upstream_error", "code": null}}),
                 StatusCode::BAD_GATEWAY,
-            ));
+            )));
         }
     };
     if data.get("output").is_none() {
@@ -755,21 +744,18 @@ async fn dashscope_task_json(
             .and_then(Value::as_str)
             .unwrap_or("DashScope video task query failed");
         let request_id = data.get("request_id").and_then(Value::as_str).unwrap_or("");
-        tracing::error!(
-            "{tag} upstream error code={code} message={} request_id={request_id}",
-            clip(msg, 500)
-        );
+        tracing::error!("{tag} upstream reported an error");
         st.record(
             svc,
             model,
             &json!({}),
-            Some(&format!("upstream code {code}: {msg}")),
+            Some("upstream reported an error"),
             stats_meta(req_start, None, 0),
         );
-        return Err(json_response(
+        return Err(Box::new(json_response(
             &json!({"error": {"message": msg, "type": "upstream_error", "code": code, "request_id": request_id}}),
             StatusCode::BAD_GATEWAY,
-        ));
+        )));
     }
     Ok(data)
 }
@@ -827,7 +813,7 @@ pub async fn handle_get(
         };
         let data = match dashscope_task_json(&st, svc, &task_url, model, tag, req_start).await {
             Ok(v) => v,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         let out = match data.get("output").and_then(Value::as_object) {
             Some(o) => o,
@@ -860,10 +846,10 @@ pub async fn handle_get(
                     )
                 }
             };
-            let resp = match st.client.get(url).send().await {
+            let resp = match crate::upstream::send_timed(st.client.get(url)).await {
                 Ok(r) => r,
                 Err(e) => {
-                    let msg = format!("video download failed: {e}");
+                    let msg = format!("video download failed: {}", e.message());
                     tracing::error!("{tag} {msg}");
                     st.record(
                         svc,
@@ -915,8 +901,8 @@ pub async fn handle_get(
         )
         .await
         {
-            Ok(u) => u,
-            Err(r) => return r,
+            Forwarded::Upstream(u) => u,
+            Forwarded::Failed(r) => return r,
         };
         let ct = up.headers().get(header::CONTENT_TYPE).cloned();
         let raw = match read_body_timed(up).await {
@@ -931,10 +917,9 @@ pub async fn handle_get(
         let mut v: Value = match serde_json::from_slice(&raw) {
             Ok(v) => v,
             Err(_) => {
-                let snippet = String::from_utf8_lossy(&raw);
                 tracing::error!(
-                    "[videos][openai] retrieve returned non-JSON body: {}",
-                    clip(&snippet, 500)
+                    "[videos][openai] retrieve returned non-JSON body bytes={}",
+                    raw.len()
                 );
                 return openai_error_response(
                     StatusCode::BAD_GATEWAY,

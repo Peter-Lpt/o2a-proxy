@@ -17,7 +17,7 @@ use crate::attribution::RequestState;
 use crate::forward::{forward_with_retry, ErrorShape, Forward, Forwarded};
 use crate::handlers::{json_response, openai_error_response};
 use crate::proxy::{stats_meta, upstream_headers};
-use crate::upstream::{clip, read_body_timed};
+use crate::upstream::read_body_timed;
 
 /// 仅接受 OpenAI Images 的生成端点（带不带尾斜杠均可）。
 pub fn is_images_path(path: &str) -> bool {
@@ -316,23 +316,15 @@ pub async fn handle(
         // OpenAI Images 透传：上游字节原样返回；解析仅用于日志/统计。
         let parsed = serde_json::from_slice::<Value>(&raw).ok();
         match parsed {
-            Some(v) => {
-                if let Some(usage) = v.get("usage") {
-                    tracing::info!(
-                        "[images][openai] completed usage={}",
-                        clip(&usage.to_string(), 300)
-                    );
-                } else {
-                    tracing::info!("[images][openai] completed bytes={}", raw.len());
-                }
+            Some(_) => {
+                tracing::info!("[images][openai] completed bytes={}", raw.len());
                 st.task_finish(true);
             }
             None => {
-                let snippet = String::from_utf8_lossy(&raw);
                 tracing::error!(
                     "[images][openai] upstream returned 200 but response body is not JSON: \
-                     model={model} body={}",
-                    clip(&snippet, 500)
+                     model={model} body_bytes={}",
+                    raw.len()
                 );
                 st.record(
                     svc,
@@ -358,11 +350,10 @@ pub async fn handle(
     let data: Value = match serde_json::from_slice(&raw) {
         Ok(v) => v,
         Err(_) => {
-            let snippet = String::from_utf8_lossy(&raw);
             tracing::error!(
                 "[images][dashscope] upstream returned 200 but response body is not JSON: \
-                 model={model} body={}",
-                clip(&snippet, 500)
+                 model={model} body_bytes={}",
+                raw.len()
             );
             st.record(
                 svc,
@@ -393,15 +384,12 @@ pub async fn handle(
             .and_then(Value::as_str)
             .unwrap_or("DashScope image generation failed");
         let request_id = data.get("request_id").and_then(Value::as_str).unwrap_or("");
-        tracing::error!(
-            "[images][dashscope] upstream error code={code} message={} request_id={request_id}",
-            clip(msg, 500)
-        );
+        tracing::error!("[images][dashscope] upstream reported an error");
         st.record(
             svc,
             &model,
             &json!({}),
-            Some(&format!("upstream code {code}: {msg}")),
+            Some("upstream reported an error"),
             stats_meta(req_start, None, 0),
         );
         return json_response(
@@ -430,12 +418,12 @@ pub async fn handle(
             json_response(&converted, StatusCode::OK)
         }
         Err(msg) => {
-            tracing::error!("[images][dashscope] {msg}");
+            tracing::error!("[images][dashscope] invalid response");
             st.record(
                 svc,
                 &model,
                 &json!({}),
-                Some(&msg),
+                Some("invalid image response"),
                 stats_meta(req_start, None, 0),
             );
             json_response(

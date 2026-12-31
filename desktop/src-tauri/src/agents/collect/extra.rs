@@ -112,6 +112,13 @@ fn event(kind: &str, r: &Value, fallback: &str) -> Option<Event> {
     match kind {
         "kimi" if r["type"] == "usage.record" => {
             let u = &r["usage"];
+            e.missing = [
+                "inputOther",
+                "output",
+                "inputCacheRead",
+                "inputCacheCreation",
+            ]
+            .map(|k| !u[k].is_i64());
             e.input = n(&u["inputOther"]);
             e.output = n(&u["output"]);
             e.read = n(&u["inputCacheRead"]);
@@ -122,12 +129,25 @@ fn event(kind: &str, r: &Value, fallback: &str) -> Option<Event> {
             let raw = &pd["rawUsage"];
             let usage = &pd["usage"];
             let (input, output, read) = if u["input_tokens"].is_number() {
+                e.missing = [
+                    false,
+                    !u["output_tokens"].is_i64(),
+                    !u["cache_read_input_tokens"].is_i64(),
+                    !u["cache_creation_input_tokens"].is_i64(),
+                ];
+                e.write = n(&u["cache_creation_input_tokens"]);
                 (
                     n(&u["input_tokens"]),
                     n(&u["output_tokens"]),
                     n(&u["cache_read_input_tokens"]),
                 )
             } else if raw["prompt_tokens"].is_number() {
+                e.missing = [
+                    false,
+                    !raw["completion_tokens"].is_i64(),
+                    !raw["prompt_cache_hit_tokens"].is_i64(),
+                    true,
+                ];
                 (
                     n(&raw["prompt_tokens"]),
                     n(&raw["completion_tokens"]),
@@ -135,7 +155,15 @@ fn event(kind: &str, r: &Value, fallback: &str) -> Option<Event> {
                 )
             } else {
                 (
-                    n(&usage["inputTokens"]),
+                    {
+                        e.missing = [
+                            !usage["inputTokens"].is_i64(),
+                            !usage["outputTokens"].is_i64(),
+                            !usage["inputTokensDetails"].is_array(),
+                            true,
+                        ];
+                        n(&usage["inputTokens"])
+                    },
                     n(&usage["outputTokens"]),
                     usage["inputTokensDetails"]
                         .as_array()
@@ -145,8 +173,9 @@ fn event(kind: &str, r: &Value, fallback: &str) -> Option<Event> {
                         .fold(0i64, i64::saturating_add),
                 )
             };
+            // WorkBuddy reports the gross input count, including cached tokens.
             e.read = read.min(input);
-            e.input = input.checked_sub(e.read)?;
+            e.input = input.checked_sub(e.read)?.checked_sub(e.write)?;
             e.output = output;
         }
         "qwen" if r["type"] == "assistant" => {
@@ -156,6 +185,12 @@ fn event(kind: &str, r: &Value, fallback: &str) -> Option<Event> {
             e.input = prompt.checked_sub(e.read)?;
             let candidates = n(&u["candidatesTokenCount"]);
             let total = n(&u["totalTokenCount"]);
+            e.missing = [
+                !u["promptTokenCount"].is_i64(),
+                total == 0 && !u["candidatesTokenCount"].is_i64(),
+                !u["cachedContentTokenCount"].is_i64(),
+                true,
+            ];
             e.output = if total > 0 {
                 total.checked_sub(prompt)?.max(candidates)
             } else {
@@ -164,6 +199,12 @@ fn event(kind: &str, r: &Value, fallback: &str) -> Option<Event> {
         }
         "gemini" if r["type"] == "gemini" => {
             let u = &r["tokens"];
+            e.missing = [
+                !u["input"].is_i64(),
+                !u["output"].is_i64(),
+                !u["cached"].is_i64(),
+                true,
+            ];
             e.read = n(&u["cached"]);
             e.input = n(&u["input"]).checked_sub(e.read)?;
             e.output = n(&u["output"]).checked_add(n(&u["thoughts"]))?;

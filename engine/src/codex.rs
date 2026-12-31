@@ -25,7 +25,7 @@ use crate::sse_pump::{
     raw_line, send_openai_stream_error, split_line, sse_response, sse_send, PumpOutcome, SseTx,
 };
 use crate::state::{classify, py_truthy, STREAM_TIMEOUT};
-use crate::upstream::{clip, next_chunk_bounded, read_body_timed};
+use crate::upstream::{next_chunk_bounded, read_body_timed};
 
 /// codex 请求的统计模型名：override_model 开则取 svc.model，否则取 req.model，为空则回退 svc.model。
 fn stats_model(svc: &Service, req: &Value) -> String {
@@ -122,7 +122,7 @@ pub async fn passthrough(
 
     let target = target_override.unwrap_or_else(|| build_target(svc, query));
     tracing::info!(
-        "[codex][passthrough] stream={stream} model={model} url={target} payload_bytes={}",
+        "[codex][passthrough] stream={stream} model={model} payload_bytes={}",
         body.len()
     );
 
@@ -201,11 +201,11 @@ pub async fn passthrough(
             // 上游 200 但响应体不是 JSON：客户端可见行为不变（仍原样透传 body 与 200），
             // 但这次失败不能静默——日志 + 统计各留一条，否则整条请求在统计里完全不存在。
             // 统计必须带 error：usage 为空且 error 为 None 时 stats_sink 会短路，什么都不会落盘。
-            let snippet = String::from_utf8_lossy(&raw);
+
             tracing::error!(
                 "[codex][passthrough] upstream returned {up_status} but response body is not JSON: \
-                 model={model} url={target} body={}",
-                clip(&snippet, 500)
+                 model={model} body_bytes={}",
+                raw.len()
             );
             st.record(
                 svc,
@@ -281,6 +281,17 @@ pub async fn passthrough(
     sse_response(rx)
 }
 
+// Record only the protocol outcome, never the provider's error payload.
+fn stream_failure(chunk: &Value) -> Option<&'static str> {
+    match chunk["type"].as_str() {
+        Some("response.failed") => Some("upstream response.failed"),
+        Some("response.incomplete") => Some("upstream response.incomplete"),
+        Some("error" | "response.error") => Some("upstream stream error"),
+        _ if !chunk["error"].is_null() => Some("upstream stream error"),
+        _ => None,
+    }
+}
+
 /// passthrough 泵：逐行转发 + 旁路提取。结束语义由调用方统一收尾
 /// （ClientGone / Error / Done 三路都记统计），映射为 Completed/ClientGone。
 async fn pump_passthrough(
@@ -311,7 +322,12 @@ async fn pump_passthrough(
     let mut output_items: Vec<Value> = Vec::new();
     let mut raw_usage: Option<Value> = None;
     loop {
-        let chunk = match next_chunk_bounded(&mut up, first_seen, STREAM_TIMEOUT).await {
+        let read = tokio::select! {
+            biased;
+            _ = tx.closed() => return PumpOutcome::ClientGone,
+            value = next_chunk_bounded(&mut up, first_seen, STREAM_TIMEOUT, line_buf.len()) => value,
+        };
+        let chunk = match read {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
                 if !saw_data {
@@ -371,6 +387,21 @@ async fn pump_passthrough(
             let Ok(chunk) = serde_json::from_str::<Value>(piece) else {
                 continue;
             };
+            if let Some(reason) = stream_failure(&chunk) {
+                if let Some(usage) = chunk["response"]
+                    .get("usage")
+                    .or_else(|| chunk.get("usage"))
+                    .filter(|v| v.is_object())
+                {
+                    *latest_usage = Some(convert_usage(Some(usage)));
+                }
+                // The data line has already been forwarded. Flush its SSE frame
+                // and stop before EOF can synthesize response.completed.
+                if !raw_line(tx, b"").await {
+                    return PumpOutcome::ClientGone;
+                }
+                return PumpOutcome::Error(reason.into());
+            }
             if responses_usage {
                 // EOF 补发终止事件所需的素材（只在 responses_usage 时有意义，见本函数 EOF 分支）
                 if let Some(resp) = chunk.get("response").filter(|v| v.is_object()) {
@@ -387,10 +418,7 @@ async fn pump_passthrough(
                 }
                 let ty = chunk.get("type").and_then(|v| v.as_str());
                 // 上游自己发过的终止事件：记下来，EOF 时不再补发
-                if matches!(
-                    ty,
-                    Some("response.completed" | "response.failed" | "response.incomplete")
-                ) {
+                if ty == Some("response.completed") {
                     saw_terminal = true;
                 }
                 // 上游自己收尾的 item：原样收进补发事件的 response.output
@@ -475,7 +503,7 @@ pub async fn openai_stream(
 ) -> Response {
     let target = build_target(svc, query);
     tracing::info!(
-        "[codex][stream] forwarding model={} url={target} payload_bytes={}",
+        "[codex][stream] forwarding model={} payload_bytes={}",
         svc.model,
         chat_body.len()
     );
@@ -599,7 +627,12 @@ async fn pump_openai(
     // 与 passthrough / direct / claude 统一（空行与 `:` 注释行不算）。
     let mut saw_data = false;
     loop {
-        let chunk = match next_chunk_bounded(&mut up, first_seen, STREAM_TIMEOUT).await {
+        let read = tokio::select! {
+            biased;
+            _ = tx.closed() => return PumpOutcome::ClientGone,
+            value = next_chunk_bounded(&mut up, first_seen, STREAM_TIMEOUT, line_buf.len()) => value,
+        };
+        let chunk = match read {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
                 // 各路径沿用各自判据，但“无产出”都必须进入错误收尾（错误帧 + 统计）
@@ -669,6 +702,12 @@ async fn pump_openai(
                             state.latest_usage = Some(convert_usage(Some(u)));
                         }
                     }
+                    if let Some(reason) = stream_failure(&chunk) {
+                        if !raw_line(tx, b"").await {
+                            return PumpOutcome::ClientGone;
+                        }
+                        return PumpOutcome::Error(reason.into());
+                    }
                     if let Some(fr) = chunk
                         .get("choices")
                         .and_then(|v| v.as_array())
@@ -721,6 +760,12 @@ async fn pump_openai(
                     state.latest_usage = Some(convert_usage(Some(u)));
                 }
             }
+            if let Some(reason) = stream_failure(&chunk) {
+                if !send_openai_stream_error(tx, reason).await {
+                    return PumpOutcome::ClientGone;
+                }
+                return PumpOutcome::Error(reason.into());
+            }
             // Responses 流：response.completed 事件判定是否最终
             if chunk.get("type").and_then(|v| v.as_str()) == Some("response.completed") {
                 let has_tool = chunk["response"]["output"]
@@ -762,7 +807,7 @@ pub async fn openai_non_stream(
     let target = build_target(svc, query);
     let model = stats_model(svc, req);
     tracing::info!(
-        "[codex][nonstream] forwarding model={model} url={target} payload_bytes={}",
+        "[codex][nonstream] forwarding model={model} payload_bytes={}",
         chat_body.len()
     );
 
@@ -885,11 +930,11 @@ pub async fn openai_non_stream(
             if !is_responses {
                 // Chat 直通：任何解析异常都原样返回上游响应（客户端可见行为不变），
                 // 但必须留痕——日志 + 统计，且统计带 error，否则空 usage 会被 stats_sink 短路。
-                let snippet = String::from_utf8_lossy(&raw);
+
                 tracing::error!(
                     "[codex][nonstream] upstream returned {up_status} but response body is not JSON: \
-                     model={model} url={target} body={}",
-                    clip(&snippet, 500)
+                     model={model} body_bytes={}",
+                    raw.len()
                 );
                 st.record(
                     svc,
@@ -1411,6 +1456,61 @@ mod tests {
         // 这次流仍然只留一条统计、不算错误
         assert_eq!(recs.len(), 1, "补发终止事件后仍要留一条统计: {recs:?}");
         assert!(recs[0].2.is_none(), "{recs:?}");
+    }
+
+    #[tokio::test]
+    async fn explicit_responses_failures_never_become_successful_on_eof() {
+        for kind in ["response.failed", "response.incomplete", "error"] {
+            let frame = format!(
+                "data: {}\n\n",
+                json!({"type":kind,"response":{"status":"failed","usage":{"input_tokens":5,"output_tokens":1}},"error":{"message":"private-fixture"}})
+            );
+            let base = spawn_sse_upstream(vec![frame.clone()], Duration::from_millis(5)).await;
+            let (status, body, records) = post_full(
+                responses_passthrough_service(),
+                &base,
+                "/v1/responses",
+                json!({"model":"x","input":"hi","stream":true}),
+            )
+            .await;
+            assert_eq!(status, 200);
+            assert_eq!(body, frame.as_bytes());
+            assert_eq!(records.len(), 1);
+            let reason = records[0].2.as_deref().unwrap();
+            assert!(reason.contains(if kind == "error" {
+                "stream error"
+            } else {
+                kind
+            }));
+            assert!(!reason.contains("private-fixture"));
+        }
+    }
+
+    #[tokio::test]
+    async fn translated_chat_error_is_not_followed_by_completed() {
+        let frame = format!(
+            "data: {}\n\n",
+            json!({"error":{"message":"private-fixture"}})
+        );
+        let base = spawn_sse_upstream(
+            vec![frame, "data: [DONE]\n\n".into()],
+            Duration::from_millis(5),
+        )
+        .await;
+        let (status, body, records) = post_full(
+            service(OpenaiApi::OpenaiResponses),
+            &base,
+            "/v1/responses",
+            json!({"model":"x","input":"hi","stream":true}),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.contains("upstream stream error"));
+        assert!(!text.contains("response.completed"));
+        assert!(!text.contains("private-fixture"));
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].2.as_deref(), Some("upstream stream error"));
     }
 
     /// 对照组：上游自己发完 `response.completed` → 整包透传的帧序列必须逐字节

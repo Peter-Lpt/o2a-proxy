@@ -24,7 +24,7 @@ use crate::attribution::RequestState;
 use crate::forward::{forward_with_retry, ErrorShape, Forward, Forwarded};
 use crate::handlers::{json_response, openai_error_response};
 use crate::proxy::{stats_meta, upstream_headers};
-use crate::upstream::{clip, read_body_timed};
+use crate::upstream::read_body_timed;
 
 pub fn is_audio_path(path: &str) -> bool {
     let p = path.trim_end_matches('/').to_ascii_lowercase();
@@ -337,11 +337,10 @@ pub async fn handle_speech(
     let data: Value = match serde_json::from_slice(&raw) {
         Ok(v) => v,
         Err(_) => {
-            let snippet = String::from_utf8_lossy(&raw);
             tracing::error!(
                 "[audio][dashscope] upstream returned 200 but response body is not JSON: \
-                 model={model} body={}",
-                clip(&snippet, 500)
+                 model={model} body_bytes={}",
+                raw.len()
             );
             st.record(
                 svc,
@@ -366,15 +365,12 @@ pub async fn handle_speech(
             .and_then(Value::as_str)
             .unwrap_or("DashScope speech synthesis failed");
         let request_id = data.get("request_id").and_then(Value::as_str).unwrap_or("");
-        tracing::error!(
-            "[audio][dashscope] upstream error code={code} message={} request_id={request_id}",
-            clip(msg, 500)
-        );
+        tracing::error!("[audio][dashscope] upstream reported an error");
         st.record(
             svc,
             &model,
             &json!({}),
-            Some(&format!("upstream code {code}: {msg}")),
+            Some("upstream reported an error"),
             stats_meta(req_start, None, 0),
         );
         return json_response(
@@ -408,10 +404,10 @@ pub async fn handle_speech(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
     {
-        let resp = match st.client.get(url).send().await {
+        let resp = match crate::upstream::send_timed(st.client.get(url)).await {
             Ok(r) => r,
             Err(e) => {
-                let msg = format!("audio download failed: {e}");
+                let msg = format!("audio download failed: {}", e.message());
                 tracing::error!("[audio][dashscope] {msg}");
                 return openai_error_response(StatusCode::BAD_GATEWAY, &msg);
             }
@@ -896,7 +892,7 @@ pub async fn handle_multipart(
                 .body(body_for_send.clone())
         };
         tracing::info!(
-            "[REQ][audio] multipart model={model} upstream=openai-audio path={path} bytes={} elapsed={:.3}s",
+            "[REQ][audio] multipart model={model} upstream=openai-audio bytes={} elapsed={:.3}s",
             body.len(),
             req_start.elapsed().as_secs_f64(),
         );
@@ -1036,11 +1032,10 @@ pub async fn handle_multipart(
     let data: Value = match serde_json::from_slice(&raw) {
         Ok(v) => v,
         Err(_) => {
-            let snippet = String::from_utf8_lossy(&raw);
             tracing::error!(
                 "[audio][dashscope] upstream returned 200 but response body is not JSON: \
-                 model={model} body={}",
-                clip(&snippet, 500)
+                 model={model} body_bytes={}",
+                raw.len()
             );
             st.record(
                 svc,
@@ -1065,15 +1060,12 @@ pub async fn handle_multipart(
             .and_then(Value::as_str)
             .unwrap_or("DashScope audio transcription failed");
         let request_id = data.get("request_id").and_then(Value::as_str).unwrap_or("");
-        tracing::error!(
-            "[audio][dashscope] upstream error code={code} message={} request_id={request_id}",
-            clip(msg, 500)
-        );
+        tracing::error!("[audio][dashscope] upstream reported an error");
         st.record(
             svc,
             &model,
             &json!({}),
-            Some(&format!("upstream code {code}: {msg}")),
+            Some("upstream reported an error"),
             stats_meta(req_start, None, 0),
         );
         return json_response(

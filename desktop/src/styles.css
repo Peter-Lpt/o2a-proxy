@@ -1066,17 +1066,17 @@ input[type="checkbox"].cbx.tgl:disabled { opacity: 0.5; cursor: not-allowed; }
 }
 .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); pointer-events: auto; }
 .toast.success {
-  background: var(--green-dim);
+  background: color-mix(in srgb, var(--ok) 10%, var(--ink-0));
   border-color: color-mix(in srgb, var(--ok) 45%, transparent);
   color: var(--ok);
 }
 .toast.error {
-  background: var(--red-dim);
+  background: color-mix(in srgb, var(--err) 10%, var(--ink-0));
   border-color: color-mix(in srgb, var(--err) 45%, transparent);
   color: var(--err);
 }
 /*  Toast 动作按钮（撤销/打开配置）与手动关闭 */
-.toast .toast-msg { flex: 1; }
+.toast .toast-msg { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .toast { display: flex; align-items: center; gap: 9px; max-width: 86%; }
 .toast .toast-act {
   flex: none; font-size: var(--fs-label); font-weight: 600; color: var(--acc);
@@ -1300,21 +1300,16 @@ input[type="checkbox"].cbx.tgl:disabled { opacity: 0.5; cursor: not-allowed; }
 /* 配置读取失败横幅：常驻在面板顶部，直到读取成功。
    颜色走主题 token（曾写死 #b42318/#fef3f2，深色主题下是一条亮白横条） */
 .load-error {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 10px;
+  flex: none;
+  padding: 7px 12px;
   font-size: var(--fs-label);
   color: var(--err);
   background: var(--red-dim);
   border-bottom: 1px solid rgba(248, 113, 113, 0.3);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
 }
-.load-error span {
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
+.load-error > div { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:6px; margin-top:4px; }
 
 /* 面板导航及配置表单 */
 .tab::after {

@@ -503,18 +503,41 @@ function buildStatus() {
   };
 }
 
+const configFixture = typeof window === "undefined" ? null : new URLSearchParams(window.location.search).get("configFixture");
+let mockRevision = 0;
+const pausedSources = new Set<string>();
+const clearedSources = new Set<string>();
+let failNextClear = typeof window !== "undefined" && new URLSearchParams(window.location.search).has("agentClearFailure");
 const handlers: Record<string, Handler> = {
+  set_agent_paused: ({ kind, paused }: any) => {
+    if (paused) pausedSources.add(kind);
+    else {
+      pausedSources.delete(kind);
+      clearedSources.delete(kind);
+    }
+  },
+  clear_agent_index: ({ kind }: any) => {
+    if (!pausedSources.has(kind)) throw new Error("pause required");
+    if (failNextClear) {
+      failNextClear = false;
+      throw new Error("部分索引未能清除");
+    }
+    clearedSources.add(kind);
+  },
   local_agent_quota: () => [{label:"5 小时", usedPercent:32, resetAt:Math.floor(Date.now()/1000)+4800, updatedAt:Math.floor(Date.now()/1000)}],
   local_agent_usage: async (args) => {
     const params = typeof window === "undefined" ? new URLSearchParams() : new URLSearchParams(window.location.search);
     const stress = params.get("agentFixture") === "many";
+    const large = params.get("agentFixture") === "large";
     const fixtures: [string, string, string, number][] = [
       ["zcode", "ZCode", "", 0],
       ["codex", "Codex", "gpt-5", 8200],
       ["claude", "Claude Code", "claude-sonnet", 5200],
       ["dsh", "DeepSeek Harness", "deepseek-chat", 1500],
     ];
-    if (stress) {
+    if (large) {
+      fixtures.push(["pi", "Pi", "deepseek-chat", 120], ["hermes", "Hermes", "", 0]);
+    } else if (stress) {
       fixtures.push(["pi", "Pi", "deepseek-chat", 1300], ["hermes", "Hermes", "gpt-5", 200]);
       for (let i = 0; i < 40; i++) {
         fixtures.push(["fixture-" + i, "Synthetic Agent " + i + " · 长名称验证", "fixture-model-" + (i % 7), i + 10]);
@@ -526,15 +549,21 @@ const handlers: Record<string, Handler> = {
         const date = new Date();
         date.setDate(date.getDate() - i);
         // Stress fixtures are deterministic even when tests run before 07:00.
+        const scale = large ? (kind === "dsh" ? 660 : kind === "codex" ? 9 : 1) : 1;
         const hours = Array.from({ length: 24 }, (_, h) =>
-          h < 7 || (!stress && !i && h > NOW.getHours()) ? 0 : ((h * 7 + i + rate) % 11) * rate);
+          h < 7 || (!stress && !i && h > NOW.getHours()) ? 0 : ((h * 7 + i + rate) % 11) * rate * scale);
         const tokens = hours.reduce((a, b) => a + b);
+        const split = (n: number) => large ? [n * .12, n * .04, n * .81, n * .03] : [n * .4, n * .1, n / 2, 0];
+        const priced = !model.startsWith("fixture-");
         return [iso(date), { [model]: {
-          parts: [tokens * .4, tokens * .1, tokens / 2, 0],
+          parts: split(tokens), hourParts: Object.fromEntries(hours.map((n, h) => [h, split(n)])),
+          sessionTokens: { [i]: Math.floor(tokens / 2), [i+1]: Math.ceil(tokens / 2) }, unknownSessionTokens: 0,
+          missing: [false, false, false, false], events: 2,
+          cost: { estimated: priced ? { USD: tokens / 1e6 } : {}, unknown: priced ? 0 : 2, free: 0, actual: {} },
           hours, sessions: [i, i + 1], last: Math.floor(date.getTime() / 1000),
         } }];
       }));
-      return { kind, name, days: rate ? days : {}, warning: "", detected: !!rate,
+      return { kind, name, paused: pausedSources.has(kind), days: rate && !clearedSources.has(kind) ? days : {}, warning: "", detected: !!rate && !clearedSources.has(kind),
         official: ["codex", "claude", "dsh"].includes(kind), checkedAt, scannedAt: checkedAt };
     });
     // A deliberately slow synthetic final provider for browser-only progress tests.
@@ -546,15 +575,23 @@ const handlers: Record<string, Handler> = {
     }
     return rows;
   },
-  read_config: () => JSON.parse(JSON.stringify(CONFIG)),
+  read_config: () => {
+    if (!mockRevision && configFixture === "empty") return { accounts: [], services: [], _o2aRevision: "0" };
+    if (!mockRevision && configFixture === "invalid") throw new Error("[CONFIG_INVALID]");
+    if (configFixture === "recovery") throw new Error("[RECOVERY_FAILED]");
+    return { ...JSON.parse(JSON.stringify(CONFIG)), _o2aRevision: String(mockRevision) };
+  },
+  restore_config_backup: () => { mockRevision++; },
   // 真的把改动并回 CONFIG：保存后 loadConfig 才能读回新值，
   // 否则「保存 → 脏标清空 → 再读一次」这条链路在浏览器里永远验不了。
   save_config: (args: any) => {
+    if (configFixture === "save") throw new Error("[CONFIG_IO]");
+    if (args.expectedRevision !== String(mockRevision) || configFixture === "conflict") throw new Error("[CONFIG_CONFLICT]");
     const next = args?.cfg;
     if (next && typeof next === "object") Object.assign(CONFIG, next);
-    return null;
+    return String(++mockRevision);
   },
-  get_status: buildStatus,
+  get_status: () => configFixture === "empty" ? { services: [] } : buildStatus(),
   is_port_open: () => false,
   get_quota: (a) => ({
     // 形状对齐 crates/o2a-quota/src/base.rs 的 make_snapshot / empty_window
@@ -571,7 +608,7 @@ const handlers: Record<string, Handler> = {
     account: a?.account || "acc-4",
   }),
   reload_engine: () => ({ ok: true, reloaded: 2 }),
-  start_service: () => null,
+  start_service: args => { if (args?.name) RUNNING.add(args.name); },
   stop_service: () => null,
   toggle_service: () => null,
   start_entry: () => {
@@ -587,9 +624,12 @@ const handlers: Record<string, Handler> = {
     port: entryLive ? entryLivePort : configuredEntryPort(),
     names: ENTRY_TASK.names,
   }),
-  get_stats: (a) => buildStats(String(a?.range || "today"), a?.model || "", a?.start, a?.end),
+  get_stats: (a) => configFixture === "empty" ? {
+    updatedAt: localStamp(NOW), showCost: false, today: {}, rangeAgg: {}, month: {},
+    series: [], availableDays: [], models: [], byModel: [], byService: [], byAccount: [],
+  } : buildStats(String(a?.range || "today"), a?.model || "", a?.start, a?.end),
   get_daily: (a) => buildDaily(String(a?.start || today), String(a?.end || today)),
-  get_live: () => ({ records: shiftLive(), updatedAt: localStamp(NOW) }),
+  get_live: () => ({ records: configFixture === "empty" ? [] : shiftLive(), updatedAt: localStamp(NOW) }),
   fetch_models: () => ({ ok: true, models: ["deepseek-v4.1-flash", "qwen3.8-flash", "glm-5.3-flash", "deepseek-v4-flash"] }),
   open_config_file: () => null,
   read_proxy_log: (args: any) => {
@@ -652,8 +692,15 @@ export async function mockCall<T = any>(command: string, args?: Record<string, a
   return fn(args) as T;
 }
 
-/** 假事件订阅：返回空取消函数（dev 态没有 Rust 侧事件）。 */
-export async function mockListen(): Promise<() => void> {
+export async function mockListen<T>(event: string, handler: (message: {event: string; payload: T}) => void) {
+  if (event === "proxy-stopped" && configFixture === "exit") {
+    const timer = setTimeout(() => {
+      const id = SERVICES[0].id;
+      RUNNING.delete(id);
+      handler({ event, payload: { id, message: "代理意外退出" } as T });
+    }, 250);
+    return () => clearTimeout(timer);
+  }
   return () => {};
 }
 

@@ -43,10 +43,6 @@ impl Clock {
         }
     }
 
-    fn total_elapsed_exceeded(&self) -> bool {
-        self.req_start.elapsed() > STREAM_TIMEOUT
-    }
-
     fn meta(&self, output_tokens: i64) -> StatsMeta {
         crate::proxy::stats_meta(self.req_start, self.first_chunk_ts, output_tokens)
     }
@@ -64,8 +60,11 @@ pub async fn handle_stream(
     let body = serde_json::to_vec(openai_req).unwrap_or_default();
     let body_len = body.len();
     tracing::info!(
-        "[claude][stream] forwarding model={} url={target} payload_bytes={body_len} elapsed_since_req={:.3}s",
-        openai_req.get("model").and_then(|v| v.as_str()).unwrap_or(""),
+        "[claude][stream] forwarding model={} payload_bytes={body_len} elapsed_since_req={:.3}s",
+        openai_req
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
         req_start.elapsed().as_secs_f64()
     );
 
@@ -189,8 +188,27 @@ async fn pump_loop(
 ) -> PumpOutcome {
     let mut line_buf: Vec<u8> = Vec::new();
     let mut first_seen = false;
+    // The total deadline must fire even if no more chunks arrive.
+    let deadline = tokio::time::sleep_until((clock.req_start + STREAM_TIMEOUT).into());
+    tokio::pin!(deadline);
     loop {
-        let chunk = match next_chunk_bounded(&mut up, first_seen, STREAM_TIMEOUT).await {
+        let read = tokio::select! {
+            biased;
+            _ = tx.closed() => return PumpOutcome::ClientGone,
+            _ = &mut deadline => {
+                tracing::warn!("[claude][stream] total timeout after {:.1}s", clock.req_start.elapsed().as_secs_f64());
+                // Keep the legacy max_tokens/message_stop wire contract but
+                // attribute the timeout to the failed request in local stats.
+                for ev in tr.on_timeout() {
+                    if !sse_send(&tx, &ev).await {
+                        return PumpOutcome::ClientGone;
+                    }
+                }
+                return PumpOutcome::Error("upstream stream timeout".into());
+            },
+            value = next_chunk_bounded(&mut up, first_seen, STREAM_TIMEOUT, line_buf.len()) => value,
+        };
+        let chunk = match read {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
                 // 空流判据这里保持 `tr.is_started()`（需要一条真正被翻译器消费的 choices chunk），
@@ -231,21 +249,6 @@ async fn pump_loop(
             }
         };
         first_seen = true;
-
-        // 总超时：关全部开块 → 已开始则 max_tokens 停止 + message_stop（graceful 而非 error）
-        if clock.total_elapsed_exceeded() {
-            tracing::warn!(
-                "[claude][stream] timeout after {:.1}s (limit={}s)",
-                clock.req_start.elapsed().as_secs_f64(),
-                STREAM_TIMEOUT.as_secs()
-            );
-            for ev in tr.on_timeout() {
-                if !sse_send(&tx, &ev).await {
-                    return PumpOutcome::ClientGone;
-                }
-            }
-            return PumpOutcome::Completed;
-        }
 
         line_buf.extend_from_slice(&chunk);
         while let Some(line) = split_line(&mut line_buf) {
@@ -297,8 +300,11 @@ pub async fn handle_non_stream(
     let body = serde_json::to_vec(openai_req).unwrap_or_default();
     let body_len = body.len();
     tracing::info!(
-        "[claude][nonstream] forwarding model={} url={target} payload_bytes={body_len} elapsed_since_req={:.3}s",
-        openai_req.get("model").and_then(|v| v.as_str()).unwrap_or(""),
+        "[claude][nonstream] forwarding model={} payload_bytes={body_len} elapsed_since_req={:.3}s",
+        openai_req
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
         req_start.elapsed().as_secs_f64()
     );
 
@@ -532,6 +538,40 @@ mod tests {
         reqwest::Client::new()
             .post(format!("http://127.0.0.1:{port}/v1/messages"))
             .json(&body)
+    }
+
+    #[tokio::test]
+    async fn total_timeout_closes_silent_stream_and_records_failure_once() {
+        use crate::attribution::{RequestState, Route};
+        use crate::state::ServiceState;
+        let base =
+            spawn_sse_upstream(vec![": heartbeat\n\n".into()], Duration::from_secs(30)).await;
+        let svc = claude_service(format!("{base}/v1/chat/completions"));
+        let sink = Arc::new(CapturingSink(Mutex::new(Vec::new())));
+        let state = Arc::new(ServiceState::with_sink(svc.clone(), None, sink.clone()));
+        let request = RequestState::new(state, &Default::default(), "m", Route::Service);
+        let started = std::time::Instant::now() - super::STREAM_TIMEOUT;
+        let response = super::handle_stream(
+            request,
+            &svc,
+            &json!({"model":"m","stream":true}),
+            None,
+            started,
+        )
+        .await;
+        let bytes = tokio::time::timeout(
+            Duration::from_secs(3),
+            axum::body::to_bytes(response.into_body(), 65536),
+        )
+        .await
+        .expect("total deadline must not wait for the next chunk")
+        .unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(text.contains("max_tokens"), "{text}");
+        assert_eq!(text.matches("event: message_stop").count(), 1);
+        let entries = records(&sink).await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].2.as_deref(), Some("upstream stream timeout"));
     }
 
     /// 空流：上游 200 但只有空行/注释行 → 保持 `is_started()` 判据，走错误收尾

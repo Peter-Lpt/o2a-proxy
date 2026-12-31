@@ -392,11 +392,7 @@ pub(crate) fn payload_summary(openai_request: &Value, body_len: usize) -> String
         .map(|a| a.len())
         .unwrap_or(0);
     format!(
-        "model={} messages={msgs} tools={tools} has_thinking={} bytes={body_len}",
-        openai_request
-            .get("model")
-            .and_then(|v| v.as_str())
-            .unwrap_or(""),
+        "messages={msgs} tools={tools} has_thinking={} bytes={body_len}",
         openai_request.get("thinking").is_some(),
     )
 }
@@ -621,8 +617,8 @@ pub async fn dispatch_request_as(
     // opencode.ai 会话归因头（每请求计算一次，随 svc 副本流到各模式的 upstream_headers；
     // 注入链与理由见 opencode_session_headers）。必须在模型策略改写前基于原始 payload 派生。
     svc.extra_upstream_headers = opencode_session_headers(&svc, &client_headers, &payload);
-    if let Some((name, value)) = svc.extra_upstream_headers.first() {
-        tracing::debug!("[oc-session] {name}={value}");
+    if !svc.extra_upstream_headers.is_empty() {
+        tracing::debug!("[oc-session] session attribution enabled");
     }
 
     // 模型白名单 / 别名映射（所有分派模式统一施加）

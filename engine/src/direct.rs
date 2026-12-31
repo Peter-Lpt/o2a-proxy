@@ -21,7 +21,7 @@ use crate::proxy::{build_target_with_path, merge_request_attribution, stats_meta
 use crate::sse_pump::{raw_line, send_stream_error, split_line, sse_response};
 use crate::state::classify;
 use crate::state::STREAM_TIMEOUT;
-use crate::upstream::{clip, next_chunk_bounded, read_body_timed};
+use crate::upstream::{next_chunk_bounded, read_body_timed};
 
 /// 上游请求头：
 /// Bearer + x-api-key + anthropic-version + 转发客户端 anthropic-beta + 归因头。
@@ -80,10 +80,7 @@ pub async fn direct_stream(
     client_headers: &axum::http::HeaderMap,
 ) -> Response {
     let target = build_target_with_path(svc, path, query);
-    tracing::info!(
-        "[direct][stream] forwarding url={target} bytes={}",
-        body.len()
-    );
+    tracing::info!("[direct][stream] forwarding bytes={}", body.len());
 
     // 请求重放必须重建：reqwest::RequestBuilder 不是 Clone
     let rebuild = || {
@@ -134,7 +131,12 @@ pub async fn direct_stream(
         let mut client_gone = false;
         let mut pump_error: Option<String> = None;
         'pump: loop {
-            let chunk = match next_chunk_bounded(&mut up, first_seen, STREAM_TIMEOUT).await {
+            let read = tokio::select! {
+                biased;
+                _ = tx.closed() => {client_gone=true;break 'pump;},
+                value = next_chunk_bounded(&mut up, first_seen, STREAM_TIMEOUT, line_buf.len()) => value,
+            };
+            let chunk = match read {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) => {
                     if !saw_data {
@@ -274,7 +276,7 @@ pub async fn direct_non_stream(
 ) -> Response {
     let target = build_target_with_path(svc, path, query);
     tracing::info!(
-        "[direct][nonstream] forwarding url={target} bytes={} elapsed={:.3}s",
+        "[direct][nonstream] forwarding bytes={} elapsed={:.3}s",
         body.len(),
         req_start.elapsed().as_secs_f64()
     );
@@ -357,12 +359,12 @@ pub async fn direct_non_stream(
         // 上游 200 但响应体不是 JSON：客户端可见行为不变（仍原样透传 body 与 200），
         // 但必须留痕——日志 + 统计，且统计带 error（空 usage 且 error 为 None 会被
         // stats_sink 短路），否则整条请求在统计里完全不存在。
-        let snippet = String::from_utf8_lossy(&raw);
+
         tracing::error!(
             "[direct][nonstream] upstream returned {up_status} but response body is not JSON: \
-             model={} url={target} body={}",
+             model={} body_bytes={}",
             svc.model,
-            clip(&snippet, 500)
+            raw.len()
         );
         st.record(
             svc,
@@ -524,6 +526,43 @@ mod tests {
                 .contains("empty stream"),
             "{recs:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn disconnect_cancels_silent_upstream_before_read_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let upstream = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            assert!(stream.read(&mut buf).await.unwrap() > 0);
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 2048\r\n\r\ndata: {}\n\n").await.unwrap();
+            // Simulate a server that stops sending and never closes its half.
+            loop {
+                match stream.read(&mut buf).await {
+                    Ok(0) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+                    Err(e) => panic!("upstream read failed: {e}"),
+                    Ok(_) => continue,
+                }
+            }
+        });
+        let sink = Arc::new(CapturingSink(Mutex::new(Vec::new())));
+        let port = spawn_engine(direct_service(format!("{base}/v1/messages")), sink.clone()).await;
+        let mut response = post_messages(port, messages_body(true))
+            .send()
+            .await
+            .unwrap();
+        assert!(response.chunk().await.unwrap().is_some());
+        drop(response);
+        tokio::time::timeout(Duration::from_secs(3), upstream)
+            .await
+            .expect("silent upstream must be closed")
+            .unwrap();
+        let recs = records(&sink).await;
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].2.as_deref(), Some("client disconnected"));
     }
 
     /// 客户端断连且全程没有 usage：修复前既无 usage 也无读错误 → 零记录；

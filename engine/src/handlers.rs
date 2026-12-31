@@ -89,7 +89,7 @@ async fn handle_any(State(st): State<Arc<ServiceState>>, mut req: Request) -> Re
     //    {"type":"error","error":…}。形状固定成 Anthropic 时，OpenAI 形状的客户端
     //    读不出 error.message，会把门禁错误当成无法解析的响应。
     if method != Method::POST && method != Method::GET {
-        tracing::warn!("[engine] 不支持的方法 {method} {path}：仅支持 GET/POST，返回 405 不转发");
+        tracing::warn!("[engine] 不支持的方法 {method}：仅支持 GET/POST，返回 405 不转发");
         let mode = st.service.read().unwrap_or_else(|e| e.into_inner()).mode();
         return if matches!(
             mode,
@@ -193,6 +193,37 @@ fn client_str(c: o2a_config::ClientKind) -> &'static str {
     }
 }
 
+// Public summaries must not expose URL credentials, signed queries or custom
+// provider paths containing a token. Keep the conventional endpoint for clients.
+fn public_target(target: &str) -> String {
+    let Ok(url) = reqwest::Url::parse(target) else {
+        return String::new();
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return String::new();
+    }
+    let origin = url.origin().ascii_serialization();
+    match url.path() {
+        "/v1/chat/completions" | "/v1/messages" | "/v1/responses" => {
+            format!("{origin}{}", url.path())
+        }
+        _ => origin,
+    }
+}
+
+#[test]
+fn summary_never_echoes_endpoint_credentials() {
+    assert_eq!(
+        public_target("https://user:secret@example.org/key/token?api_key=private#sensitive"),
+        "https://example.org"
+    );
+    assert_eq!(
+        public_target("https://example.org/v1/messages?secret"),
+        "https://example.org/v1/messages"
+    );
+    assert!(public_target("invalid sk-credential").is_empty());
+}
+
 /// GET 端点分发。
 /// /quota 与 /pricing-meta 属 M5；未知 GET 路径回退根摘要。
 fn handle_get(st: &ServiceState, path: &str, query: Option<&str>, headers: &HeaderMap) -> Response {
@@ -282,7 +313,7 @@ fn handle_get(st: &ServiceState, path: &str, query: Option<&str>, headers: &Head
                 "mode": svc.mode().as_str(),
                 "client": client_str(svc.client),
                 "account": svc.account.name,
-                "target": svc.target_url(),
+                "target": public_target(svc.target_url()),
                 "endpoints": [
                     "/stats?period=hour|day|all",
                     "/stats?account=<账号id>&period=day",

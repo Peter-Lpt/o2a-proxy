@@ -1,55 +1,13 @@
 //! On-demand summary of default client directories, independent of proxy routing.
-use super::{collect, ADAPTERS};
-use chrono::{DateTime, Local, Timelike};
+use super::{analytics::summarize, collect, preferences, ADAPTERS};
+use chrono::Local;
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
 use tauri::Manager;
-
-#[derive(Default, serde::Serialize)]
-struct Usage {
-    parts: [i64; 4],
-    hours: [i64; 24],
-    sessions: BTreeSet<usize>,
-    last: i64,
-}
-
-// Keep session identifiers local. A scan-scoped ordinal permits exact unions
-// across dates and models without sending client session IDs to the WebView.
-fn summarize(scan: collect::Scan) -> Value {
-    let mut ids = HashMap::new();
-    let mut days = BTreeMap::new();
-    for e in &scan.events {
-        let Some(t) = DateTime::from_timestamp(e.timestamp, 0) else {
-            continue;
-        };
-        let time = t.with_timezone(&Local);
-        let models = days.entry(time.date_naive()).or_insert_with(BTreeMap::new);
-        let model = if e.model.is_empty() {
-            "未知模型"
-        } else {
-            e.model.as_str()
-        };
-        let usage = models.entry(model).or_insert_with(Usage::default);
-        if !e.session.is_empty() {
-            let next = ids.len();
-            usage
-                .sessions
-                .insert(*ids.entry(&e.session).or_insert(next));
-        }
-        let parts = [e.input, e.output, e.read, e.write];
-        usage.last = usage.last.max(e.timestamp);
-        usage.hours[time.hour() as usize] += parts.iter().sum::<i64>();
-        for (sum, n) in usage.parts.iter_mut().zip(parts) {
-            *sum += n;
-        }
-    }
-    json!({"days":days,"warning":scan.warning})
-}
 
 const SNAPSHOT_TTL: Duration = Duration::from_secs(20);
 const SCAN_WORKERS: usize = 3;
@@ -59,6 +17,7 @@ struct Snapshot {
     root: PathBuf,
     paths: Vec<(&'static str, PathBuf)>,
     finished: Instant,
+    paused: preferences::Paused,
     rows: Vec<Value>,
 }
 static SNAPSHOT: LazyLock<Mutex<Option<Snapshot>>> = LazyLock::new(Default::default);
@@ -69,7 +28,18 @@ fn snapshot_reusable(finished: Instant, requested: Instant, force: bool) -> bool
     finished >= requested || (!force && finished.elapsed() < SNAPSHOT_TTL)
 }
 
+#[cfg(test)]
 fn source_row(a: &super::Adapter, path: &Path, root: &Path, prior: Option<&Value>) -> Value {
+    priced_row(a, path, root, prior, &Value::Null)
+}
+
+fn priced_row(
+    a: &super::Adapter,
+    path: &Path,
+    root: &Path,
+    prior: Option<&Value>,
+    pricing: &Value,
+) -> Value {
     let start = Instant::now();
     let exists = path.try_exists();
     let detected = exists.as_ref().copied().unwrap_or(false);
@@ -81,7 +51,7 @@ fn source_row(a: &super::Adapter, path: &Path, root: &Path, prior: Option<&Value
     let checked = Local::now().timestamp();
     let mut row = match scan {
         Ok(scan) => {
-            let mut row = summarize(scan);
+            let mut row = summarize(scan, a.kind, pricing);
             row["scannedAt"] = json!(checked);
             row["stale"] = json!(false);
             row
@@ -89,7 +59,7 @@ fn source_row(a: &super::Adapter, path: &Path, root: &Path, prior: Option<&Value
         Err(warning) => {
             let mut row = prior
                 .cloned()
-                .unwrap_or_else(|| summarize(collect::Scan::default()));
+                .unwrap_or_else(|| summarize(collect::Scan::default(), a.kind, pricing));
             row["warning"] = json!(warning);
             row["stale"] = json!(true);
             row
@@ -198,6 +168,74 @@ pub struct ScanProgress {
     row: Option<Value>,
 }
 
+async fn change_source(
+    app: tauri::AppHandle,
+    kind: String,
+    pause: Option<bool>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = crate::base_dir(&app.state::<crate::AppState>()).join("data/agents/local");
+        let _guard = preferences::lock(&root)?;
+        let mut cache = SNAPSHOT.lock().map_err(|_| "无法访问本地汇总")?;
+        let prior = cache.as_ref().filter(|s| s.root == root).and_then(|s| {
+            s.rows
+                .iter()
+                .find(|row| row["kind"] == kind && row["paused"] != true)
+        });
+        let result = preferences::change(&root, &kind, pause, prior);
+        if let Some(snapshot) = cache.as_mut().filter(|s| s.root == root) {
+            snapshot.rows.retain(|r| r["kind"] != kind);
+            snapshot.paths.clear();
+        }
+        result
+    })
+    .await
+    .map_err(|_| "更新采集设置任务中断")?
+}
+
+#[tauri::command]
+pub async fn set_agent_paused(
+    app: tauri::AppHandle,
+    kind: String,
+    paused: bool,
+) -> Result<(), String> {
+    change_source(app, kind, Some(paused)).await
+}
+
+#[tauri::command]
+pub async fn clear_agent_index(app: tauri::AppHandle, kind: String) -> Result<(), String> {
+    change_source(app, kind, None).await
+}
+
+fn load_prices(path: &Path) -> Result<Value, String> {
+    let Some(raw) = crate::read_json_opt(path)? else {
+        return Ok(Value::Null);
+    };
+    if !raw.is_object()
+        || raw.get("rules").is_some_and(|rules| {
+            !rules
+                .as_array()
+                .is_some_and(|rows| rows.iter().all(Value::is_object))
+        })
+    {
+        return Err("定价目录格式无效".into());
+    }
+    // Validate the catalog once per refresh, before distributing it to workers.
+    o2a_pricing::validate_pricing_rules(&raw).map_err(|_| "定价规则时间范围重叠")?;
+    Ok(raw)
+}
+
+#[test]
+fn unknown_cost_on_missing_or_conflicting_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pricing.json");
+    assert!(load_prices(&path).unwrap().is_null());
+    std::fs::write(&path, r#"{"rules":[{"model":"test"},{"model":"test"}]}"#).unwrap();
+    assert!(load_prices(&path).is_err());
+    std::fs::write(&path, r#"{"rules":[{"model":"test"}]}"#).unwrap();
+    assert!(load_prices(&path).is_ok());
+}
+
 #[tauri::command]
 pub async fn local_agent_usage(
     app: tauri::AppHandle,
@@ -208,25 +246,42 @@ pub async fn local_agent_usage(
     let requested = Instant::now();
     tauri::async_runtime::spawn_blocking(move || {
         let root = crate::base_dir(&app.state::<crate::AppState>()).join("data/agents/local");
+        let _guard = preferences::lock(&root)?;
+        let paused = preferences::load(&root)?;
         let paths: Paths = ADAPTERS
             .iter()
-            .filter_map(|a| a.path().map(|path| (a, path)))
+            // Even path resolution can stat a source directory (WorkBuddy).
+            .filter_map(|a| {
+                if paused.contains_key(a.kind) {
+                    Some((a, PathBuf::new()))
+                } else {
+                    a.path().map(|path| (a, path))
+                }
+            })
             .collect();
         let keys: Vec<_> = paths
             .iter()
             .map(|(a, path)| (a.kind, path.clone()))
             .collect();
         let mut cache = SNAPSHOT.lock().map_err(|_| "扫描失败")?;
-        let same = cache.as_ref().filter(|s| s.root == root && s.paths == keys);
+        let same = cache
+            .as_ref()
+            .filter(|s| s.root == root && s.paths == keys && s.paused == paused);
         if let Some(s) =
             same.filter(|s| snapshot_reusable(s.finished, requested, force.unwrap_or(false)))
         {
             return Ok(s.rows.clone());
         }
+        let prices = load_prices(&crate::pricing_path(&app.state::<crate::AppState>()));
+        let price_error = prices.is_err();
+        let pricing = prices.unwrap_or(Value::Null);
         let rows = scan_sources_with(
             &paths,
             &root,
-            same.map_or(&[], |s| s.rows.as_slice()),
+            cache
+                .as_ref()
+                .filter(|s| s.root == root)
+                .map_or(&[], |s| s.rows.as_slice()),
             |completed, row| {
                 let _ = on_progress.send(ScanProgress {
                     completed,
@@ -234,11 +289,30 @@ pub async fn local_agent_usage(
                     row: include_rows.unwrap_or(false).then(|| row.clone()),
                 });
             },
-            source_row,
+            |a, path, root, prior| {
+                paused.get(a.kind).cloned().unwrap_or_else(|| {
+                    let mut row = priced_row(
+                        a,
+                        path,
+                        root,
+                        prior.filter(|r| r["paused"] != true),
+                        &pricing,
+                    );
+                    if price_error && row["days"].as_object().is_some_and(|d| !d.is_empty()) {
+                        row["warning"] = format!(
+                            "定价目录无法读取或规则冲突，请检查价格。{}",
+                            row["warning"].as_str().unwrap_or("")
+                        )
+                        .into();
+                    }
+                    row
+                })
+            },
         );
         *cache = Some(Snapshot {
             root,
             paths: keys,
+            paused,
             finished: Instant::now(),
             rows: rows.clone(),
         });
@@ -266,10 +340,14 @@ fn local_ranges_count_cache_once_and_deduplicate_sessions() {
         write: 4,
         ..Default::default()
     });
-    let r = summarize(collect::Scan {
-        events: events.into(),
-        ..Default::default()
-    });
+    let r = summarize(
+        collect::Scan {
+            events: events.into(),
+            ..Default::default()
+        },
+        "pi",
+        &Value::Null,
+    );
     let days = r["days"].as_object().unwrap();
     assert_eq!(days.len(), 5);
     let current = &days[&today.date_naive().to_string()]["m"];
@@ -406,6 +484,22 @@ fn benchmark_installed_source_scans() {
     let snapshot_us = start.elapsed().as_micros();
     assert_eq!(serial.len(), parallel.len());
     assert_eq!(warm.len(), snapshot.len());
+    if let Ok(expected) = std::env::var("O2A_BENCH_EXPECTED_TOKENS") {
+        for scan in [&serial, &parallel, &warm] {
+            let mut total = 0_i64;
+            for source in scan {
+                assert_eq!(source["stale"], false);
+                for day in source["days"].as_object().unwrap().values() {
+                    for model in day.as_object().unwrap().values() {
+                        for n in model["parts"].as_array().unwrap() {
+                            total += n.as_i64().unwrap();
+                        }
+                    }
+                }
+            }
+            assert_eq!(total, expected.parse::<i64>().unwrap());
+        }
+    }
     println!("adapter_count={} serial_cold_ms={serial_ms} parallel_cold_ms={parallel_ms} parallel_warm_ms={warm_ms} snapshot_clone_us={snapshot_us}",paths.len());
     println!("first_visible_ms={first_visible:?}");
     println!(

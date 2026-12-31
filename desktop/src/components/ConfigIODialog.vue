@@ -21,17 +21,19 @@
         <!-- 导出 -->
         <template v-if="mode === 'export'">
           <p class="io-note">
-            下面是当前<b>内存中</b>的配置（含未保存的改动）。导入方只需把它替换进
-            <code>config.json</code>，或在「导入配置」里粘贴。
+            包含未保存的修改、完整 API Key 和接入凭证。文件为明文，剪贴板历史也可能保留密钥。请仅用于个人备份，勿发送给他人。
           </p>
-          <pre ref="preEl" class="io-code" tabindex="0" aria-label="配置 JSON">{{ exportText }}</pre>
+          <label class="io-consent">
+            <input v-model="authorized" type="checkbox" class="cbx" /> 允许本次导出明文凭据
+          </label>
+          <pre v-if="authorized" ref="preEl" class="io-code" tabindex="0" aria-label="配置 JSON">{{ exportText }}</pre>
           <!-- 主操作永远最右：复制是这里的「完成」动作，另存为是它的一种替代路径 -->
           <div class="io-acts">
-            <button class="btn btn-sm" @click="downloadExport">
+            <button class="btn btn-sm" :disabled="!authorized" @click="downloadExport">
               <Icon name="download" :size="11" /> 另存为文件
             </button>
             <span class="sep-v"></span>
-            <button class="btn btn-sm solid" @click="copyExport">
+            <button class="btn btn-sm solid" :disabled="!authorized" @click="copyExport">
               <Icon name="copy" :size="11" /> 复制 JSON
             </button>
           </div>
@@ -99,7 +101,7 @@
 //  - 导出：展示当前内存配置的 JSON，可复制或另存为文件（不落盘，不改变 cfg）。
 //  - 导入：从文件或粘贴板读 JSON，校验形状，按「仅服务 / 整份」覆盖内存 cfg，
 //    然后交给配置页的脏标记 + 保存流程 —— 这样丢弃/回滚语义和手工编辑完全一致。
-import { computed, nextTick, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import { cfg } from "../stores/config";
 import { showToast } from "../stores/ui";
@@ -113,6 +115,10 @@ const text = ref("");
 const parseErr = ref("");
 const scope = ref<"services" | "all">("services");
 
+const authorized = ref(false);
+function conceal() { authorized.value = false; }
+onMounted(() => window.addEventListener("blur", conceal));
+onUnmounted(() => window.removeEventListener("blur", conceal));
 const exportText = computed(() => JSON.stringify(cfg, null, 2));
 
 const parsed = computed<null | { accounts: number; services: number; retry: boolean; proxy: boolean; auth_token: boolean; data: any }>(() => {
@@ -144,8 +150,8 @@ const parsed = computed<null | { accounts: number; services: number; retry: bool
       auth_token: typeof data.auth_token === "string" && data.auth_token.length > 0,
       data,
     };
-  } catch (e: any) {
-    parseErr.value = `JSON 解析失败：${String(e?.message || e)}`;
+  } catch {
+    parseErr.value = "JSON 解析失败，请检查格式与引号";
     return null;
   }
 });
@@ -193,7 +199,8 @@ function doImport() {
 async function copyExport() {
   try {
     await navigator.clipboard.writeText(exportText.value);
-    showToast("配置 JSON 已复制", "success");
+    conceal();
+    showToast("配置 JSON 已复制，请及时清理剪贴板", "success");
   } catch {
     showToast("复制失败：剪贴板权限被拒绝，可手动全选文本复制", "error");
     preEl.value?.focus();
@@ -209,6 +216,7 @@ function downloadExport() {
     a.download = `o2a-config-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 2000);
+    conceal();
     showToast("已导出配置文件", "success");
   } catch (e: any) {
     showToast(`导出失败：${String(e?.message || e)}`, "error");
@@ -235,15 +243,17 @@ function onTab(e: KeyboardEvent) {
 watch(
   () => props.open,
   (v) => {
-    if (!v) return;
+    conceal();
     parseErr.value = "";
     text.value = "";
+    if (!v) return;
     nextTick(() => boxEl.value?.focus());
   }
 );
 </script>
 
 <style scoped>
+.io-consent { display:flex; gap:6px; align-items:center; font-size:var(--fs-body); color:var(--err); }
 .io-mask {
   position: fixed;
   inset: 0;

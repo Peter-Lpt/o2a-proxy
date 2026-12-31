@@ -60,6 +60,8 @@ flowchart LR
 
 ## 安装
 
+桌面用户可先阅读[安装、升级和故障恢复指南](docs/desktop-guide.md)。
+
 ### 1. 代理引擎（Rust 二进制，无运行时依赖）
 
 ```bash
@@ -503,7 +505,7 @@ transcription 的 `stream: "true"` 不支持（400）。`openai-audio` 透传时
 
 旧引擎不认 `services[]` 里的 `kind: "entry"`，所以**面板与引擎要同版本升级**。步骤：
 
-0. **先彩排**（可选但推荐）：`scripts/upgrade-rehearsal.sh` 会用真实配置与统计的**副本**、
+0. **先彩排**（可选但推荐）：`scripts/upgrade-rehearsal.sh` 默认使用隔离的模拟配置与临时统计目录、
    全套空闲端口与本地假上游跑一遍 —— 验证新引擎能直接吃旧形状配置、服务与模型正常、
    经入口转发成功、写出的记录是新形态、`/stats` 口径正确、能优雅关闭，且不改写你的 `config.json`。
    （它启动前会断言端口空闲并拒绝 11010/11011/11012，不会碰到你在跑的服务。）
@@ -853,7 +855,7 @@ cd desktop && pnpm test:units        # 面板纯逻辑单测（聚合形状 / �
 
 # 端到端：真起引擎进程 + 本地假上游，7 个脚本跑完给总账（改完引擎先 cargo build -p o2a-engine）
 bash scripts/e2e/run-all.sh
-REHEARSAL=1 bash scripts/e2e/run-all.sh   # 末尾再跑一次升级彩排（要 release 引擎）
+REHEARSAL=1 bash scripts/e2e/run-all.sh   # 末尾再跑一次升级彩排（复用指定的引擎）
 ```
 
 > 引擎契约测试用内置 mock 上游验证 SSE 事件序列与端点行为，不产生真实调用。
@@ -967,10 +969,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\desktop\scripts\fix-integr
 | 服务已从配置删除、历史记录仍在 | 不拦 | 统计页该行标为「历史（已不在配置中）」 |
 | `config.json` / `auth.json` / `service_ids.json` 内容损坏 | 拦下（拒绝保存，提示从 `.bak` 恢复） | 账号可能加载不到；请先修复文件 |
 
-两个排障工具：`scripts/upgrade-rehearsal.sh`（用真实配置的副本 + 本地假上游跑一遍完整链路，
+两个排障工具：`scripts/upgrade-rehearsal.sh`（用内置模拟数据与本地假上游检查升级链路，可用 `--source` 指定脱敏副本，
 不碰你的数据与端口）、`scripts/migrate_stats_records.py`（旧统计批量迁移，默认 dry-run）。
 
 ## 安全说明
+
+桌面保存会同时管理配置、凭据及相应备份。请把 `.txn` 事务文件、`.bak` 和 `.damaged-*` 副本都按密钥保护，不要把它们发到问题追踪系统。发生异常时，先保留整个数据目录和所有隐藏文件，再按[故障恢复指南](docs/desktop-guide.md)操作。诊断摘要与本地用量 CSV 是不同的导出，后者会包含模型和日期。
+
 
 - **不要提交 `config.json`**：包含 API Key，已加入 `.gitignore`
 - **建议启用 `auth_token`**：生产环境保护代理接口

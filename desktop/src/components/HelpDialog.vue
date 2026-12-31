@@ -20,6 +20,23 @@
 
         <div class="hp-body">
           <section class="hp-sec">
+            <h3>本机诊断</h3>
+            <pre class="hp-report">{{ report }}</pre>
+            <div class="hp-acts">
+              <button type="button" class="btn btn-sm solid export-diagnostics" :disabled="exporting" @click="saveReport">
+                <Icon name="download" :size="12"/>{{ exporting ? '保存中…' : '导出脱敏诊断' }}
+              </button>
+              <span role="status">{{ feedback }}</span>
+            </div>
+            <p class="hp-hint">仅保存上方摘要到本地。不会附带日志、路径、名称、端点、密钥或会话内容。</p>
+          </section>
+          <section class="hp-sec">
+            <h3>故障排查</h3>
+            <p class="hp-note" v-if="!configReady || saveFailed">配置异常时保留配置目录内所有文件。检查磁盘空间及权限，关闭其他正在编辑的实例，再根据主面板顶部提示重试。</p>
+            <p class="hp-note" v-if="hasProxyFailure || !statusReady">检查本地端口是否被占用、账号是否已绑定。修正后保存，再从主面板重新启动。</p>
+            <p class="hp-note">没有代理统计时，确认客户端连接本机服务端口且已启用统计。Agent 页读取本地会话，数据可能与代理统计重叠，请分别查看。</p>
+          </section>
+          <section class="hp-sec">
             <h3>键盘与快捷操作</h3>
             <dl class="hp-keys">
               <div><dt><kbd>Ctrl</kbd> + <kbd>K</kbd></dt><dd>展开服务列表并聚焦第一行</dd></div>
@@ -37,11 +54,12 @@
             </p>
           </section>
 
-          <section class="hp-sec">
-            <h3>文件位置</h3>
+          <details class="hp-sec">
+            <summary>文件位置 · 可能含本机用户名</summary>
             <div v-if="locErr" class="hp-err" role="alert">
               <Icon name="alert" :size="11" /> 位置读取失败：{{ locErr }}
             </div>
+            <div v-else-if="loading" role="status">正在读取位置…</div>
             <div v-else class="hp-paths">
               <div v-for="p in paths" :key="p.key" class="hp-path">
                 <span class="hp-key">{{ p.label }}</span>
@@ -58,9 +76,9 @@
               </button>
             </div>
             <p class="hp-hint">
-              代理运行日志写在上面「日志目录」下的 <code>*.log</code>；引擎与桌面端的错误也会出现在那里。
+              复制或分享前，请检查路径中是否包含私人信息。
             </p>
-          </section>
+          </details>
         </div>
       </div>
     </div>
@@ -69,13 +87,50 @@
 
 <script setup lang="ts">
 // 帮助与诊断：把「藏在文档里的东西」放进面板——快捷键、统计口径、文件位置、日志目录。
-// 只读信息 + 两个动作（复制路径 / 打开 config.json），不做任何写操作。
-import { nextTick, ref, watch } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import { api } from "../api";
 import { showToast } from "../stores/ui";
 
-const props = defineProps<{ open: boolean }>();
+import { version } from "../../package.json";
+import { diagnosticText } from "../stores/diagnostics";
+import { exportDiagnostics } from "../stores/agentExport";
+import { cfg, status } from "../stores/config";
+import { statsError } from "../stores/stats";
+
+const props = defineProps<{
+  open: boolean;
+  configReady: boolean;
+  statusReady: boolean;
+  saveFailed: boolean;
+  hasProxyFailure: boolean;
+}>();
+const report = computed(() => diagnosticText({
+  version,
+  platform: navigator.platform,
+  configReady: props.configReady,
+  statusReady: props.statusReady,
+  saveFailed: props.saveFailed,
+  hasProxyFailure: props.hasProxyFailure,
+  accounts: cfg.accounts?.length ?? 0,
+  services: status.services?.length ?? 0,
+  running: status.services?.filter((s: {running:boolean}) => s.running).length ?? 0,
+  statsFailed: !!statsError.value,
+}));
+const exporting = ref(false);
+const feedback = ref("");
+async function saveReport() {
+  if (exporting.value) return;
+  exporting.value = true;
+  feedback.value = "";
+  try {
+    if (await exportDiagnostics(report.value)) feedback.value = "已导出诊断摘要";
+  } catch {
+    feedback.value = "保存失败，请检查目录权限和可用空间";
+  } finally {
+    exporting.value = false;
+  }
+}
 const emit = defineEmits<{ (e: "close"): void }>();
 
 const boxEl = ref<HTMLElement | null>(null);
@@ -106,8 +161,8 @@ async function reloadLocation() {
       value: String(loc?.[l.key] || ""),
     })).filter((p) => p.value);
     if (!paths.value.length) locErr.value = "后端没有返回位置信息";
-  } catch (e: any) {
-    locErr.value = String(e?.message || e);
+  } catch {
+    locErr.value = "请检查配置目录权限";
   } finally {
     loading.value = false;
   }
@@ -133,11 +188,12 @@ async function openConfig() {
 
 function onTab(e: KeyboardEvent) {
   const items = boxEl.value?.querySelectorAll<HTMLElement>(
-    'button:not([disabled]), [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
+    'summary, button:not([disabled]), [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
   );
-  if (!items || !items.length) return;
-  const first = items[0];
-  const last = items[items.length - 1];
+  const visible = Array.from(items ?? []).filter(el => el.getClientRects().length);
+  if (!visible.length) return;
+  const first = visible[0];
+  const last = visible[visible.length - 1];
   const active = document.activeElement as HTMLElement | null;
   if (e.shiftKey && active === first) {
     e.preventDefault();
@@ -151,6 +207,7 @@ function onTab(e: KeyboardEvent) {
 watch(
   () => props.open,
   (v) => {
+    feedback.value = "";
     if (!v) return;
     nextTick(() => boxEl.value?.focus());
     reloadLocation();
@@ -202,6 +259,13 @@ watch(
   flex-direction: column;
   gap: 14px;
 }
+.hp-report {
+  padding:10px; border-radius:var(--r-sm); background:var(--ink-2);
+  color:var(--txt); white-space:pre-wrap; font:inherit; line-height:1.65;
+  font-size:var(--fs-body); user-select:text;
+}
+.hp-acts span { font-size:var(--fs-label); color:var(--txt-2); align-self:center; }
+.hp-sec summary { cursor:pointer; color:var(--acc); font-size:var(--fs-body); margin-bottom:8px; }
 .hp-sec h3 {
   font-size: var(--fs-fine);
   font-weight: 600;

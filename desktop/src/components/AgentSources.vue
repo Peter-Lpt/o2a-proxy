@@ -3,6 +3,7 @@ import { computed, ref } from "vue";
 import AgentMark from "./AgentMark.vue";
 import Icon from "./Icon.vue";
 import { call } from "../transport";
+import { askConfirm } from "../stores/ui";
 import type { LocalAgent } from "../stores/agentTimeline";
 
 interface Limit {
@@ -13,8 +14,13 @@ interface Limit {
   resetAt: number;
   updatedAt: number;
 }
-const props = defineProps<{ sources: LocalAgent[]; visibility: Record<string, string> }>();
-defineEmits<{ change: [kind: string, mode: string]; close: [] }>();
+const props = defineProps<{ sources: LocalAgent[]; disabled: boolean; visibility: Record<string, string> }>();
+const emit = defineEmits<{ collect: [kind: string, action: "pause" | "resume" | "clear"]; change: [kind: string, mode: string]; close: [] }>();
+function requestClear(source: LocalAgent) {
+  askConfirm("清除 " + source.name + " 的本地索引？",
+    "将移除此来源在本应用中的历史用量。原始会话与代理统计不受影响。恢复采集后仅能重建仍存在的会话。",
+    () => emit("collect", source.kind, "clear"), "清除索引");
+}
 const toolbar = ref<HTMLElement>();
 const quota = ref(false);
 function switchPane(showQuota: boolean) {
@@ -26,8 +32,8 @@ const official = computed(() => props.sources.filter(a => a.official));
 const groups = computed(() => {
   const rows = props.sources.map(a => ({ ...a, count: Object.keys(a.days).length }));
   return [
-    { title: "本机来源", rows: rows.filter(a => a.detected || a.count || a.warning) },
-    { title: "未检测到", rows: rows.filter(a => !a.detected && !a.count && !a.warning) },
+    { title: "本机来源", rows: rows.filter(a => a.paused || a.detected || a.count || a.warning) },
+    { title: "未检测到", rows: rows.filter(a => !a.paused && !a.detected && !a.count && !a.warning) },
   ].filter(g => g.rows.length);
 });
 function remaining(percent: number) {
@@ -48,15 +54,15 @@ function toggle(kind: string) {
   localStorage.setItem(key(kind), enabled.value[kind] ? "1" : "0");
 }
 async function query(kind: string) {
-  if (busy.value || !enabled.value[kind]) return;
+  if (busy.value || !enabled.value[kind] || props.sources.find(a => a.kind === kind)?.paused) return;
   busy.value = kind;
   errors.value[kind] = "";
   try {
     const next = await call<Limit[]>("local_agent_quota", { kind });
     if (next.length) results.value[kind] = next;
     else errors.value[kind] = (results.value[kind]?.length ? "保留上次额度；" : "") + "当前登录未返回额度";
-  } catch (e) {
-    errors.value[kind] = (results.value[kind]?.length ? "保留上次额度；" : "") + String(e);
+  } catch {
+    errors.value[kind] = (results.value[kind]?.length ? "保留上次额度；" : "") + "查询失败，请检查 CLI 登录和网络";
   } finally {
     busy.value = "";
   }
@@ -73,7 +79,7 @@ async function query(kind: string) {
       <button class="done" @click="$emit('close')"><Icon name="check" :size="14"/>完成</button>
     </div>
     <div v-if="!quota" class="pane">
-      <p>自动显示已检测到、有历史用量或暂时读取失败的来源。隐藏后仍会扫描，用量不计入汇总。</p>
+      <p>自动显示已检测到、有历史用量或暂时读取失败的来源。隐藏后仍会扫描，用量不计入汇总。停止采集会保留历史索引，可单独清除。</p>
       <section v-for="group in groups" :key="group.title">
         <h3>{{ group.title }} <span>{{ group.rows.length }}</span></h3>
         <article v-for="a in group.rows" :key="a.kind">
@@ -81,7 +87,8 @@ async function query(kind: string) {
             <AgentMark :kind="a.kind" :name="a.name" />
             <div class="identity">
               <b>{{ a.name }}</b>
-              <small v-if="a.stale" class="warn">读取失败 · {{ a.count ? '保留旧记录' : '暂无可信用量' }}</small>
+              <small v-if="a.paused" class="warn">已停止 · {{ a.count ? a.count + ' 天记录' : '无索引' }}</small>
+              <small v-else-if="a.stale" class="warn">读取失败 · {{ a.count ? '保留旧记录' : '暂无可信用量' }}</small>
               <small v-else-if="a.count" class="active">{{ a.count }} 天有记录</small>
               <small v-else-if="a.detected">暂无用量</small>
             </div>
@@ -92,6 +99,10 @@ async function query(kind: string) {
           </div>
           <p v-if="a.warning" class="warn">{{ a.warning }}</p>
           <small v-else-if="a.kind === 'doubaowork'">仅读取 VibeBar 已保存的输入量</small>
+          <div class="collect">
+            <button v-if="a.paused" :disabled="disabled" class="clear" @click="requestClear(a)">清除索引</button>
+            <button :disabled="disabled" @click="emit('collect', a.kind, a.paused ? 'resume' : 'pause')">{{ a.paused ? "恢复采集" : "停止采集" }}</button>
+          </div>
         </article>
       </section>
     </div>
@@ -102,17 +113,18 @@ async function query(kind: string) {
           <AgentMark :kind="a.kind" :name="a.name" />
           <div class="identity">
             <b>{{ a.name }}</b>
-            <small v-if="enabled[a.kind] && results[a.kind]?.length">
+            <small v-if="a.paused">已停止采集，无法查询</small>
+            <small v-else-if="enabled[a.kind] && results[a.kind]?.length">
               {{ new Date(results[a.kind][0].updatedAt * 1000).toLocaleTimeString("zh-CN", { hour12:false }) }} 更新
             </small>
             <small v-else>{{ a.kind === 'dsh' ? '账户余额' : '订阅用量' }}</small>
           </div>
-          <button v-if="enabled[a.kind]" class="query" :disabled="!!busy" @click="query(a.kind)">
+          <button v-if="enabled[a.kind]" class="query" :disabled="!!busy || a.paused" @click="query(a.kind)">
             <Icon name="refresh" :size="12" :class="{ spinning: busy === a.kind }"/>
             {{ busy === a.kind ? '查询中' : results[a.kind]?.length ? '刷新' : '查询' }}
           </button>
           <input class="cbx tgl" type="checkbox" role="switch" :aria-label="'启用 ' + a.name + ' 额度查询'"
-            :checked="enabled[a.kind]" @change="toggle(a.kind)">
+            :disabled="a.paused" :checked="enabled[a.kind]" @change="toggle(a.kind)">
         </div>
         <div v-if="enabled[a.kind]" aria-live="polite">
           <p v-if="errors[a.kind]" class="warn">{{ errors[a.kind] }}</p>
@@ -150,7 +162,12 @@ p { margin:6px 0 14px; }
 h3 { color:var(--txt-2); font-size:var(--fs-body); gap:6px; margin:16px 0 5px; }
 h3 span { color:var(--txt-2); background:var(--ink-2); font-size:var(--fs-fine); padding:1px 6px; border-radius:9px; }
 h3::after { content:""; height:1px; flex:1; background:var(--line); margin-left:4px; }
-article { padding:8px 0; }
+article { padding:8px 0 4px; }
+.collect { display:flex; justify-content:flex-end; gap:8px; }
+.collect button { padding:4px 6px; color:var(--txt-2); font-size:var(--fs-label); border-radius:5px; }
+.collect button:hover { background:var(--ink-2); }
+.collect .clear { color:var(--err); }
+.collect button:disabled { opacity:.55; }
 article + article { border-top:1px solid var(--line); }
 .identity { flex:1; min-width:0; }
 b { display:block; font-size:var(--fs-title); color:var(--txt); }

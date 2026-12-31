@@ -36,7 +36,7 @@ export async function listen<T = any>(
   event: string,
   handler: (event: { event: string; payload: T }) => void
 ): Promise<() => void> {
-  if (DEV_MOCK) return mockListen();
+  if (DEV_MOCK) return mockListen(event, handler);
   return tauriListen<T>(event, handler);
 }
 

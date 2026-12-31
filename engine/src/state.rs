@@ -276,10 +276,12 @@ pub struct EngineState {
 impl EngineState {
     pub fn new(config_path: std::path::PathBuf, filter: Option<String>) -> anyhow::Result<Self> {
         // 统计设置（CACHE_STATS_* env 优先，其次 config 顶层字段）
-        let cfg_raw: serde_json::Value = std::fs::read_to_string(&config_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or(serde_json::json!({}));
+        let (raw, _) = o2a_config::storage::ConfigStore::read_current(
+            &config_path,
+            &o2a_config::resolve_auth_path(&config_path),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let cfg_raw = raw.unwrap_or_default();
         let settings = o2a_config::resolve_stats_settings(&cfg_raw);
         let stats = if settings.enabled {
             let pricing_path = o2a_config::resolve_pricing_path(Some(&config_path));

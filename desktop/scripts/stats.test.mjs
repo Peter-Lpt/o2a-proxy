@@ -1,6 +1,18 @@
 import assert from "node:assert/strict";
 import { createServer } from "vite";
 
+// The store reads preferences on import. Keep the Node fixture in memory
+// even when the host has a persistent Web Storage backend.
+const preferences = new Map();
+Object.defineProperty(globalThis, "localStorage", {
+  configurable: true,
+  value: {
+    getItem: key => preferences.get(key) ?? null,
+    setItem: (key, value) => preferences.set(key, String(value)),
+    removeItem: key => preferences.delete(key),
+  },
+});
+
 // 用 Vite 加载实际 store，手动控制 Tauri 响应顺序。
 const server = await createServer({ configFile: false, optimizeDeps: { noDiscovery: true, include: [] }, server: { middlewareMode: true, hmr: false } });
 try {
@@ -11,6 +23,9 @@ try {
   api.getStats = () => new Promise((resolve, reject) => stats.push({ resolve, reject }));
   api.getLive = () => new Promise((resolve, reject) => live.push({ resolve, reject }));
 
+  assert.equal(s.range.value, "today");
+  s.persistRangePref();
+  assert.equal(preferences.get("o2a-stats-range"), "today");
   const first = s.loadStats();
   selected.value = "svc-b";
   const second = s.loadStats();
@@ -21,6 +36,8 @@ try {
   assert.equal(s.stats.today, 2);
 
   s.range.value = "custom";
+  s.persistRangePref();
+  assert.equal(preferences.has("o2a-stats-range"), false);
   s.customRange.value = { start: "2026-01-01", end: "2026-01-02" };
   const old = s.loadStats();
   s.customRange.value.end = "2026-01-03";

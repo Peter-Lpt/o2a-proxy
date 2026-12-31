@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_call:
   push:
     branches: [main]
   pull_request:
@@ -17,23 +18,27 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - name: 版本一致性检查
+        run: python3 scripts/check-release.py
+      - name: 反向验证标签不一致时拒绝发布
         run: |
-          V1=$(python3 -c "import json;print(json.load(open('desktop/package.json'))['version'])")
-          V2=$(grep -m1 '^version' desktop/src-tauri/Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')
-          V3=$(python3 -c "import json;print(json.load(open('desktop/src-tauri/tauri.conf.json'))['version'])")
-          V4=$(awk '/^\[workspace\.package\]/{f=1} f && /^version/{gsub(/[^0-9.]/,"");print;exit}' Cargo.toml)
-          echo "package.json=$V1  desktop/Cargo.toml=$V2  tauri.conf.json=$V3  workspace=$V4"
-          for v in "$V2" "$V3" "$V4"; do
-            if [ "$V1" != "$v" ]; then
-              echo "::error::版本号不一致：package.json=$V1 而 $v"; exit 1
-            fi
-          done
-          if [ -n "$GITHUB_REF_NAME" ] && [[ "$GITHUB_REF_NAME" == v* ]]; then
-            if [ "$V1" != "${GITHUB_REF_NAME#v}" ]; then
-              echo "::error::tag ${GITHUB_REF_NAME#v} 与版本 $V1 不一致"; exit 1
-            fi
+          if python3 scripts/check-release.py --tag v-invalid; then
+            echo "::error::错误的版本标签未被拒绝"
+            exit 1
           fi
+
+  storage-tests:
+    runs-on: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p o2a-config
 
   # 工作区：格式 + 单测 + 契约测试 + clippy
   workspace-tests:
@@ -47,9 +52,15 @@ jobs:
       - name: 格式检查
         run: cargo fmt --all -- --check
       - name: 引擎单元与契约测试
-        run: cargo test --workspace --all-features
+        run: cargo test --workspace --all-features --locked
       - name: clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: 引擎端到端测试（仅本地模拟上游）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y netcat-openbsd jq
+          cargo build --locked -p o2a-engine
+          REHEARSAL=1 bash scripts/e2e/run-all.sh
 
   # 依赖安全审计（RustSec）
   audit:
@@ -74,16 +85,37 @@ jobs:
           version: 11.9.0
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
           cache-dependency-path: desktop/pnpm-lock.yaml
       - name: 安装依赖
         run: pnpm install --frozen-lockfile
+      - name: 前端单测
+        run: pnpm test:units
       - name: 类型检查 + 构建
         run: pnpm build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-dist
+          path: desktop/dist
+          if-no-files-found: error
+          retention-days: 1
+      - name: 安装中文字体
+        run: sudo apt-get update && sudo apt-get install -y fonts-noto-cjk
+      - name: Agent 界面回归（仅模拟数据）
+        run: |
+          export CHROME_BIN="$(command -v google-chrome)"
+          AGENT_UI_OUTPUT="$RUNNER_TEMP/agent-ui" pnpm test:agent-ui
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: agent-ui
+          path: ${{ runner.temp }}/agent-ui
+          retention-days: 7
 
   # Rust 命令层：编译 + 执行单测（此前只 check，21 例测试从未真正跑过）
   rust-check:
+    needs: desktop-build
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -101,14 +133,22 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
             libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-dist
+          path: desktop/dist
+      - name: 构建 Tauri 资源目录所需的引擎
+        run: cargo build --manifest-path ../../Cargo.toml -p o2a-engine --locked --release
       - name: cargo check
-        run: cargo check
+        run: cargo check --locked
       - name: cargo test（命令层单测）
-        run: cargo test --no-fail-fast
+        run: cargo test --no-fail-fast --locked --features custom-protocol
+      - name: 10 万事件索引压力测试（独立 HOME）
+        run: python3 ../../scripts/benchmark-agent.py --repeat 1
       - name: cargo fmt --check
         run: cargo fmt -- --check
       # 这个 crate 不在 workspace 里（workspace 的 clippy 作业覆盖不到），此前只跑 check，
       # 于是累积了 6 条 lint（too_many_arguments / needless_borrow / len>=1 …）没人管。
       - name: cargo clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 

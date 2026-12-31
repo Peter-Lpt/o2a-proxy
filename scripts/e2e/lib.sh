@@ -61,7 +61,11 @@ e2e_init() { # $1 = 临时目录标签 → /tmp/o2a-<tag>.XXXXXX
     echo "或指定已有的：BIN=target/release/o2a-engine bash $0" >&2
     exit 2
   fi
-  E2E_TMP="$(mktemp -d "/tmp/o2a-${tag}.XXXXXX")"
+  E2E_TMP="$(mktemp -d "/tmp/o2a-${tag}.XXXXXX")" || exit 2
+  # Inherited paths or fallback accounts could route isolated tests to live data.
+  unset O2A_CONFIG O2A_AUTH O2A_PRICING O2A_PLANS O2A_ROOT DASHSCOPE_API_KEY DASHSCOPE_URL
+  unset CACHE_STATS_DIR CACHE_STATS_ENABLED CACHE_STATS_RETENTION_DAYS
+  export HOME="$E2E_TMP" NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
   E2E_PASS=0
   E2E_FAIL=0
   echo "TMP=${E2E_TMP}"

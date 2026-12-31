@@ -4,7 +4,7 @@
 # 用法：
 #   cargo build -p o2a-engine --offline            # 先有二进制
 #   bash scripts/e2e/run-all.sh                    # 跑全部
-#   REHEARSAL=1 bash scripts/e2e/run-all.sh         # 末尾再跑一次升级彩排（需要 release 引擎）
+#   REHEARSAL=1 bash scripts/e2e/run-all.sh         # 末尾用同一引擎跑隔离升级彩排
 #   BIN=target/release/o2a-engine bash scripts/e2e/run-all.sh
 #
 # 判定（统一契约，不认识别的信号）：脚本退出码为 0 **且** 日志里有

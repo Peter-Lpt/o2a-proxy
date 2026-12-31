@@ -751,7 +751,11 @@ async fn snapshot_cache_tracks_credentials_and_endpoints() {
         Some(original.clone())
     );
     for field in ["key", "url"] {
-        let mut changed = ctx(tmp.path(), c.account.clone(), fixed_now(2026, 1, 11, 12, 0, 0));
+        let mut changed = ctx(
+            tmp.path(),
+            c.account.clone(),
+            fixed_now(2026, 1, 11, 12, 0, 0),
+        );
         if field == "key" {
             changed.account.api_key = "updated".into();
         } else {

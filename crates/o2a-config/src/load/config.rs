@@ -1,6 +1,6 @@
 //! config.json 主体加载：旧结构迁移、服务装配与（可选的）service_ids 惰性写回。
 
-use super::auth::{load_auth_from, resolve_api_key};
+use super::auth::{parse_auth, resolve_api_key};
 use super::parse::{
     new_service_id, parse_accounts, parse_openai_api, parse_service_enabled, parse_thinking_mode,
     value_to_string,
@@ -15,16 +15,44 @@ use crate::paths::{
     normalize_image_url, normalize_openai_url, normalize_speech_url, normalize_transcription_url,
     normalize_video_url, resolve_auth_path, resolve_config_path,
 };
+use crate::storage::ConfigStore;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
-use std::fs;
 use std::path::Path;
+
+fn read_pair(path: &Path) -> Result<(Value, HashMap<String, String>), String> {
+    let (config, auth) = ConfigStore::read_current(path, &resolve_auth_path(path))?;
+    Ok((
+        config.unwrap_or_default(),
+        parse_auth(auth.unwrap_or_default()),
+    ))
+}
+
+/// One generation of raw settings, resolved accounts and services. Do not derive
+/// Debug or Serialize here: the snapshot contains credential material.
+pub struct ConfigSnapshot {
+    pub raw: Value,
+    pub accounts: Vec<Account>,
+    pub services: Vec<Service>,
+}
+
+pub fn load_snapshot_at(path: &Path) -> Result<ConfigSnapshot, String> {
+    let (mut raw, auth) = read_pair(path)?;
+    ensure_service_ids(path, &mut raw);
+    let accounts = parse_accounts(&raw, &auth);
+    let services = services_from(&raw, auth);
+    Ok(ConfigSnapshot {
+        raw,
+        accounts,
+        services,
+    })
+}
 
 /// 读取配置里的账号列表（含 auth.json 密钥解析），按配置顺序返回。
 pub fn load_accounts_at(config_path: &Path) -> Vec<Account> {
-    let raw = fs::read_to_string(config_path).unwrap_or_default();
-    let config: Value = serde_json::from_str(&raw).unwrap_or(Value::Object(Map::new()));
-    let auth = load_auth_from(&resolve_auth_path(config_path));
+    let Ok((config, auth)) = read_pair(config_path) else {
+        return Vec::new();
+    };
     parse_accounts(&config, &auth)
 }
 
@@ -49,22 +77,28 @@ pub fn load_config_readonly_at(config_path: &Path) -> Vec<Service> {
 }
 
 fn load_config_at_inner(config_path: &Path, writeback: bool) -> Vec<Service> {
-    let mut services: Vec<Service> = Vec::new();
-
-    let raw = fs::read_to_string(config_path).unwrap_or_default();
-    let mut config: Value = serde_json::from_str(&raw).unwrap_or(Value::Object(Map::new()));
-
-    if config.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
-        if writeback {
-            ensure_service_ids(config_path, &mut config);
+    let (mut config, auth) = match read_pair(config_path) {
+        Ok(pair) => pair,
+        Err(error) => {
+            tracing::error!("[config] {error}");
+            return Vec::new();
         }
+    };
+    if writeback {
+        ensure_service_ids(config_path, &mut config);
+    }
+    services_from(&config, auth)
+}
 
+fn services_from(config: &Value, auth: HashMap<String, String>) -> Vec<Service> {
+    let mut services = Vec::new();
+    if config.as_object().is_some_and(|o| !o.is_empty()) {
         let services_raw = config
             .get("services")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let auth = load_auth_from(&resolve_auth_path(config_path));
+
         let top_auth_token = config
             .get("auth_token")
             .and_then(Value::as_str)
@@ -74,7 +108,7 @@ fn load_config_at_inner(config_path: &Path, writeback: bool) -> Vec<Service> {
 
         // 账号解析（提取为 parse_accounts，供入口按账号装载复用）
         let mut accounts: HashMap<String, Account> = HashMap::new();
-        for acc in parse_accounts(&config, &auth) {
+        for acc in parse_accounts(config, &auth) {
             accounts.insert(acc.id.clone(), acc);
         }
 
@@ -479,7 +513,7 @@ fn load_config_at_inner(config_path: &Path, writeback: bool) -> Vec<Service> {
     // 顶层 `entry` 块 → 一条 kind=entry 的服务：老配置零改动即可让入口走服务装载路径。
     // `services[]` 里已经有入口时以它为准，不重复合成。
     if !services.iter().any(|s| s.is_entry()) {
-        if let Some(entry_svc) = entry_service_from_block(&config) {
+        if let Some(entry_svc) = entry_service_from_block(config) {
             services.push(entry_svc);
         }
     }

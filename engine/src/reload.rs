@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use o2a_config::load_config_at;
+use o2a_config::load_snapshot_at;
 
 use crate::state::{
     diff_services, matches_filter, service_selectable, EngineState, ReloadGuard, RunnerHandle,
@@ -42,7 +42,11 @@ pub async fn do_reload_result(state: Arc<EngineState>) -> anyhow::Result<usize> 
 }
 
 async fn reload_services(state: &Arc<EngineState>) -> anyhow::Result<()> {
-    let services = load_config_at(&state.config_path);
+    let snapshot = load_snapshot_at(&state.config_path).map_err(anyhow::Error::msg)?;
+    if snapshot.raw.is_null() && snapshot.services.is_empty() {
+        anyhow::bail!("配置文件不存在，保留当前服务");
+    }
+    let services = snapshot.services;
     let services: Vec<_> = services
         .into_iter()
         .filter(service_selectable)

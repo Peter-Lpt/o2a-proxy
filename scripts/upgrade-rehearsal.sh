@@ -1,71 +1,96 @@
 #!/usr/bin/env bash
-# 升级彩排：用「真实配置 + 真实统计副本」在新构建上跑一遍完整链路。
-#
-# 目的：升级前先确认——新引擎能直接吃旧形状的配置（顶层 `entry` 块，不要求先保存）、
-#      服务与模型列表正常、经入口转发成功、写出的记录是新形态、`/stats` 口径正确、
-#      能优雅关闭，而且**不会改写你的 config.json**。
-#
-# 安全性：全程只用空闲端口，且启动前断言这些端口确实空闲（绝不碰 11010/11011 等生产端口）；
-#        上游地址被改成本地假上游，不会真的调用外部 API；统计目录是副本；
-#        所有服务（含入口）的 listen_host 一律强制为 127.0.0.1 —— 真实 auth_token 与真实
-#        账号密钥只会出现在回环地址上，绝不用随机端口对外监听。
-#
-# 用法：
-#   scripts/upgrade-rehearsal.sh [--root <项目根>] [--keep]
-#     --root PATH  项目根（默认：脚本所在目录的上一级）
-#     --keep       结束后保留临时目录（失败时一律保留现场，否则引擎日志就没法看了）
+# 在临时目录用旧版入口、脱敏凭据、历史记录与本地模拟上游进行升级彩排。
+#   默认只生成测试数据，不读取项目根的账号、配置或统计。
+#   --root PATH    指定项目根，默认取仓库路径
+#   --source PATH  可选脱敏样本目录（含 config.json，禁止使用生产目录）
+#   --keep         保留临时测试目录，失败时自动保留
+#   BIN=path       指定待测引擎，默认 target/release/o2a-engine
+#   ROLLBACK_BIN=path 指定用于回退验证的旧版引擎，默认同版本重启
 set -uo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/e2e/lib.sh"
 
+umask 077
+sample=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --root) E2E_ROOT="${2:-}"; shift 2 ;;
+    --root|--source)
+      [ -d "${2:-}" ] || { echo "需要有效目录: $1" >&2; exit 2; }
+      location="$(cd "$2" && pwd -P)" || exit 2
+      if [ "$1" = "--root" ]; then E2E_ROOT="$location"; else sample="$location"; fi
+      shift 2 ;;
     --keep) E2E_KEEP_TMP=1; shift ;;
     -h|--help) sed -n '2,/^set /p' "$0" | sed '/^set /d; s/^# \{0,1\}//'; exit 0 ;;
     *) echo "未知参数: $1（--help 查看用法）" >&2; exit 2 ;;
   esac
 done
 
-# 彩排固定用 release 引擎；失败时保留现场（引擎日志是排障的唯一线索）。
-E2E_BIN="$E2E_ROOT/target/release/o2a-engine"
+E2E_BIN="${BIN:-$E2E_ROOT/target/release/o2a-engine}"
 E2E_BUILD_HINT="cargo build -p o2a-engine --release"
 E2E_KEEP_ON_FAIL=1
-[ -f "$E2E_ROOT/config.json" ] || { echo "项目根里没有 config.json：${E2E_ROOT}" >&2; exit 2; }
 e2e_init rehearsal
-
-# ---------------------------------------------------------------- 假上游
+rollback="${ROLLBACK_BIN:-$E2E_BIN}"
+[ -x "$rollback" ] || { echo "回退引擎不可用" >&2; exit 2; }
 UP_PORT="$(free_port)"
 fake_upstream_start "$UP_PORT" --models rehearsal-model --chat-model rehearsal-model --usage 11,3
 
-# ---------------------------------------------------------------- 复制真实文件
-cp "$E2E_ROOT/config.json" "$E2E_TMP/config.json"
-cp "$E2E_ROOT/auth.json" "$E2E_TMP/auth.json" 2>/dev/null
-[ -f "$E2E_ROOT/pricing.json" ] && cp "$E2E_ROOT/pricing.json" "$E2E_TMP/pricing.json"
-# plans.json 与 pricing.json 同目录、同属读取端依赖（订阅计划链路），漏掉它这条链路就没被覆盖
-[ -f "$E2E_ROOT/plans.json" ] && cp "$E2E_ROOT/plans.json" "$E2E_TMP/plans.json"
-[ -f "$E2E_ROOT/service_ids.json" ] && cp "$E2E_ROOT/service_ids.json" "$E2E_TMP/service_ids.json"
 mkdir -p "$E2E_TMP/cache_stats"
-cp "$E2E_ROOT"/data/cache_stats/*.jsonl "$E2E_TMP/cache_stats/" 2>/dev/null
-cp -R "$E2E_ROOT/data/cache_stats/summary" "$E2E_TMP/cache_stats/summary" 2>/dev/null
+if [ -z "$sample" ]; then
+  cat > "$E2E_TMP/config.json" <<'JSON'
+{
+  "auth_token":"tok-fixture",
+  "cache_stats_enabled":true,
+  "accounts":[{"id":"acc-1","name":"mock","openai_url":"http://127.0.0.1:1/v1"}],
+  "entry":{"enabled":true,"listen":true,"accounts":["acc-1"],"models":["rehearsal-model"]},
+  "services":[{"id":"svc-12345678","comment":"legacy","account":"acc-1","model":"rehearsal-model","models":["rehearsal-model"]}]
+}
+JSON
+  echo '{"acc-1":{"type":"api_key","key":"sk-rehearsal-fixture"}}' > "$E2E_TMP/auth.json"
+  echo '{"legacy":"svc-12345678"}' > "$E2E_TMP/service_ids.json"
+  today="$(date +%Y-%m-%d)"
+  echo "{\"timestamp\":\"${today}T00:00:00\",\"service\":\"聚合\",\"service_id\":\"svc-entry\",\"account\":\"acc-1\",\"model\":\"rehearsal-model\",\"input_tokens\":123}" > "$E2E_TMP/cache_stats/$today.jsonl"
+else
+  [ "$sample" != "$(pwd -P)" ] || { echo "请使用独立脱敏目录" >&2; exit 2; }
+  cp "$sample/config.json" "$E2E_TMP/" || exit 2
+  for name in auth.json pricing.json plans.json service_ids.json; do
+    if [ -f "$sample/$name" ]; then cp "$sample/$name" "$E2E_TMP/" || exit 2; fi
+  done
+  for file in "$sample"/data/cache_stats/*.jsonl; do
+    if [ -f "$file" ]; then cp "$file" "$E2E_TMP/cache_stats/" || exit 2; fi
+  done
+  if [ -d "$sample/data/cache_stats/summary" ]; then
+    cp -R "$sample/data/cache_stats/summary" "$E2E_TMP/cache_stats/" || exit 2
+  fi
+fi
 
 # ---------------------------------------------------------------- 只改端口、上游与监听地址
 ENTRY_PORT="$(free_port)"
 SVC_PORTS=""
 for _ in $(seq 1 20); do SVC_PORTS="$SVC_PORTS $(free_port)"; done
-python3 - "$E2E_TMP/config.json" "$ENTRY_PORT" "$UP_PORT" "$SVC_PORTS" <<'PY'
+python3 - "$E2E_TMP/config.json" "$ENTRY_PORT" "$UP_PORT" "$SVC_PORTS" <<'PY' || exit 2
 import json, sys
 path, entry_port, up_port = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 svc_ports = [int(x) for x in sys.argv[4].split()]
 cfg = json.load(open(path))
+def local_only(x):
+    if isinstance(x, list):
+        for item in x:
+            local_only(item)
+    elif isinstance(x, dict):
+        for k, v in x.items():
+            if isinstance(v, str) and (v.startswith(("http://", "https://")) or k.endswith("_url")) and v:
+                x[k] = f"http://127.0.0.1:{up_port}/v1"
+            else:
+                local_only(v)
+local_only(cfg)
 cfg["cache_stats_dir"] = path.rsplit("/", 1)[0] + "/cache_stats"
 if isinstance(cfg.get("entry"), dict):
     cfg["entry"]["port"] = entry_port
-    cfg["entry"]["listen_host"] = "127.0.0.1"  # 真实 auth_token 只留在回环上
+    cfg["entry"]["listen_host"] = "127.0.0.1"
 for i, svc in enumerate(cfg.get("services") or []):
-    if i < len(svc_ports):
+    if svc.get("kind") == "entry":
+        svc["listen_address"] = entry_port
+    elif i < len(svc_ports):
         svc["listen_address"] = svc_ports[i]
-    # 安全：彩排带着真实 auth_token 与真实账号密钥，监听地址一律钉回环，
-    # 否则用户配置里的非回环 listen_host 会让彩排在随机端口上对外提供服务。
     svc["listen_host"] = "127.0.0.1"
 for acc in cfg.get("accounts") or []:
     if acc.get("openai_url"):
@@ -91,7 +116,10 @@ PY
 echo "  入口服务 id：${ENTRY_ID}（显示名以引擎 /status 上报为准）"
 
 # 与引擎启动前的配置内容做基线：第 7 步据此判断引擎有没有改写配置文件（与配置形状无关）
-cp "$E2E_TMP/config.json" "$E2E_TMP/config.before-engine.json"
+cp "$E2E_TMP/config.json" "$E2E_TMP/config.before-engine.json" || exit 2
+for name in auth.json service_ids.json; do
+  if [ -f "$E2E_TMP/$name" ]; then cp "$E2E_TMP/$name" "$E2E_TMP/$name.before" || exit 2; fi
+done
 
 # 自我保护：断言要用的端口确实空闲，且绝不与常见生产端口重合
 python3 - "$ENTRY_PORT" $SVC_PORTS <<'PY' || { echo "端口校验失败，放弃彩排" >&2; exit 2; }
@@ -146,7 +174,7 @@ else
   bad "/status 缺 entry_name（无法核对记录里的 service）"
 fi
 
-echo "== 3. /v1/models 与一次真实转发 =="
+echo "== 3. /v1/models 与一次本地模拟转发 =="
 curl -s "${AUTH[@]}" "http://127.0.0.1:$ENTRY_PORT/v1/models" -o "$E2E_TMP/models.json"
 MODEL="$(python3 -c "import json;d=json.load(open('$E2E_TMP/models.json'));print(d['data'][0]['id'])" 2>/dev/null)"
 [ -n "${MODEL:-}" ] && ok "/v1/models 列出名字：${MODEL}" || bad "/v1/models 为空"
@@ -158,7 +186,7 @@ CODE="$(curl -s "${AUTH[@]}" -X POST "http://127.0.0.1:$ENTRY_PORT/v1/chat/compl
 
 echo "== 4. 新引擎写出的记录形态 =="
 REC="$(tail -1 "$E2E_TMP/cache_stats/$(date +%Y-%m-%d).jsonl" 2>/dev/null)"
-python3 - "$REC" "$ENTRY_ID" "$ENTRY_NAME" <<'PY' && ok "记录：service=${ENTRY_NAME} / service_id=${ENTRY_ID} / 带真实账号 / 无旧字段" || bad "记录形态不符"
+python3 - "$REC" "$ENTRY_ID" "$ENTRY_NAME" <<'PY' && ok "记录：service=${ENTRY_NAME} / service_id=${ENTRY_ID} / 带转发账号 / 无旧字段" || bad "记录形态不符"
 import json, sys
 line = sys.argv[1] if len(sys.argv) > 1 else ""
 assert line.strip(), "没有新记录"
@@ -174,6 +202,9 @@ for q in "period=day" "period=day&account=acc-none"; do
   curl -s "${AUTH[@]}" "http://127.0.0.1:$ENTRY_PORT/stats?$q" -o "$E2E_TMP/s.json"
   REQ="$(python3 -c "import json;d=json.load(open('$E2E_TMP/s.json'));print(d.get('daily_total',{}).get('requests','?'))" 2>/dev/null)"
   echo "    ?${q} → requests=${REQ}"
+  if [ -z "$sample" ] && [ "$q" = "period=day" ]; then
+    [ "$REQ" = 2 ] && ok "历史请求与本次转发各计一次" || bad "历史请求计数不一致"
+  fi
 done
 python3 - "$E2E_TMP/s.json" <<'PY' && ok "未知账号如实返回 0" || bad "未知账号口径不对"
 import json, sys
@@ -199,6 +230,31 @@ else
   bad "配置文件被改写（启动前 ${BEFORE_SHA}… ≠ 结束时 ${AFTER_SHA}…）"
 fi
 
+if [ -z "$sample" ]; then
+  echo "== 8. 用原配置重启并核对回退后的账号与历史统计 =="
+  "$rollback" --service "$ENTRY_ID" --config "$E2E_TMP/config.before-engine.json" --auth "$E2E_TMP/auth.json" > "$E2E_TMP/rollback.log" 2>&1 &
+  pid=$!
+  if wait_port 127.0.0.1 "$ENTRY_PORT" 60 &&
+      curl -fsS -m 8 "${AUTH[@]}" "http://127.0.0.1:$ENTRY_PORT/stats?period=day&account=acc-1" |
+      jq -e '.daily_total.requests == 2' >/dev/null; then
+    ok "回退引擎识别旧账号，历史与新增记录共两条"
+  else
+    bad "回退后无法读取旧账号记录"
+  fi
+  kill -TERM "$pid" 2>/dev/null
+  for _ in $(seq 1 60); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+  if kill -0 "$pid" 2>/dev/null; then
+    bad "回退引擎关闭超时"
+    kill -9 "$pid" 2>/dev/null
+  fi
+  wait "$pid" || bad "回退引擎非正常退出"
+  if grep -Fq 'sk-rehearsal-fixture' "$E2E_TMP/"*.log; then bad "日志出现凭据"; else ok "日志未发现测试凭据"; fi
+fi
+for name in auth.json service_ids.json; do
+  if [ -f "$E2E_TMP/$name.before" ]; then
+    cmp -s "$E2E_TMP/$name.before" "$E2E_TMP/$name" && ok "$name 未改变" || bad "$name 改变"
+  fi
+done
 echo
 fake_upstream_stop
 if [ "$E2E_KEEP_TMP" = "1" ] || [ "$E2E_FAIL" != "0" ]; then

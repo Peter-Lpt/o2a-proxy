@@ -109,7 +109,7 @@
         <div class="grid2">
           <label>监听端口 port <input v-model.number="entryCfg.port" type="number" min="1" max="65535" /></label>
           <label>接入凭证 auth_token
-            <input v-model="entryCfg.auth_token" type="text" placeholder="留空 = 沿用各服务凭证" />
+            <SecretField v-model="entryCfg.auth_token" placeholder="留空 = 沿用各服务凭证" />
           </label>
         </div>
         <!-- 配置端口 ≠ 实际监听端口：只在端口已保存、还没重启时出现，否则这行是噪音 -->
@@ -135,9 +135,9 @@
             </span>
           </div>
           <div class="ov-row">
-            <span class="ov-k">凭证</span><code class="ov-val">{{ entryToken || "未配置（不校验）" }}</code>
+            <span class="ov-k">凭证</span><code class="ov-val">{{ entryToken ? "••••••••" : "未配置（不校验）" }}</code>
             <span class="ov-sub">
-              <button type="button" class="btn btn-sm" :disabled="!entryToken" @click="copyText(entryToken, '凭证')">复制</button>
+              <button type="button" class="btn btn-sm" :disabled="!entryToken" @click="copyCredential">复制</button>
             </span>
           </div>
         </div>
@@ -392,6 +392,7 @@
 </template>
 
 <script setup lang="ts">
+import SecretField from "../components/SecretField.vue";
 // 聚合页：运行状态总览 + 端口/凭证 + 参与账号勾选 + 模型白名单/主模型（语义对齐单层服务）
 // + 重名检测（筛选 / 批量指定 / 分页）。账号级用量按页内 5 秒轮询刷新。
 // 实时调用流水只在悬浮窗、统计页看，这里不放。
@@ -433,7 +434,7 @@ import {
   setEntryProvider,
   toggleEntryAccount,
 } from "../stores/services";
-import { errText, showToast, toastError } from "../stores/ui";
+import { askConfirm, errText, showToast, toastError } from "../stores/ui";
 import { fmtPct } from "../format";
 import MultiSelect from "../components/MultiSelect.vue";
 import SelectBox from "../components/SelectBox.vue";
@@ -605,6 +606,10 @@ const entryEndpoints = computed(() => [
   { name: "Responses", url: `${entryBaseUrl.value}/v1/responses` },
 ]);
 const entryToken = computed(() => String(entryCfg.value.auth_token || cfg.auth_token || "").trim());
+function copyCredential() {
+  askConfirm("复制完整凭证？", "其他应用和剪贴板历史可能读取凭证。使用后请清理剪贴板。",
+    () => copyText(entryToken.value, "凭证"), "复制凭证");
+}
 async function copyText(text: string, label: string) {
   if (!text) return;
   try {

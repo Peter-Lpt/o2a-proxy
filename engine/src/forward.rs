@@ -15,7 +15,7 @@ use serde_json::json;
 use crate::attribution::RequestState;
 use crate::handlers::{error_response, openai_error_response};
 use crate::proxy::stats_meta;
-use crate::upstream::{clip, send_timed, UpstreamFailure};
+use crate::upstream::{send_timed, UpstreamFailure};
 
 /// 失败响应的形状：三条链路各自的错误体风格。
 #[derive(Clone, Copy)]
@@ -114,7 +114,7 @@ pub async fn forward_with_retry(st: &RequestState, svc: &Service, f: Forward<'_>
             // 原样透传上游错误体，避免丢失 type/code/param（如 429 的 Retry-After）
             let status = ex.status;
             let body = ex.body;
-            tracing::error!("{} upstream HTTP {status}: {}", f.tag, clip(&body, 500));
+            tracing::error!("{} upstream HTTP {status} bytes={}", f.tag, body.len());
             log_extra(&f);
             o2a_retry::record_retry_decision(status, &body, f.classify);
             let mut resp = f.shape.response(status, &format!("upstream error: {body}"));

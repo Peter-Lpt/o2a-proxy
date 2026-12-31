@@ -32,7 +32,7 @@
         <section class="sec" tabindex="-1">
           <div class="sec-h"><span class="t">全局配置</span><span class="m">GLOBAL</span></div>
           <label>认证令牌 auth_token
-            <input v-model="cfg.auth_token" type="text" placeholder="留空 = 不校验（本机任意进程可用）" :disabled="anyRunning" />
+            <SecretField v-model="cfg.auth_token" placeholder="留空 = 不校验（本机任意进程可用）" :disabled="anyRunning" />
           </label>
           <label class="inline">
             <input v-model="cfg.cache_stats_enabled" type="checkbox" class="cbx tgl" :disabled="anyRunning" />
@@ -70,7 +70,7 @@
             <span>启用出网代理（关掉 TUN 时必需）</span>
           </label>
           <label>代理地址 url
-            <input v-model="proxyCfg.url" type="text" spellcheck="false" placeholder="http://127.0.0.1:6789（也支持 socks5://）" :disabled="anyRunning" />
+            <SecretField v-model="proxyCfg.url" spellcheck="false" placeholder="http://127.0.0.1:6789（也支持 socks5://）" :disabled="anyRunning" />
           </label>
           <label>不走代理 no_proxy <span class="fc-sub">逗号分隔，留空 = 仅回环直连</span>
             <input v-model="proxyNoProxy" type="text" spellcheck="false" placeholder="例如 api.internal, 10.0.0.0/8" :disabled="anyRunning" />
@@ -237,7 +237,7 @@
             </div>
           </div>
           <label>接入凭证 auth_token <span class="fc-sub">非空时客户端需带 Authorization: Bearer / x-api-key，需重启生效</span>
-            <input v-model="activeSvc.auth_token" type="text" placeholder="留空 = 不校验（本机任意进程可用）" :disabled="activeSvcRunning" />
+            <SecretField v-model="activeSvc.auth_token" placeholder="留空 = 不校验（本机任意进程可用）" :disabled="activeSvcRunning" />
           </label>
           <div class="grid2">
             <label>max_tokens <span class="fc-sub">留空 = 交上游缺省</span>
@@ -301,6 +301,7 @@
 </template>
 
 <script setup lang="ts">
+import SecretField from "../components/SecretField.vue";
 //  配置页视图：从 PanelApp 零行为变更迁出。
 // 共享状态（cfg / 选中服务 / 运行态 / 模型缓存 / 草稿）来自 stores；
 // 保存 / 热重启 / 克隆 / 删除等编排动作经 emit 由 PanelApp 执行。

@@ -22,7 +22,7 @@ pub(super) fn upstream_timeout(cfg_raw: &Value) -> Duration {
     };
     let Some(ms) = raw.as_u64() else {
         tracing::warn!(
-            "[entry] entry.upstream_timeout_ms={raw} 非法（需为非负整数毫秒），回退默认 {UPSTREAM_TIMEOUT_DEFAULT_MS}ms"
+            "[entry] entry.upstream_timeout_ms 非法（需为非负整数毫秒），回退默认 {UPSTREAM_TIMEOUT_DEFAULT_MS}ms"
         );
         return Duration::from_millis(UPSTREAM_TIMEOUT_DEFAULT_MS);
     };
@@ -308,7 +308,7 @@ async fn fetch_models_once(
     };
     let resp = req.send().await.ok()?;
     if !resp.status().is_success() {
-        tracing::warn!("[entry] GET {url} → {}", resp.status());
+        tracing::warn!("[entry] GET /models → {}", resp.status());
         return None;
     }
     let body: Value = resp.json().await.ok()?;

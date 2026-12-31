@@ -1,32 +1,22 @@
 <template>
-        <!-- 首启引导：无服务 / 有服务无账号。
-             不再是一张蓝渐变卡片，而是一条 info band：只有一个动作，其余是说明。 -->
-        <div v-if="guide === 'services'" class="band info guide">
+        <div v-if="guide" class="band info guide">
           <Icon name="sparkles" :size="13" class="ic" />
           <div class="body">
-            <b>开始使用 o2a-proxy</b>
-            <div class="u">
-              <div>添加服务：选择协议与监听端口</div>
-              <div>在「账号」页配置 API Key 与端点</div>
-              <div>在服务标签上点 ▶ 启动代理，这里开始出数</div>
+            <b>{{ guide === "accounts" ? "开始使用 · 配置上游账号" : "下一步 · 添加本地服务" }}</b>
+            <div class="u" v-if="guide === 'accounts'">
+              <div>填写上游端点和密钥，保存账号。</div>
+              <div>绑定账号后设置模型、协议和监听端口。</div>
+              <div>只查本机会话用量，可直接打开 Agent 页。</div>
+            </div>
+            <div class="u" v-else>
+              <div>选择账号和模型，保存后点击服务旁的 ▶ 启动。</div>
+              <div>客户端连接本地端口后，这里会显示代理用量。</div>
             </div>
           </div>
           <div class="acts">
-            <button class="btn sm" @click="$emit('add-service')">添加服务</button>
-            <button class="btn sm" @click="$emit('go-accounts')">去配置账号</button>
-          </div>
-        </div>
-        <div v-else-if="guide === 'accounts'" class="band info guide">
-          <Icon name="sparkles" :size="13" class="ic" />
-          <div class="body">
-            <b>还差一个账号</b>
-            <div class="u">
-              <div>账号 = API Key + OpenAI / Anthropic 端点</div>
-              <div>回到服务标签绑定该账号后即可启动</div>
-            </div>
-          </div>
-          <div class="acts">
-            <button class="btn sm" @click="$emit('go-accounts')">去配置账号</button>
+            <button v-if="guide === 'accounts'" class="btn sm" @click="$emit('go-accounts')">配置账号</button>
+            <button v-else class="btn sm" @click="$emit('add-service')">添加服务</button>
+            <button class="btn sm" @click="showAgents">查看 Agent</button>
           </div>
         </div>
 
@@ -341,7 +331,7 @@
 import { computed, onUnmounted, ref } from "vue";
 import { api, fmtCost, fmtNum, fmtPct } from "../api";
 import { hitTier, todayLiveRecords } from "../format";
-import { cfg, selected } from "../stores/config";
+import { cfg, page, selected } from "../stores/config";
 import {
   anyRunning,
   entryDisplayName,
@@ -436,10 +426,12 @@ defineEmits<{
 
 // 首启引导：无服务 / 有服务但无账号
 const guide = computed(() => {
-  if (!serviceList.value.length) return "services";
   if (!(cfg.accounts || []).length) return "accounts";
+  if (!serviceList.value.length) return "services";
   return "";
 });
+
+function showAgents() { page.value = "agents"; }
 
 function totalOf(o: any): number {
   // 总消耗口径：输入(未命中) + 缓存读(命中) + 缓存写 + 输出 —— 与「全部消耗」语义一致。
@@ -795,6 +787,7 @@ const liveSum = computed(() => {
 .chart-ctl .reset-btn:hover { color: var(--txt); }
 
 /* 首启引导：.band.info 已经是通用结构，这里只压一下动作区 */
+.guide { margin-bottom:16px; grid-column:1/-1; }
 .guide .acts { flex-direction: column; align-items: stretch; gap: 4px; }
 .guide .acts .btn { flex: none; }
 

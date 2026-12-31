@@ -6,7 +6,9 @@ export { fmtCost, fmtNum, fmtPct };
 // 所有命令经 transport 转发（见 desktop/src/transport.ts）。
 export const api = {
   getConfig: () => call<any>("read_config"),
-  saveConfig: (cfg: any) => call<void>("save_config", { cfg }),
+  saveConfig: (cfg: any, expectedRevision: string) =>
+    call<string>("save_config", { cfg, expectedRevision }),
+  restoreConfigBackup: () => call<void>("restore_config_backup"),
   getStatus: () => call<any>("get_status"),
   isPortOpen: (host: string, port: number) => call<boolean>("is_port_open", { host, port }),
   getQuota: (account: string, force = false) => call<any>("get_quota", { account, force }),

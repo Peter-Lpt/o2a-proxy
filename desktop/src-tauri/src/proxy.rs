@@ -1,5 +1,5 @@
+use crate::logsetup::{safe_line, RollingLog};
 use std::collections::HashMap;
-use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -104,7 +104,7 @@ pub(crate) fn is_alive(child: &mut std::process::Child) -> bool {
 /// 逐行而非分块：保证就绪标记在打印后立即被识别，不被缓冲滞后。
 fn tee_lines<R, F>(
     reader: R,
-    file: Arc<Mutex<File>>,
+    file: Arc<Mutex<RollingLog>>,
     mut term: Box<dyn Write + Send>,
     mut on_line: F,
 ) where
@@ -112,18 +112,32 @@ fn tee_lines<R, F>(
     F: FnMut(&str),
 {
     let mut reader = BufReader::new(reader);
-    let mut line = String::new();
+    const MAX_LINE: u64 = 65536;
+    let mut line = Vec::new();
     loop {
         line.clear();
-        match reader.read_line(&mut line) {
+        match reader
+            .by_ref()
+            .take(MAX_LINE + 1)
+            .read_until(b'\n', &mut line)
+        {
             Ok(0) | Err(_) => break,
-            Ok(_) => {}
+            Ok(n) if n as u64 > MAX_LINE => {
+                if !line.ends_with(b"\n") && reader.skip_until(b'\n').is_err() {
+                    break;
+                }
+                line.clear();
+                line.extend_from_slice("日志行过长，已省略\n".as_bytes());
+            }
+            _ => {}
         }
-        on_line(line.trim_end_matches(['\r', '\n']));
-        let bytes = line.as_bytes();
+        let text = String::from_utf8_lossy(&line);
+        on_line(text.trim_end_matches(['\r', '\n']));
+        let bytes = safe_line(&text).as_bytes();
         if let Ok(mut f) = file.lock() {
-            let _ = f.write_all(bytes);
-            let _ = f.flush();
+            if let Err(err) = f.append(bytes) {
+                eprintln!("服务日志写入失败（{}）", err.kind());
+            }
         }
         let _ = term.write_all(bytes);
         let _ = term.flush();
@@ -147,64 +161,38 @@ fn log_path(state: &AppState, name: &str) -> PathBuf {
     dir.join(format!("proxy_{}.log", safe))
 }
 
-/// 服务日志的单文件上限：启动时超过它就轮转一代，避免长期运行无限增长。
+/// 服务日志的单文件上限：运行中超过它就轮转一代，避免长期运行无限增长。
 pub const LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
 
-/// 启动前按需轮转日志：超过上限就把当前文件改名成 `<名字>.1`（覆盖上一代），随后新建空文件。
+/// 按需轮转日志：超过上限就把当前文件改名成 `<名字>.1`（覆盖上一代），随后新建空文件。
 ///
-/// 只在 spawn 之前做：运行中的子进程还握着旧 fd，改名不影响它继续写旧文件（不会撕裂）。
+/// stdout 与 stderr 共用同一个轮转写入器。
 /// 返回是否发生了轮转。
 pub fn rotate_log_if_needed(path: &std::path::Path, cap: u64) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false; // 还不存在：首次启动
     };
-    if meta.len() <= cap {
+    if !meta.is_file() || meta.len() <= cap {
         return false;
     }
     let mut rotated = path.as_os_str().to_os_string();
     rotated.push(".1");
     let rotated = PathBuf::from(rotated);
-    // 覆盖上一代：先删旧的 `.1`，再改名（改名在同一目录内是原子的）
-    let _ = std::fs::remove_file(&rotated);
     match std::fs::rename(path, &rotated) {
         Ok(()) => true,
         Err(e) => {
-            eprintln!("日志轮转失败（继续追加写原文件）: {e}");
+            eprintln!("日志轮转失败: {e}");
             false
         }
     }
 }
 
 /// 打开服务日志（必要时先轮转）：追加写、保留历史，统一收拢在 `logs/proxy_<名字>.log`。
-/// 返回 (日志句柄, 日志路径)：路径同时要传给子进程监视，用于追加/读取尾部。
-fn open_service_log(
-    state: &AppState,
-    name: &str,
-) -> Result<(Arc<Mutex<std::fs::File>>, PathBuf), String> {
-    let log = log_path(state, name);
-    rotate_log_if_needed(&log, LOG_ROTATE_BYTES);
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log)
-        .map_err(|e| format!("无法创建日志文件: {e}"))?;
-    Ok((Arc::new(Mutex::new(file)), log))
-}
-
-fn read_log_tail(p: &std::path::Path, max: usize) -> String {
-    let Ok(mut f) = File::open(p) else {
-        return String::new();
-    };
-    let mut s = String::new();
-    if f.read_to_string(&mut s).is_err() {
-        return String::new();
-    }
-    let bytes = s.as_bytes();
-    let mut idx = bytes.len().saturating_sub(max);
-    while idx < bytes.len() && (bytes[idx] & 0xC0) == 0x80 {
-        idx += 1;
-    }
-    s[idx..].trim().to_string()
+fn open_service_log(state: &AppState, name: &str) -> Result<Arc<Mutex<RollingLog>>, String> {
+    let path = log_path(state, name);
+    RollingLog::open(path, LOG_ROTATE_BYTES)
+        .map(|file| Arc::new(Mutex::new(file)))
+        .map_err(|e| format!("无法创建日志文件: {e}"))
 }
 
 fn service_host_port(svc: &serde_json::Value) -> (String, u16) {
@@ -259,7 +247,7 @@ pub fn start_service(state: &AppState, name: &str) -> Result<(), String> {
     }
     // 追加写而非覆盖：保留历史日志，便于回溯（旧布局下的根目录 proxy_*.log 历史不会丢失）；
     // 超过上限时在启动这一刻先轮转一代，避免长期运行无限增长
-    let (file, log) = open_service_log(state, name)?;
+    let file = open_service_log(state, name)?;
     // 配置位置显式传给子进程：可能来自环境变量或 UI 保存的 settings.json（子进程读不到后者），
     // 保证子进程与桌面端读写同一份 config.json / auth.json。
     let config_path = crate::config_path(state);
@@ -333,8 +321,8 @@ pub fn start_service(state: &AppState, name: &str) -> Result<(), String> {
         .insert(name.to_string(), child);
     // spawn 即返回：不再同步等待验证窗口（旧行为固定等 1.2s）。
     // 就绪/失败由监视线程异步检测并事件通知前端：
-    // - 就绪：引擎绑定端口后向 stdout 打印「代理启动: http://...」，行级 tee 识别该标记；
-    // - 失败：进程退出且从未就绪 → proxy-start-failed 事件（附日志尾部）；
+    // - 就绪：引擎绑定端口后向 stdout 打印「代理启动」，行级 tee 识别该标记；
+    // - 失败：进程退出且从未就绪 → proxy-start-failed 事件；
     // - 运行后停止/退出：proxy-stopped 事件（前端刷新状态）。
     spawn_monitor(
         Arc::clone(&state.children),
@@ -342,7 +330,6 @@ pub fn start_service(state: &AppState, name: &str) -> Result<(), String> {
             key: name,
             pid,
             file,
-            log: &log,
             stdout,
             stderr,
             host: &host,
@@ -360,15 +347,14 @@ pub fn start_service(state: &AppState, name: &str) -> Result<(), String> {
 /// 语义一致；Rust 的 stdout 为行缓冲（LineWriter），标记打印后可实时被识别。
 /// 一个子进程的监视参数。
 ///
-/// 收成结构体是因为这 9 项里同类型相邻的太多（`name`/`host`/`log`、`pid`/`port`），
+/// 收成结构体是因为这 8 项里同类型相邻的太多（`name`/`host`、`pid`/`port`），
 /// 位置传参时传错一栏编译器不会报错，而后果是"监控了错误的端口/写错日志文件"。
 struct MonitorSpec<'a> {
     /// children 表里的键
     key: &'a str,
     pid: u32,
     /// 日志文件（tee 与退出时打印尾部都用它）
-    file: Arc<Mutex<File>>,
-    log: &'a std::path::Path,
+    file: Arc<Mutex<RollingLog>>,
     stdout: Option<Box<dyn Read + Send>>,
     stderr: Option<Box<dyn Read + Send>>,
     host: &'a str,
@@ -384,7 +370,6 @@ fn spawn_monitor(children: Arc<Mutex<HashMap<String, Child>>>, spec: MonitorSpec
         key: name,
         pid,
         file,
-        log,
         stdout,
         stderr,
         host,
@@ -421,24 +406,37 @@ fn spawn_monitor(children: Arc<Mutex<HashMap<String, Child>>>, spec: MonitorSpec
     }
     let name = name.to_string();
     let host = host.to_string();
-    let log = log.to_path_buf();
     let ready = Arc::clone(&ready);
     let wrong_mode = Arc::clone(&wrong_mode);
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
     thread::spawn(move || loop {
         thread::sleep(Duration::from_millis(150));
-        // 起错模式：旧引擎按普通模式绑了全部服务端口，先杀掉它（端口随之释放）再报错
-        if wrong_mode.load(Ordering::SeqCst) {
+        // A late notification from an old monitor must never kill a replacement.
+        let wrong = wrong_mode.load(Ordering::SeqCst);
+        let expired =
+            !ready.load(Ordering::SeqCst) && port > 0 && std::time::Instant::now() >= deadline;
+        if wrong || expired {
             let mut children = children.lock().unwrap();
-            if let Some(mut c) = children.remove(&name) {
-                let _ = c.kill();
-                let _ = c.wait();
+            let Some(child) = children.get_mut(&name).filter(|c| c.id() == pid) else {
+                break;
+            };
+            if terminate(child).is_err() {
+                drop(children);
+                emit_proxy_event(
+                    "proxy-start-failed",
+                    &name,
+                    "引擎未就绪且停止失败，请重试停止",
+                );
+                break;
             }
+            children.remove(&name);
             drop(children);
-            emit_proxy_event(
-                "proxy-start-failed",
-                &name,
-                "聚合启动失败：引擎二进制不支持 --entry（疑似旧版 o2a-engine），已按普通模式把全部服务都启动；请重新构建/替换 o2a-engine 后重试",
-            );
+            let message = if wrong {
+                "聚合启动失败：当前引擎不支持入口模式，请同时更新桌面端与引擎"
+            } else {
+                "代理启动超时，已停止本次启动，请检查端口和配置后重试"
+            };
+            emit_proxy_event("proxy-start-failed", &name, message);
             break;
         }
         let mut children = children.lock().unwrap();
@@ -447,6 +445,7 @@ fn spawn_monitor(children: Arc<Mutex<HashMap<String, Child>>>, spec: MonitorSpec
             // （兜底，与 toggle_service 的 port_open 判定一致）
             Some(c) if c.id() == pid => match c.try_wait() {
                 Ok(None) => {
+                    drop(children);
                     if !ready.load(Ordering::SeqCst) && port > 0 && crate::port_open(&host, port) {
                         ready.store(true, Ordering::SeqCst);
                     }
@@ -454,10 +453,18 @@ fn spawn_monitor(children: Arc<Mutex<HashMap<String, Child>>>, spec: MonitorSpec
                 Ok(Some(_)) => {
                     children.remove(&name);
                     drop(children);
-                    handle_child_exit(&name, &ready, &log);
+                    handle_child_exit(&name, &ready);
                     break;
                 }
-                Err(_) => break,
+                Err(e) => {
+                    drop(children);
+                    emit_proxy_event(
+                        "proxy-start-failed",
+                        &name,
+                        &format!("引擎状态检查失败（{}），请尝试停止后重启", e.kind()),
+                    );
+                    break;
+                }
             },
             // 已被移除（stop_service 用户停止）或被新实例替换（重启）：
             // 本实例的监视到此结束，不发事件（主动停止不误报启动失败）
@@ -469,42 +476,50 @@ fn spawn_monitor(children: Arc<Mutex<HashMap<String, Child>>>, spec: MonitorSpec
 /// 子进程退出后的通知逻辑：
 /// - 已就绪：视为运行后停止/退出（含用户停止——但用户停止会先移除管理表，
 ///   监视线程因 pid 不匹配提前退出，不会走到这里），通知前端刷新状态；
-/// - 未就绪：启动失败，附日志尾部推送错误事件。
-fn handle_child_exit(name: &str, ready: &AtomicBool, log: &std::path::Path) {
+/// - 未就绪：提示检查配置，不将旧版引擎的原始日志推到 WebView。
+fn handle_child_exit(name: &str, ready: &AtomicBool) {
     if ready.load(Ordering::SeqCst) {
-        emit_proxy_event("proxy-stopped", name, "");
-        return;
-    }
-    // 稍等日志 tee 线程把尾部写完再读，保证错误信息完整
-    thread::sleep(Duration::from_millis(200));
-    let tail = read_log_tail(log, 1500);
-    let msg = if tail.is_empty() {
-        "代理启动后立即退出（无日志输出，请检查端口占用与 API key）".to_string()
+        emit_proxy_event(
+            "proxy-stopped",
+            name,
+            "代理意外退出，请检查端口和配置后重新启动",
+        );
     } else {
-        format!("代理启动失败，日志：{tail}")
-    };
-    emit_proxy_event("proxy-start-failed", name, &msg);
+        emit_proxy_event(
+            "proxy-start-failed",
+            name,
+            "代理启动失败，请检查端口占用、配置和账号密钥",
+        );
+    }
 }
 
-/// 停止一个受管子进程（内部实现，不做入口守卫）。
+// Keep ownership in the table on failure so the user can retry stopping
+// the same process. Never block indefinitely on a failed kill.
+fn terminate(child: &mut Child) -> Result<(), String> {
+    if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+        return Ok(());
+    }
+    if let Err(e) = child.kill() {
+        if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+            return Err(format!("无法停止引擎（{}）", e.kind()));
+        }
+        return Ok(());
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while child.try_wait().map_err(|e| e.to_string())?.is_none() {
+        if std::time::Instant::now() >= deadline {
+            return Err("等待引擎退出超时，请重试".into());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    Ok(())
+}
+
 fn stop_child(state: &AppState, name: &str) -> Result<(), String> {
     let mut children = state.children.lock().unwrap();
-    if let Some(mut child) = children.remove(name) {
-        let _ = child.kill();
-        // 最多等 3s 让子进程退出；超时则再次强杀兜底，
-        // 避免挂死的子进程让 wait() 永久占住阻塞线程池线程。
-        let deadline = std::time::Instant::now() + Duration::from_millis(3000);
-        loop {
-            if child.try_wait().map_err(|e| e.to_string())?.is_some() {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+    if let Some(child) = children.get_mut(name) {
+        terminate(child)?;
+        children.remove(name);
     }
     Ok(())
 }
@@ -616,10 +631,13 @@ pub fn start_autostart(state: &AppState) -> Result<(), String> {
 
 pub fn stop_all(state: &AppState) -> Result<(), String> {
     let names: Vec<String> = state.children.lock().unwrap().keys().cloned().collect();
+    let mut result = Ok(());
     for n in names {
-        let _ = stop_child(state, &n);
+        if let Err(err) = stop_child(state, &n) {
+            result = Err(err);
+        }
     }
-    Ok(())
+    result
 }
 
 /// 统一入口引擎在 children 表里的 key（区别于服务 id / comment）。
@@ -929,7 +947,7 @@ pub fn start_entry(state: &AppState) -> Result<(), String> {
                 .map(|s| !s.trim().is_empty())
         })
         .unwrap_or(false);
-    let (file, log) = open_service_log(state, "__entry__")?;
+    let file = open_service_log(state, "__entry__")?;
     let mut cmd = Command::new(bin);
     for a in entry_command_args(&entry_service_id(state), &config_path, &auth_path) {
         cmd.arg(a);
@@ -976,7 +994,6 @@ pub fn start_entry(state: &AppState) -> Result<(), String> {
             key: ENTRY_KEY,
             pid,
             file,
-            log: &log,
             stdout,
             stderr,
             host: "127.0.0.1",
@@ -1315,7 +1332,42 @@ mod tests {
             "退出后子进程应从管理表移除"
         );
 
+        // Exercise the same state after a crash, including port reuse and cleanup.
+        start_service(&state, "svc-ready-exit").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !crate::port_open("127.0.0.1", 18998) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "crashed service did not restart"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        stop_service(&state, "svc-ready-exit").unwrap();
+        assert!(state.children.lock().unwrap().is_empty());
+        assert!(!crate::port_open("127.0.0.1", 18998));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bounded_tee_discards_private_and_oversized_records() {
+        let root = tempfile::tempdir().unwrap();
+        let log = root.path().join("test.log");
+        let file = RollingLog::open(log.clone(), LOG_ROTATE_BYTES).unwrap();
+        let data = format!(
+            "Authorization: Bearer fixture\n{}\n代理启动\n",
+            "x".repeat(100000)
+        );
+        let mut count = 0;
+        tee_lines(
+            data.as_bytes(),
+            Arc::new(Mutex::new(file)),
+            Box::new(std::io::sink()),
+            |_| count += 1,
+        );
+        assert_eq!(count, 3);
+        let saved = std::fs::read_to_string(log).unwrap();
+        assert!(saved.contains("代理启动"));
+        assert!(saved.len() < 256 && !saved.contains("fixture"));
     }
 
     #[test]

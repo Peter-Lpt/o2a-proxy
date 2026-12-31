@@ -1318,7 +1318,9 @@ fn get_live_impl(
     // 假值（例如 199064 tok/s）。聚合路径已重算分母，逐条展示必须同口径，
     // 否则同一批数据在 KPI 与实时列表上互相矛盾。口径唯一实现见 crate::speed。
     for r in records.iter_mut() {
-        let Some(obj) = r.as_object_mut() else { continue };
+        let Some(obj) = r.as_object_mut() else {
+            continue;
+        };
         if !obj.contains_key("output_tokens_per_sec") {
             continue;
         }
